@@ -50,6 +50,7 @@ typedef struct {
     unsigned crow_dark, crow_body, crow_light, crow_beak;   /* the banner's crow: outline, body, highlight, beak */
     unsigned rainbow_lo, rainbow_hi;   /* the [parallel] label's rainbow: the dimmest and the brightest channel value (0..255); a pale rainbow does not read on a white window */
     unsigned accent, ok, bad, warn, info, blue, magenta, gray;   /* the orange, and the basic codes 32, 31, 33, 36, 34, 35, 90 */
+    unsigned code;   /* the text of inline and fenced code in a reply (THEME_ROLE_CODE): lighter than the cyan (36) it was, which is dim on a dark ground */
 } theme_t;
 typedef struct {
     char pend[32]; int np;                      /* an escape sequence the last write ended inside, not yet written */
@@ -67,6 +68,7 @@ const char *theme_base_sgr(void);              /* the SGR for the window's groun
 #define THEME_ROLE_USER_BG   1002   /* the ground of a line the user sent (theme user_bg) */
 #define THEME_ROLE_SHELL_TEXT 1003  /* the text of a `!command` line (theme shell_text) */
 #define THEME_ROLE_SHELL_BG  1004   /* the ground of a `!command` line (theme shell_bg) */
+#define THEME_ROLE_CODE      1005   /* the text of inline and fenced code in a reply (theme code) */
 bool theme_role(int code, unsigned *rgb, bool *bg);   /* the colour a role code stands for, and whether it is a background; false if it is no role */
 void theme_recolor(const char *s, sbuf *out, const unsigned *from, const unsigned *to, int count);   /* the 38;2 colours in s that are from[i] become to[i] */
 void theme_map_bytes(theme_map *m, const char *in, size_t n, sbuf *out);   /* the bytes with their themed codes mapped */

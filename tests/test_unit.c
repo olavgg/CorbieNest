@@ -57,6 +57,13 @@ static void md_run(void *ud) {
     md_finish(&m);
 }
 static void test_md(void) {
+    {   /* where the conversation is kept and mapped, code carries the theme's role; elsewhere (a pipe) the terminal's cyan */
+        term_sb_test(true);
+        char *r = capture(md_run, "a `d` e\n```c\nint x;\n```\n");
+        CHECK(strstr(r, "\x1b[1005m`d`") != NULL && strstr(r, "\x1b[36m") == NULL && strstr(r, "int") != NULL);
+        free(r);
+        term_sb_test(false);
+    }
     char *o = capture(md_run, "a **b** c `d` e\n```\nx*y*\n```\n");
     CHECK(strstr(o, "a " C_BOLD "b" C_RESET " c " C_CYAN "`d`" C_RESET " e") != NULL);   /* bold + inline code */
     CHECK(strstr(o, "x*y*") != NULL);                                                     /* no bold inside fence */
@@ -3258,6 +3265,25 @@ static void test_theme(void) {
     char *a = map_all("\x1b[31mred\x1b[0m");
     CHECK_STR(a, "\x1b[38;2;191;97;106mred\x1b[0m");   /* #BF616A */
     free(a);
+    {   /* code in a reply: a theme role (THEME_ROLE_CODE), drawn in a light cyan on the dark theme, and readable on both grounds */
+        a = map_all("\x1b[1005m`x`\x1b[0m");
+        CHECK_STR(a, "\x1b[38;2;143;227;240m`x`\x1b[0m");   /* #8FE3F0 */
+        free(a);
+        for (int t = 0; t < 2; t++) {
+            CHECK(theme_set(t ? "bright" : "default"));
+            unsigned fg = g_theme->code, grounds[] = { 0x000000u, 0x161A24u, 0x1E2330u, 0x2C3445u, 0x2A1F3Du, 0xFFFFFFu, 0xF6F8FAu };
+            double lf; { double ch[3]; for (int k = 0; k < 3; k++) { double v = ((fg >> (16 - 8 * k)) & 255) / 255.0; ch[k] = v <= 0.03928 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4); } lf = 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2]; }
+            double worst = 99;
+            for (int g = t ? 5 : 0; g < (t ? 7 : 5); g++) {   /* the dark theme's grounds: black, the bar, the menu, a sent line, the bar's far end; the bright one's: white and its menu */
+                double lg; { double ch[3]; for (int k = 0; k < 3; k++) { double v = ((grounds[g] >> (16 - 8 * k)) & 255) / 255.0; ch[k] = v <= 0.03928 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4); } lg = 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2]; }
+                double c = (lf > lg ? lf + 0.05 : lg + 0.05) / (lf > lg ? lg + 0.05 : lf + 0.05);
+                if (c < worst) worst = c;
+            }
+            CHECK(worst >= 7.0);   /* WCAG's bar for body text at its best (AAA): the cyan it replaces was 5.3 on a sent line */
+        }
+        CHECK(theme_set("default"));
+        CHECK(g_theme->code != g_theme->info);
+    }
     a = map_all("\x1b[1;36mx\x1b[m");
     CHECK_STR(a, "\x1b[1;38;2;86;182;194mx\x1b[m");     /* bold stays; 36 is the info colour #56B6C2 */
     free(a);

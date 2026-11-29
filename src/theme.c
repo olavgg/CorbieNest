@@ -22,6 +22,7 @@ static const theme_t THEMES[] = {
         .accent = 0xF0883Eu,
         .ok = 0xA3BE8Cu, .bad = 0xBF616Au, .warn = 0xEBCB8Bu,
         .info = 0x56B6C2u, .blue = 0x81A1C1u, .magenta = 0xB48EADu, .gray = 0x7C8799u,
+        .code = 0x8FE3F0u,   /* a light cyan: 10:1 or more on the bar and the menu, where the 0x56B6C2 it was is 6.6:1 and reads dim */
         .brand = 0xE6FBFFu, .spark_hi = 0x8FE3FFu, .spark_mid = 0x4FB8E0u, .spark_lo = 0x3A8FB8u,
         .crow_dark = 0x4A6A8Au, .crow_body = 0x6B7890u, .crow_light = 0xA9B6CCu, .crow_beak = 0x7A6650u,
         .rainbow_lo = 80, .rainbow_hi = 255,   /* every hue keeps a contrast of 3 or more on the dark bar (blue at 70 is 2.97) */
@@ -37,6 +38,7 @@ static const theme_t THEMES[] = {
         .accent = 0xBC4C00u,
         .ok = 0x1A7F37u, .bad = 0xCF222Eu, .warn = 0x9A6700u,
         .info = 0x0550AEu, .blue = 0x0969DAu, .magenta = 0x8250DFu, .gray = 0x656D76u,
+        .code = 0x0550AEu,   /* as the info colour was (7:1 on white): the light theme was not the one that read dim */
         .brand = 0x0550AEu, .spark_hi = 0x54AEFFu, .spark_mid = 0x218BFFu, .spark_lo = 0x0969DAu,
         .crow_dark = 0x0550AEu, .crow_body = 0x656D76u, .crow_light = 0x8C959Fu, .crow_beak = 0xBC4C00u,
         .rainbow_lo = 20, .rainbow_hi = 150,   /* every hue keeps a contrast of 3 or more on white (yellow at 255 is 1.07) */
@@ -112,6 +114,7 @@ bool theme_role(int code, unsigned *rgb, bool *bg) {
     if (code == THEME_ROLE_USER_BG) { *rgb = g_theme->user_bg; *bg = true; return true; }
     if (code == THEME_ROLE_SHELL_TEXT) { *rgb = g_theme->shell_text; *bg = false; return true; }
     if (code == THEME_ROLE_SHELL_BG) { *rgb = g_theme->shell_bg; *bg = true; return true; }
+    if (code == THEME_ROLE_CODE) { *rgb = g_theme->code; *bg = false; return true; }
     return false;
 }
 

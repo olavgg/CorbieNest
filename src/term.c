@@ -4151,10 +4151,13 @@ static void md_prose(md_state *m, char c) {
     sb_putc(&m->word, c);
 }
 static void md_fputs(md_state *m, const char *s) { md_word_flush(m); fputs(s, stdout); }
+/* The colour of code in a reply: the theme's own (a role, so a switch recolours it and both screens draw it the same) where
+ * the conversation is kept and mapped; the terminal's cyan where it is not (a pipe, -p), which has no theme to say. */
+static const char *md_code_sgr(void) { return g_sb_active ? "\x1b[1005m" : C_CYAN; }
 static void md_code_line(md_state *m) {
     md_word_flush(m);   /* the word before it goes out first */
     sbuf out; sb_init(&out);
-    highlight_line(m->lang, m->line.data ? m->line.data : "", &out, C_CYAN);
+    highlight_line(m->lang, m->line.data ? m->line.data : "", &out, md_code_sgr());
     fputs(out.data ? out.data : "", stdout);
     sb_free(&out);
     sb_clear(&m->line);
@@ -4169,7 +4172,7 @@ static void md_flush_ticks(md_state *m) {
         m->in_fence = !m->in_fence;
         fputs(m->in_fence ? C_GRAY "```" : "```" C_RESET, stdout);
         if (m->in_fence) {   /* the info string follows: it names the language */
-            fputs(C_RESET C_CYAN, stdout);
+            fputs(C_RESET, stdout); fputs(md_code_sgr(), stdout);
             m->in_info = true; sb_clear(&m->info); sb_clear(&m->line); m->lang[0] = 0;
         } else { m->in_info = false; }
         for (int i = 3; i < t; i++) fputc('`', stdout);
@@ -4179,7 +4182,7 @@ static void md_flush_ticks(md_state *m) {
     if (m->in_fence) { for (int i = 0; i < t; i++) fputc('`', stdout); return; }
     if (t == 1) {
         m->in_code = !m->in_code;
-        fputs(m->in_code ? C_CYAN "`" : "`" C_RESET, stdout);
+        if (m->in_code) { fputs(md_code_sgr(), stdout); fputc('`', stdout); } else fputs("`" C_RESET, stdout);
         if (!m->in_code && m->in_bold) fputs(C_BOLD, stdout);
         return;
     }
@@ -4209,11 +4212,11 @@ void md_feed(md_state *m, const char *s, size_t n) {
             for (size_t j = 0; j < k; j++) m->lang[j] = (char)tolower((unsigned char)w[j]);
             m->lang[k] = 0;
             m->at_line_start = true;
-            md_fputs(m, C_CYAN);
+            md_fputs(m, md_code_sgr());
             continue;
         }
         if (m->in_fence) {   /* the code: a line is printed when it ends, highlighted */
-            if (c == '\n') { md_code_line(m); md_word_flush(m); fputc('\n', stdout); m->col = 0; m->at_line_start = true; md_fputs(m, C_CYAN); }
+            if (c == '\n') { md_code_line(m); md_word_flush(m); fputc('\n', stdout); m->col = 0; m->at_line_start = true; md_fputs(m, md_code_sgr()); }
             else { sb_putc(&m->line, c); m->at_line_start = false; }
             continue;
         }
@@ -4228,8 +4231,8 @@ void md_feed(md_state *m, const char *s, size_t n) {
         md_prose(m, c);
         if (c == '\n') {
             m->at_line_start = true;
-            if (m->in_bold && !m->in_fence) { m->in_bold = false; md_fputs(m, C_RESET); if (m->in_code) md_fputs(m, C_CYAN); }
-            if (m->in_fence) md_fputs(m, C_CYAN);
+            if (m->in_bold && !m->in_fence) { m->in_bold = false; md_fputs(m, C_RESET); if (m->in_code) md_fputs(m, md_code_sgr()); }
+            if (m->in_fence) md_fputs(m, md_code_sgr());
         } else if (c != ' ' && c != '\t') m->at_line_start = false;
     }
     fflush(stdout);
