@@ -2495,6 +2495,34 @@ out, rc = run(["-m", "google:gemini-4-neon", "--effort", "off", "--yolo", "-p", 
 check(rc == 2 and "offers" in run.err, f"Gemini cannot stop thinking, so off is not a level it has: rc={rc} {run.err!r}")
 open(CFG2_FILE, "w").write("memory=0\nmemory_idle=0\n")
 
+print("test Gemini's service tier: Flex unless the config says standard, a shed call is made again, a model without Flex goes at Standard")
+n0 = len(preqs())
+out, rc = run(["-m", "google:gemini-4-neon", "--yolo", "-p", "plain hello"], env=ENVK)
+posts = cc_since(n0, "google")
+check(rc == 0 and posts and posts[0]["body"].get("service_tier") == "flex", f"Flex is the default: {posts[:1] and posts[0]['body'].get('service_tier')!r}")
+n0 = len(preqs())
+out, rc = run(["-m", "google:gemini-4-neon", "--yolo", "-p", "FLEX503 hello"], env=ENVK)   # two sheds: waits of 5 and 10 s
+posts = cc_since(n0, "google")
+check(rc == 0 and "Echo: FLEX503 hello" in out and len(posts) == 3 and all(r["body"].get("service_tier") == "flex" for r in posts),
+      f"a 503 is called again, as Flex, until it is answered: rc={rc} calls={len(posts)} {out[-300:]!r}")
+check("Gemini Flex is busy (503): trying again in 5 s" in out and "in 10 s" in out, f"the waits are said: {out[-300:]!r}")
+n0 = len(preqs())
+out, rc = run(["-m", "google:gemini-4-neon", "--yolo", "-p", "FLEX400 hello"], env=ENVK)
+posts = cc_since(n0, "google")
+check(rc == 0 and "Echo: FLEX400 hello" in out and len(posts) == 2 and posts[0]["body"].get("service_tier") == "flex" and "service_tier" not in posts[1]["body"]
+      and "does not take the flex tier" in out, f"a 400 about the tier is sent again at Standard, and said: rc={rc} calls={len(posts)} {out[-300:]!r}")
+open(CFG2_FILE, "w").write("memory=0\nmemory_idle=0\nservice_tier.google=standard\n")
+n0 = len(preqs())
+out, rc = run(["-m", "google:gemini-4-neon", "--yolo", "-p", "FLEX503 hello"], env=ENVK)
+posts = cc_since(n0, "google")
+check(rc == 0 and len(posts) == 1 and "service_tier" not in posts[0]["body"], f"service_tier.google=standard leaves the field out: rc={rc} calls={len(posts)}")
+open(CFG2_FILE, "w").write("memory=0\nmemory_idle=0\nservice_tier.google=priority\n")
+n0 = len(preqs())
+out, rc = run(["-m", "google:gemini-4-neon", "--yolo", "-p", "FLEX503 hello"], env=ENVK)
+posts = cc_since(n0, "google")
+check(rc == 0 and len(posts) == 1 and posts[0]["body"].get("service_tier") == "priority", f"priority is sent as it is, and not waited on as Flex: rc={rc} calls={len(posts)}")
+open(CFG2_FILE, "w").write("memory=0\nmemory_idle=0\n")
+
 print("test loop guard: the model is asked to review and the work goes on; one that ignores it is stopped, leaving no call unanswered")
 LOOP_WORK = os.path.realpath(tempfile.mkdtemp(prefix="crowloop_"))   # its own folder: --continue resumes the newest session here, not another section's
 cfg_before = open(CFG2_FILE).read()

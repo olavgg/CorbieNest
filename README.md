@@ -34,7 +34,7 @@ confirmed before it runs.
 - **More tools.** MCP servers over stdio (`/mcp`), background bash commands you can read or stop
   later, a `todo_write` task list the model keeps for a request, and stream-json input and output.
 - **Providers.** Anthropic, xAI, OpenAI, Google (Gemini), DeepSeek and Kimi, and your own OpenAI-compatible hosts
-  (`/model add`). Request bodies can be gzipped for the providers that accept them (`/gzip`).
+  (`/model add`). Request bodies can be gzipped for the providers that accept them (`/gzip`). Gemini calls use the half-price Flex tier by default (`service_tier.google=standard` turns it off).
 - **Quiet transcript.** `/config bash hide` leaves the model's bash commands and their output out of the transcript
   (a command you are asked about still shows in the question); `/config read|grep|list|fetch|search|edit|write hide` drop the
   results of `read_file`, `grep`, `list_dir`, `web_fetch` and `web_search`, the diff of `edit_file` and the preview of `write_file`, and keep their call

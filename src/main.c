@@ -542,7 +542,22 @@ static cJSON *memory_call(cJSON *msgs, chat_stats *st, bool *aborted) {
         bool ok = body && provider_call_headers(model, hdrs, &keep, err, sizeof err);
         if (ok) {
             http_headers = hdrs;
-            int rc = http_request(provider_base_url(p), "POST", provider_chat_path(p), body, &out, NULL, NULL, &res);
+            int rc = 0; bool dropped = false;
+            const char *mid = model; provider_find(model, &mid);
+            for (int calls = 1;; calls++) {   /* a Flex call (Gemini) is made again after a 503/429, or at Standard when the model has no Flex: no terminal here to say so (the worker prints nothing: the note is quiet) */
+                rc = http_request(provider_base_url(p), "POST", provider_chat_path(p), body, &out, NULL, NULL, &res);
+                if (rc != 0 || res.aborted || !provider_body_flex(body)) break;
+                if (!dropped && flex_refused(res.status, out.data)) {
+                    char *plain = provider_flex_refuse(p, mid, true) ? provider_without_tier(body) : NULL;
+                    if (!plain) break;
+                    free(body); body = plain; dropped = true; calls--;
+                } else {
+                    int wait = flex_retry_status(res.status) ? retry_delay_s(calls) : 0;
+                    if (wait <= 0) break;
+                    sleep((unsigned)wait);
+                }
+                sb_free(&out); sb_init(&out);
+            }
             http_headers = NULL;
             if (rc == 0) { *aborted = res.aborted; if (!*aborted) reply = provider_turn_reply(model, out.data, res.status, st, err, sizeof err); }
             else snprintf(err, sizeof err, "%s", res.err);
@@ -1273,7 +1288,7 @@ static void cmd_usage(const char *arg) {
             int kn = 0; double cost = usage_cost_usd(u->model, u->in, u->out, u->cr, u->cw, &kn);
             total += cost; priced = true;
             fmt_usd(cost, usd, sizeof usd);
-            sb_printf(&o, "≈ %s" C_DIM "  ($%g in · $%g out per million, %s)" C_RESET "\n", usd, pi, po, known == 2 ? "set with /usage price" : "list price");
+            sb_printf(&o, "≈ %s" C_DIM "  ($%g in · $%g out per million, %s)" C_RESET "\n", usd, pi, po, known == 2 ? "set with /usage price" : provider_cost_factor(u->model) < 1 ? "list price, billed at half on the Flex tier" : "list price");
         } else if (provider_find(u->model, NULL)) {
             unknown = true;
             sb_printf(&o, C_YELLOW "no price known" C_RESET C_DIM " — /usage price %s IN OUT" C_RESET "\n", u->model);
@@ -3296,6 +3311,10 @@ static void sub_run_collect(sub_run *r) {
     r->job = NULL;
     const char *model = r->sm ? r->sm : g_cfg.model;
     ratelimit_set(model, &res.rl);
+    if (rc == 0 && r->prov && flex_refused(res.status, body.data)) {   /* a model without Flex: the call goes out again at Standard (the body is built anew) */
+        const char *mid = model; provider_find(model, &mid);
+        if (provider_flex_refuse(r->prov, mid, false)) { sb_free(&body); sub_run_start(r); return; }
+    }
     chat_stats st; char err[512] = "";
     cJSON *reply = rc != 0 ? NULL : r->prov ? provider_turn_reply(model, body.data, res.status, &st, err, sizeof err)
                                             : ollama_chat_reply(body.data, res.status, true, &st, err, sizeof err);
@@ -3609,8 +3628,10 @@ static char *advisor_call(const char *sys, const char *user, const advisor_plan 
 /* " · ≈ $0.03" for a call to a model that has a price (estimated as /usage does), else nothing */
 static void cost_note(const char *model, const chat_stats *st, char *out, size_t n) {
     double pi, po; out[0] = 0;
-    if (!model_price(model, &pi, &po)) return;
-    char usd[32]; fmt_usd(((double)st->prompt_tokens * pi + (double)st->eval_tokens * po) / 1e6, usd, sizeof usd);
+    int known = model_price(model, &pi, &po);
+    if (!known) return;
+    double f = known == 1 ? provider_cost_factor(model) : 1;   /* a Flex call is billed at half of the list price */
+    char usd[32]; fmt_usd(((double)st->prompt_tokens * pi + (double)st->eval_tokens * po) * f / 1e6, usd, sizeof usd);
     snprintf(out, n, " · ≈ %s", usd);
 }
 
@@ -4753,13 +4774,15 @@ static void goal_finish(orch_run *r, int i) {
 }
 
 /* the worker's model call has come back: run the tools it asked for and call again, or take its report to the review */
-/* A gzipped call the server refused: the same body plain, as a job of its own (not an attempt of its own) */
-static bool worker_restart_plain(orch_worker *w) {
+/* A gzipped call the server refused: the same body plain, as a job of its own (not an attempt of its own); or, with drop_tier, a call
+ * the server refused for its Flex tier: the same body without it */
+static bool worker_restart_plain(orch_worker *w, bool drop_tier) {
     const provider_def *p = provider_find(worker_model(w), NULL);
     const char *hdrs[4]; sbuf keep; sb_init(&keep); char why[512] = "";
     if (!p || !w->plain || !provider_call_headers(worker_model(w), hdrs, &keep, why, sizeof why)) { sb_free(&keep); return false; }
+    if (drop_tier) { char *np = provider_without_tier(w->plain); if (np) { free(w->plain); w->plain = np; } }   /* a model without Flex: Standard */
     w->job = provider_turn_start(p, w->plain, hdrs, false, &w->gz);
-    w->gz_retry = w->job != NULL;
+    w->gz_retry = !drop_tier && w->job != NULL;
     sb_free(&keep);
     return w->job != NULL;
 }
@@ -4769,9 +4792,19 @@ static void worker_step(orch_run *r, int i) {
     sbuf body; sb_init(&body); http_result res;
     int rc = http_job_finish(w->job, &body, &res);
     w->job = NULL;
+    if (rc == 0 && worker_remote(w) && flex_refused(res.status, body.data)) {   /* a model without Flex: the same call at Standard */
+        const char *mid = worker_model(w); const provider_def *fp = provider_find(worker_model(w), &mid);
+        if (provider_flex_refuse(fp, mid, false)) {
+            sb_free(&body);
+            if (worker_restart_plain(w, true)) return;
+            printf("    " C_RED "[%d] ⎿ the model call could not be sent again without Flex" C_RESET "\n", i + 1);
+            task_end(w, T_FAILED, "failed: the model call could not be sent again");
+            return;
+        }
+    }
     if (rc == 0 && w->gz && gzip_refused(res.status, body.data)) {
         sb_free(&body);
-        if (worker_restart_plain(w)) return;   /* the job on its way is collected by the loop, as the first was */
+        if (worker_restart_plain(w, false)) return;   /* the job on its way is collected by the loop, as the first was */
         printf("    " C_RED "[%d] ⎿ the model call could not be sent again without gzip" C_RESET "\n", i + 1);
         task_end(w, T_FAILED, "failed: the model call could not be sent again");
         return;

@@ -18,6 +18,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 static const provider_def PROVIDERS[] = {
@@ -237,6 +238,62 @@ void provider_parse_model(const char *advisor, const char *json, model_info *mi)
     cJSON_Delete(j);
 }
 
+/* ---------- the service tier (Gemini's Flex) ----------
+ * Google's Chat Completions endpoint takes OpenAI's `service_tier` (aistudio.google.com/docs/openai: "flex" or "priority",
+ * "standard" when it is left out). Flex costs half the Standard price in return for queueing and best-effort capacity (a 503 or
+ * 429 when it is shed, no fallback to Standard of its own, retries with exponential backoff from base 5 s, a client timeout of
+ * ten minutes or more; aistudio.google.com/docs/flex-inference), so a call asks for it unless
+ * the config says service_tier.google=standard. A model that is not on the Flex list answers 400: it is sent standard for the
+ * rest of the session (what the docs say about streaming with Flex is nothing: the answer will show if it is refused). */
+#define TIER_REFUSED_MAX 24
+static char g_tier_refused[TIER_REFUSED_MAX][96];
+static int  g_n_tier_refused = 0;   /* how many were recorded: past the table the oldest is written over, so a refusal is always remembered (a resend must not be refused again) */
+
+static bool tier_refused_here(const char *model) {
+    for (int i = 0; i < g_n_tier_refused && i < TIER_REFUSED_MAX; i++) if (!strcmp(g_tier_refused[i], model)) return true;
+    return false;
+}
+
+const char *provider_service_tier(const provider_def *p, const char *model) {
+    if (!p || strcmp(p->name, "google") || (model && tier_refused_here(model))) return NULL;
+    const char *t = service_tier_saved("google");
+    if (!t) t = "flex";
+    return strcmp(t, "standard") ? t : NULL;
+}
+
+bool provider_flex_refuse(const provider_def *p, const char *model, bool quiet) {
+    const char *tier = model ? provider_service_tier(p, model) : NULL;
+    if (!tier) return false;
+    snprintf(g_tier_refused[g_n_tier_refused++ % TIER_REFUSED_MAX], sizeof g_tier_refused[0], "%s", model);
+    if (!quiet) printf(C_DIM "  %s does not take the %s tier: standard from now on, this session (service_tier.google=standard saves that)" C_RESET "\n", model, tier);
+    return true;
+}
+
+/* what a call to this model (as the session names it) costs against the list price: Flex is billed at half of Standard */
+double provider_cost_factor(const char *model) {
+    const char *mid = model;
+    const provider_def *p = model ? provider_find(model, &mid) : NULL;
+    const char *t = provider_service_tier(p, mid);
+    return t && !strcmp(t, "flex") ? 0.5 : 1;
+}
+
+char *provider_without_tier(const char *body) {
+    cJSON *j = cJSON_Parse(body ? body : "");
+    if (!j) return NULL;
+    cJSON_DeleteItemFromObjectCaseSensitive(j, "service_tier");
+    char *s = cJSON_PrintUnformatted(j);
+    cJSON_Delete(j);
+    return s;
+}
+
+bool provider_body_flex(const char *body) {
+    cJSON *j = cJSON_Parse(body ? body : "");
+    cJSON *t = j ? cJSON_GetObjectItemCaseSensitive(j, "service_tier") : NULL;
+    bool flex = cJSON_IsString(t) && !strcmp(t->valuestring, "flex");
+    cJSON_Delete(j);
+    return flex;
+}
+
 char *provider_request_body(const char *advisor, const model_info *mi, const provider_request *rq) {
     const char *model = ""; const provider_def *p = provider_find(advisor, &model);
     cJSON *req = cJSON_CreateObject();
@@ -249,6 +306,8 @@ char *provider_request_body(const char *advisor, const model_info *mi, const pro
         /* max_tokens is the deprecated name, and reasoning models refuse it */
         if (rq->max_tokens > 0) cJSON_AddNumberToObject(req, "max_completion_tokens", rq->max_tokens);
         if (level && strcmp(level, "on")) cJSON_AddStringToObject(req, "reasoning_effort", !strcmp(level, "off") ? "none" : level);
+        const char *tier = provider_service_tier(p, model);
+        if (tier) cJSON_AddStringToObject(req, "service_tier", tier);
     } else {
         cJSON_AddNumberToObject(req, "max_tokens", rq->max_tokens > 0 ? rq->max_tokens : 16000);
         cJSON_AddStringToObject(req, "system", rq->system ? rq->system : "");
@@ -306,6 +365,11 @@ static void status_error(const provider_def *p, const char *model, int status, c
     else if (status == 404) snprintf(err, n, "%s does not know a model '%s' (404: %s)", p->label, model, d);
     else if (status == 429) snprintf(err, n, "%s is rate-limiting the key, or its credit is used up (429: %s)", p->label, d);
     else snprintf(err, n, "%s answered %d: %s", p->label, status, d);
+    const char *t = provider_service_tier(p, model);
+    if (t && !strcmp(t, "flex") && flex_retry_status(status)) {   /* Flex sheds capacity: say how to leave the queue */
+        char said[640]; snprintf(said, sizeof said, "%s", err);
+        snprintf(err, n, "%s (the Flex tier sheds capacity under load, %d calls were made; service_tier.google=standard avoids the queue)", said, FLEX_TRIES);
+    }
 }
 
 char *provider_parse_reply(const char *advisor, const char *json, int status, chat_stats *st, char *err, size_t n) {
@@ -806,6 +870,8 @@ static char *cc_turn_body(const provider_def *p, const char *mid, cJSON *message
     if (max_tokens > 0 && !cc_google(p)) cJSON_AddNumberToObject(b, cc_openai(p) ? "max_completion_tokens" : "max_tokens", max_tokens);
     if (temperature >= 0) cJSON_AddNumberToObject(b, "temperature", temperature);
     if (effort && *effort && cc_effort_ok(p)) cJSON_AddStringToObject(b, "reasoning_effort", !strcmp(effort, "off") ? "none" : effort);
+    const char *tier = provider_service_tier(p, mid);
+    if (tier) cJSON_AddStringToObject(b, "service_tier", tier);
     /* Kimi's K2 thinking models keep their reasoning between turns only when asked to; corbienest does not
      * carry it, so thinking is off for them. kimi-k3 always reasons (reasoning_effort) and is left alone. */
     if (!strcmp(p->name, "kimi") && !strncmp(mid, "kimi-k2", 7)) {
@@ -1093,12 +1159,26 @@ int provider_gzip_probe(const char *advisor, char *said, size_t n) {
     return v;
 }
 
+/* A Flex call that sits in a queue may be silent for minutes: google asks for a client timeout of ten minutes or more */
+#define FLEX_IDLE_MS (15 * 60 * 1000)
+
+/* the pause between two Flex calls: false when the user stopped it (Esc/Ctrl-C, through the interrupt the request watches) */
+static bool flex_wait(int secs, void (*tick)(void *), void *ud) {
+    for (int i = 0; i < secs * 10; i++) {
+        if (http_interrupt_fd >= 0 && http_interrupt_check && http_interrupt_check()) return false;
+        if (tick) tick(ud);
+        struct timespec ts = { 0, 100 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+    return true;
+}
+
 /* a worker's call, started on a thread: its body gzipped when the provider takes it and allow_gzip is set.
  * *gzipped says whether it went gzipped (the caller restarts it plain if the server refuses that). */
 http_job *provider_turn_start(const provider_def *p, const char *plain, const char *const *hdrs, bool allow_gzip, bool *gzipped) {
     char *z = NULL; size_t zl = 0;
     bool gz = allow_gzip && wire_gzip(p, plain, false, &z, &zl);
-    http_job *j = http_job_start_bytes(provider_base_url(p), provider_chat_path(p), gz ? z : plain, gz ? zl : strlen(plain), gz, hdrs);
+    http_job *j = http_job_start_retry(provider_base_url(p), provider_chat_path(p), gz ? z : plain, gz ? zl : strlen(plain), gz, hdrs, provider_body_flex(plain));   /* a Flex call waits out a 503/429 on its own thread */
     free(z);
     *gzipped = gz && j;
     return j;
@@ -1125,14 +1205,33 @@ char *provider_chat(const char *advisor, const model_info *mi, const provider_re
     term_busy(rq->busy ? rq->busy : "consulting");
     sbuf out; sb_init(&out); http_result res;
     const char *path = p->style == PROVIDER_MESSAGES ? "/v1/messages" : "/chat/completions";
-    char *zbody; size_t zlen; bool gz = wire_gzip(p, body, false, &zbody, &zlen);
-    int rc = http_request_bytes(provider_base_url(p), "POST", path, gz ? zbody : body, gz ? zlen : strlen(body), gz, &out, NULL, NULL, &res);
-    if (gz && rc == 0 && !res.aborted && gzip_refused(res.status, out.data)) {   /* refused: the same call plain, once */
+    int rc = 0;
+    bool dropped = false;   /* the Flex tier taken out of the body after a refusal: once */
+    for (int calls = 1;; calls++) {
+        bool flex = provider_body_flex(body);
+        if (flex && http_idle_timeout_ms < FLEX_IDLE_MS) http_idle_timeout_ms = FLEX_IDLE_MS;   /* a Flex call may sit in a queue */
+        char *zbody; size_t zlen; bool gz = wire_gzip(p, body, false, &zbody, &zlen);
+        rc = http_request_bytes(provider_base_url(p), "POST", path, gz ? zbody : body, gz ? zlen : strlen(body), gz, &out, NULL, NULL, &res);
+        if (gz && rc == 0 && !res.aborted && gzip_refused(res.status, out.data)) {   /* refused: the same call plain, once */
+            sb_free(&out); sb_init(&out);
+            rc = http_request_bytes(provider_base_url(p), "POST", path, body, strlen(body), false, &out, NULL, NULL, &res);
+            if (rc == 0 && !res.aborted && res.status >= 200 && res.status <= 299) provider_gzip_refused(p);
+        }
+        free(zbody);
+        if (rc != 0 || res.aborted || !flex) break;
+        if (!dropped && flex_refused(res.status, out.data)) {   /* a model without Flex: the same call at Standard */
+            char *plain = provider_flex_refuse(p, model, false) ? provider_without_tier(body) : NULL;
+            if (!plain) break;
+            free(body); body = plain; dropped = true; calls--;
+            sb_free(&out); sb_init(&out);
+            continue;
+        }
+        int wait = flex_retry_status(res.status) ? retry_delay_s(calls) : 0;
+        if (wait <= 0) break;
+        printf(C_DIM "  Gemini Flex is busy (%d): trying again in %d s (call %d of %d)" C_RESET "\n", res.status, wait, calls + 1, FLEX_TRIES);
+        if (!flex_wait(wait, idle_tick, NULL)) { res.aborted = true; break; }
         sb_free(&out); sb_init(&out);
-        rc = http_request_bytes(provider_base_url(p), "POST", path, body, strlen(body), false, &out, NULL, NULL, &res);
-        if (rc == 0 && !res.aborted && res.status >= 200 && res.status <= 299) provider_gzip_refused(p);
     }
-    free(zbody);
     term_busy(NULL);
     http_idle_timeout_ms = idle_was;
     http_headers = NULL; http_idle = NULL; http_interrupt_fd = -1;
@@ -1600,14 +1699,39 @@ cJSON *provider_turn(cJSON *messages, cJSON *tools, chat_stats *stats, bool *abo
     http_result res;
     int idle_was = http_idle_timeout_ms;
     if (ollama_call.idle_ms > 0) http_idle_timeout_ms = ollama_call.idle_ms;
-    char *zbody; size_t zlen; bool gz = wire_gzip(p, body, false, &zbody, &zlen);
-    int rc = http_request_bytes(provider_base_url(p), "POST", path, gz ? zbody : body, gz ? zlen : strlen(body), gz, NULL, on_line, &c, &res);
-    if (gz && rc == 0 && !res.aborted && gzip_refused(res.status, c.error[0] ? c.error : c.raw.data) && !c.got_content && !c.think_tokens && !c.out_chunks) {
-        turn_restart(&c);   /* nothing was shown: the same call plain, once */
-        rc = http_request_bytes(provider_base_url(p), "POST", path, body, strlen(body), false, NULL, on_line, &c, &res);
-        if (rc == 0 && !res.aborted && res.status >= 200 && res.status <= 299) provider_gzip_refused(p);
+    int rc = 0;
+    bool dropped = false;   /* the Flex tier taken out of the body after a refusal: once */
+    for (int calls = 1;; calls++) {
+        bool flex = provider_body_flex(body);
+        if (flex && http_idle_timeout_ms < FLEX_IDLE_MS) http_idle_timeout_ms = FLEX_IDLE_MS;   /* a Flex call may sit in a queue */
+        char *zbody; size_t zlen; bool gz = wire_gzip(p, body, false, &zbody, &zlen);
+        rc = http_request_bytes(provider_base_url(p), "POST", path, gz ? zbody : body, gz ? zlen : strlen(body), gz, NULL, on_line, &c, &res);
+        bool nothing = !c.got_content && !c.think_tokens && !c.out_chunks;   /* nothing of the answer was shown: the call may be made again */
+        const char *said = c.error[0] ? c.error : c.raw.data;
+        if (gz && rc == 0 && !res.aborted && gzip_refused(res.status, said) && nothing) {
+            turn_restart(&c);   /* the same call plain, once */
+            rc = http_request_bytes(provider_base_url(p), "POST", path, body, strlen(body), false, NULL, on_line, &c, &res);
+            if (rc == 0 && !res.aborted && res.status >= 200 && res.status <= 299) provider_gzip_refused(p);
+            nothing = !c.got_content && !c.think_tokens && !c.out_chunks;
+            said = c.error[0] ? c.error : c.raw.data;
+        }
+        free(zbody);
+        if (rc != 0 || res.aborted || !flex || !nothing) break;
+        if (!dropped && flex_refused(res.status, said)) {   /* a model without Flex: the same call at Standard */
+            turn_spin_clear(&c);
+            char *plain = provider_flex_refuse(p, mid, false) ? provider_without_tier(body) : NULL;
+            if (!plain) break;
+            free(body); body = plain; dropped = true; calls--;
+            turn_restart(&c);
+            continue;
+        }
+        int wait = flex_retry_status(res.status) ? retry_delay_s(calls) : 0;
+        if (wait <= 0) break;
+        turn_spin_clear(&c);
+        printf(C_DIM "  Gemini Flex is busy (%d): trying again in %d s (call %d of %d), esc to stop" C_RESET "\n", res.status, wait, calls + 1, FLEX_TRIES);
+        turn_restart(&c);
+        if (!flex_wait(wait, turn_idle, &c)) { res.aborted = true; break; }
     }
-    free(zbody);
     http_idle_timeout_ms = idle_was;
     http_headers = NULL; http_idle = NULL; http_interrupt_fd = -1;
     term_busy(NULL);

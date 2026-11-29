@@ -287,6 +287,7 @@ bool  model_is_cloud(const char *name);           /* NAME:cloud / NAME-cloud */
 /* ---------- global config ---------- */
 typedef struct { char *model; double in, out; } price_entry;   /* USD per million tokens, set with /usage price */
 typedef struct { char *name; bool on; } gzip_entry;   /* whether a provider's request bodies go gzipped (/gzip); saved as gzip.NAME=1|0 */
+typedef struct { char *name, *tier; } tier_entry;   /* a provider's service tier (flex, standard, priority); saved as service_tier.NAME=TIER */
 typedef struct { char *model, *level; } effort_entry;   /* level: "off", "on", or one of the model's named levels */
 
 typedef struct {
@@ -303,6 +304,8 @@ typedef struct {
     int   n_prices;
     gzip_entry *gzips;     /* per provider: gzip request bodies on (1) or off (0), see gzip_get(); saved as gzip.NAME=1|0 */
     int   n_gzips;
+    tier_entry *tiers;     /* per provider: the service tier the user chose, see service_tier_saved(); saved as service_tier.NAME=TIER */
+    int   n_tiers;
     char *advisor;       /* the stronger model the agent may consult through the advisor tool (/advisor); NULL = none */
     int   advisor_ctx;   /* num_ctx of an advisor call; 0 = auto (see advisor_plan_for()) */
     char *subagent;      /* the model sub-agents (task) run on; NULL or the main model = the model doing the work (/subagent) */
@@ -413,6 +416,8 @@ int http_request_bytes(const char *base_url, const char *method, const char *pat
 typedef struct http_job http_job;
 http_job *http_job_start(const char *base_url, const char *path, const char *body, const char *const *headers);   /* headers NULL = none; NULL return = it could not be started */
 http_job *http_job_start_bytes(const char *base_url, const char *path, const char *body, size_t body_len, bool gzipped, const char *const *headers);   /* the body is copied */
+/* the same, and the thread calls again on a 503 or 429 after retry_delay_s() (at most FLEX_TRIES calls) when `retry` is set */
+http_job *http_job_start_retry(const char *base_url, const char *path, const char *body, size_t body_len, bool gzipped, const char *const *headers, bool retry);
 bool      http_job_done(http_job *j);
 void      http_job_cancel(http_job *j);                               /* it ends soon after, as aborted */
 int       http_job_finish(http_job *j, sbuf *out, http_result *res);  /* waits for it and frees it; returns as http_request() does */
@@ -984,6 +989,17 @@ bool  gzip_refused(int status, const char *answer);          /* the server could
 int   gzip_probe_verdict(int plain_status, int gz_status, const char *gz_answer);   /* 1 accepted, 0 refused, -1 no answer to go by (the plain call did not succeed, or the gzipped one failed another way) */
 bool  gzip_get(const char *name, bool *on);                  /* the saved setting for a provider; false = none saved */
 void  gzip_set(const char *name, bool on);                   /* saves it in the config (config_save writes it) */
+/* service tiers (Gemini's Flex, Priority): flex|standard|priority. The saved choice of a provider, NULL when none; it is set
+ * in the config as service_tier.NAME=TIER. Flex is the default of google (provider_service_tier() in provider.c). */
+bool  service_tier_ok(const char *tier);
+const char *service_tier_saved(const char *name);
+void  service_tier_set(const char *name, const char *tier);     /* NULL = forget it (config_save writes it) */
+/* Flex is sheddable: a 503 or 429 is capacity, and the call is made again after a pause that grows (5, 10, 20 s) for at most
+ * FLEX_TRIES calls in all. retry_delay_s(n) is the pause after the n-th failed call, 0 when there are no more. */
+#define FLEX_TRIES 4
+bool  flex_retry_status(int status);                         /* 503 and 429 */
+int   retry_delay_s(int failed_calls);
+bool  flex_refused(int status, const char *answer);          /* a 400 that says the model does not take the tier */
 void        effort_set(const char *model, const char *level);  /* NULL = forget it (does not save the config) */
 bool        effort_name_ok(const char *s);                     /* fit to store and to send: a-z 0-9 - _ */
 /* Can this model be set to `level`? 1 yes, 0 no, -1 it cannot be known: the model thinks but
@@ -1082,6 +1098,14 @@ const char *provider_chat_path(const provider_def *p);   /* "/chat/completions" 
 bool  provider_gzip_wanted(const provider_def *p);
 void  provider_gzip_refused(const provider_def *p);
 int   provider_gzip_probe(const char *advisor, char *said, size_t n);
+/* The service tier a call to this model is sent with: "flex" or "priority", NULL for standard. Only Google takes it; its default is
+ * flex (half the price, queued under load: aistudio.google.com/docs/flex-inference). provider_flex_refuse() is a model that answered 400 about
+ * the tier: it is sent standard from then on, this session; false when it was so already. provider_without_tier() is a body without it. */
+const char *provider_service_tier(const provider_def *p, const char *model);
+bool  provider_flex_refuse(const provider_def *p, const char *model, bool quiet);   /* quiet: no note (the memory worker has no terminal) */
+char *provider_without_tier(const char *body);
+bool  provider_body_flex(const char *body);                  /* the body asks for the flex tier (a job then waits out a 503/429) */
+double provider_cost_factor(const char *model);              /* 0.5 for a call at the flex tier, else 1 */
 http_job *provider_turn_start(const provider_def *p, const char *plain, const char *const *hdrs, bool allow_gzip, bool *gzipped);
 /* The headers of one call (the key). False when it cannot be made: not a hosted model, no key,
  * or a base URL that would send the key in the clear. The strings live in *keep. */
