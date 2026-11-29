@@ -1,5 +1,6 @@
 /* Hosted model APIs, named PROVIDER:MODEL — "xai:grok-4.7", "openai:gpt-5.2",
- * "anthropic:claude-opus-5". xAI, OpenAI, Google (Gemini), DeepSeek and Kimi speak Chat Completions: advisors, and the workers of /goal.
+ * "anthropic:claude-opus-5". xAI, OpenAI, Google (Gemini), DeepSeek and Kimi speak Chat Completions: advisors, and the workers of /goal;
+ * OpenAI, xAI and Google can also be the model that does the work (provider_works), through a streamed turn like Anthropic's.
  * Anthropic speaks the Messages API: a consultation (provider_chat) is one toolless question,
  * and a turn (provider_turn) is the model that does the work — tools, streaming, the same
  * conversation ollama_chat() speaks, translated at the wire.
@@ -20,16 +21,16 @@
 #include <unistd.h>
 
 static const provider_def PROVIDERS[] = {
-    { "xai",       "grok",   "xAI",       "XAI_API_KEY",       "XAI_BASE_URL",       "https://api.x.ai/v1",       PROVIDER_CHAT_COMPLETIONS, "grok-4.7", "Grok", false },
-    { "openai",    "chatgpt","OpenAI",    "OPENAI_API_KEY",    "OPENAI_BASE_URL",    "https://api.openai.com/v1", PROVIDER_CHAT_COMPLETIONS, "gpt-5.2", "ChatGPT", false },
+    { "xai",       "grok",   "xAI",       "XAI_API_KEY",       "XAI_BASE_URL",       "https://api.x.ai/v1",       PROVIDER_CHAT_COMPLETIONS, "grok-4.7", "Grok", false, true },
+    { "openai",    "chatgpt","OpenAI",    "OPENAI_API_KEY",    "OPENAI_BASE_URL",    "https://api.openai.com/v1", PROVIDER_CHAT_COMPLETIONS, "gpt-5.2", "ChatGPT", false, true },
     /* no /v1 in the base: ANTHROPIC_BASE_URL is written that way for the SDKs (and Claude Code) */
-    { "anthropic", "claude", "Anthropic", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "https://api.anthropic.com", PROVIDER_MESSAGES,         "claude-opus-5", "Claude", false },
+    { "anthropic", "claude", "Anthropic", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "https://api.anthropic.com", PROVIDER_MESSAGES,         "claude-opus-5", "Claude", false, false },   /* Messages: works by its style */
     /* verified against the vendors' docs (2026-10): DeepSeek's API is OpenAI-compatible at the root, Kimi's at /v1 */
-    { "deepseek",  "deepseek","DeepSeek","DEEPSEEK_API_KEY",  "DEEPSEEK_BASE_URL",  "https://api.deepseek.com",  PROVIDER_CHAT_COMPLETIONS, "deepseek-flash", "DeepSeek", false },
-    { "kimi",      "moonshot","Kimi",    "MOONSHOT_API_KEY",  "MOONSHOT_BASE_URL",  "https://api.moonshot.ai/v1", PROVIDER_CHAT_COMPLETIONS, "kimi-k2.6", "Kimi", false },
+    { "deepseek",  "deepseek","DeepSeek","DEEPSEEK_API_KEY",  "DEEPSEEK_BASE_URL",  "https://api.deepseek.com",  PROVIDER_CHAT_COMPLETIONS, "deepseek-flash", "DeepSeek", false, false },
+    { "kimi",      "moonshot","Kimi",    "MOONSHOT_API_KEY",  "MOONSHOT_BASE_URL",  "https://api.moonshot.ai/v1", PROVIDER_CHAT_COMPLETIONS, "kimi-k2.6", "Kimi", false, false },
     /* Gemini through its OpenAI-compatible endpoint (aistudio.google.com/docs/openai, read 2026-11): Bearer key, /chat/completions,
      * /models and /models/ID under /v1beta/openai. No trailing slash: the paths are added with their own. */
-    { "google",    "gemini", "Google",   "GEMINI_API_KEY",    "GEMINI_BASE_URL",    "https://generativelanguage.googleapis.com/v1beta/openai", PROVIDER_CHAT_COMPLETIONS, "gemini-4-neon", "Gemini", false },
+    { "google",    "gemini", "Google",   "GEMINI_API_KEY",    "GEMINI_BASE_URL",    "https://generativelanguage.googleapis.com/v1beta/openai", PROVIDER_CHAT_COMPLETIONS, "gemini-4-neon", "Gemini", false, true },
 };
 
 /* The hosts the user added (/model add), after the built-in table. A fixed array: a pointer from provider_at
@@ -39,6 +40,8 @@ static provider_def g_hosts[PROVIDER_HOSTS_MAX];
 static int g_nhosts = 0;
 
 int provider_host_count(void) { return g_nhosts; }
+
+bool provider_works(const provider_def *p) { return p && (p->style == PROVIDER_MESSAGES || p->works); }
 
 const provider_def *provider_at(int i) {
     if (i < 0) return NULL;
@@ -976,6 +979,18 @@ cJSON *provider_parse_models(const char *json) {
     }
     cJSON_Delete(j);
     return arr;
+}
+
+/* Whether a model of a provider's list can be the one that does the work. OpenAI's and Gemini's lists hold every model they serve —
+ * embeddings, images, speech, live audio, video, search previews — and a picker of those would offer what a chat turn cannot use. By name,
+ * as the lists say nothing else; a model this misses is still taken when named in full (/model PROVIDER:ID). */
+bool provider_model_chat(const provider_def *p, const char *id) {
+    if (!p || !id || !*id) return false;
+    if (p->style == PROVIDER_MESSAGES) return true;
+    static const char *NOT[] = { "embedding", "imagen", "image", "tts", "audio", "transcribe", "whisper", "moderation", "dall-e", "realtime",
+                                 "veo", "lyria", "genie", "-live", "search-preview", "robotics", "computer-use", "omni", "decision", NULL };
+    for (int i = 0; NOT[i]; i++) if (strcasestr(id, NOT[i])) return false;
+    return true;
 }
 
 /* The models the key in the environment can use, for the suggestions under the input field:

@@ -1042,8 +1042,8 @@ int    ollama_model_placement(const char *model, double *size, double *size_vram
 cJSON *parse_text_tool_calls(const char *content);
 
 /* ---------- provider.c: hosted model APIs ----------
- * A hosted model, named PROVIDER:MODEL — "xai:grok-4.7", "openai:gpt-5.2", "anthropic:claude-opus-5"
- * (grok:, chatgpt: and claude: work too) — can be the advisor, or the model that does the work.
+ * A hosted model, named PROVIDER:MODEL — "xai:grok-4.7", "openai:gpt-5.2", "google:gemini-4-neon", "anthropic:claude-opus-5"
+ * (grok:, chatgpt:, gemini: and claude: work too) — can be the advisor, or (provider_works) the model that does the work.
  * The key comes from the environment and is never saved. A turn (provider_turn) speaks the same
  * conversation ollama_chat() does: the messages, the tools, a streamed reply, and an assistant
  * message of the same shape back. A consultation (provider_chat) stays one toolless question. */
@@ -1054,8 +1054,14 @@ typedef struct {
     provider_style style;                  /* Chat Completions (xAI, OpenAI) or Anthropic's Messages API */
     const char *example, *known_as;        /* a model of theirs and what people call them ("Grok"), for /advisor's explanation and suggestions */
     bool host;                             /* added by the user (/model add): an OpenAI-compatible endpoint; url_env is "" and example/known_as NULL */
+    bool works;                            /* a Chat Completions provider that can also be the model doing the work (OpenAI, xAI, Google): see provider_works() */
 } provider_def;
 #define PROVIDER_HOSTS_MAX 16   /* the hosts a user can add (/model add), after the built-in providers */
+/* Whether a provider's model can be the one that does the work (provider_turn): the Messages API always, a Chat Completions one when its
+ * table row says so. DeepSeek, Kimi and the hosts a user adds are advisors and /goal workers only — their tool streaming and reasoning rules are
+ * not known well enough to carry a whole session on. */
+bool provider_works(const provider_def *p);
+bool provider_model_chat(const provider_def *p, const char *id);   /* a model of its list that a chat turn can use (not an embedding, image, speech or live model) */
 const provider_def *provider_at(int i);   /* the providers in turn (built-in, then hosts), NULL past the last */
 const provider_def *provider_find(const char *advisor, const char **model);   /* NULL = a model on the Ollama server */
 const char *provider_base_url(const provider_def *p);

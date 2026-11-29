@@ -415,14 +415,16 @@ static bool g_sug_due = false;    /* a reply finished: the next prompt's idle mo
 static int  g_sug_seen = -1;      /* the conversation's length when a suggestion was last tried (one try per reply) */
 static int g_mem_pending = 0;     /* finished requests since the last flush */
 
-/* The model that does the work is a local one, or Anthropic (anthropic:MODEL / claude:MODEL).
- * xAI, OpenAI, DeepSeek and Kimi stay advisors here: a turn never sends their prefix to Ollama, and the sub-agents
- * and /model stay Ollama or Anthropic. The workers of /goal may be any of them (worker_remote()). */
+/* The model that does the work is a local one, or a hosted one that can (provider_works): Anthropic (anthropic:MODEL / claude:MODEL),
+ * OpenAI, xAI or Google (google:MODEL / gemini:MODEL). DeepSeek, Kimi and the hosts a user adds stay advisors here: a turn never sends
+ * their prefix to Ollama, and the sub-agents and /model do not offer them. The workers of /goal may be any of them (worker_remote()).
+ * model_messages() is the narrower question — the Messages API, whose thinking blocks and signatures the conversation carries. */
 static bool model_messages(const char *name) {
     const provider_def *p = name ? provider_find(name, NULL) : NULL;
     return p && p->style == PROVIDER_MESSAGES;
 }
-static bool model_hosted(void) { return model_messages(g_cfg.model); }
+static bool model_works(const char *name) { return provider_works(name ? provider_find(name, NULL) : NULL); }
+static bool model_hosted(void) { return model_works(g_cfg.model); }
 /* "" is the working model when none is chosen yet (no Ollama model, no provider key): the screen starts and
  * says so, and nothing is sent until /model picks one. NULL is "not read yet" (refresh_model_caps picks). */
 static bool model_set(void) { return g_cfg.model && *g_cfg.model; }
@@ -437,7 +439,7 @@ static cJSON *model_chat(cJSON *messages, cJSON *tools, chat_stats *stats, bool 
         return NULL;
     }
     const provider_def *p = provider_find(model, NULL);
-    if (p && p->style == PROVIDER_MESSAGES) return provider_turn(messages, tools, stats, aborted);
+    if (provider_works(p)) return provider_turn(messages, tools, stats, aborted);
     if (p) {
         *aborted = false;
         if (stats) memset(stats, 0, sizeof *stats);
@@ -524,7 +526,7 @@ static cJSON *memory_messages(int first, int total, const char *base) {
 }
 
 /* The one model call of an update, with no terminal in it (the worker runs it too): one unstreamed request to the
- * model that does the work, Ollama's /api/chat or a Messages provider. NULL: no answer (*aborted if it was stopped). */
+ * model that does the work, Ollama's /api/chat or a hosted provider's. NULL: no answer (*aborted if it was stopped). */
 static cJSON *memory_call(cJSON *msgs, chat_stats *st, bool *aborted) {
     memset(st, 0, sizeof *st); *aborted = false;
     const char *model = g_cfg.model;
@@ -534,7 +536,7 @@ static cJSON *memory_call(cJSON *msgs, chat_stats *st, bool *aborted) {
      * runaway generation cannot hang the prompt */
     ollama_call.think = 0; ollama_call.num_predict = MEMORY_MAX_TOKENS; ollama_call.busy = "updating memory";
     const provider_def *p = provider_find(model, NULL);
-    if (p && p->style == PROVIDER_MESSAGES) {
+    if (provider_works(p)) {
         char *body = provider_turn_request(msgs, NULL);
         const char *hdrs[4]; sbuf keep;
         bool ok = body && provider_call_headers(model, hdrs, &keep, err, sizeof err);
@@ -1878,7 +1880,7 @@ static void refresh_model_caps(bool quiet) {
     g_model_bad = false; g_model_err[0] = 0;
     if (g_cfg.model && !*g_cfg.model) return;   /* no model yet: nothing to look up */
     const provider_def *hosted = g_cfg.model ? provider_find(g_cfg.model, NULL) : NULL;
-    if (hosted && hosted->style != PROVIDER_MESSAGES) {
+    if (hosted && !provider_works(hosted)) {
         g_model_bad = true;
         snprintf(g_model_err, sizeof g_model_err, "%s is an advisor, not the model that does the work — use /advisor %s", hosted->label, g_cfg.model);
         if (!quiet) printf(C_RED "✗ %s" C_RESET "\n", g_model_err);
@@ -1886,7 +1888,7 @@ static void refresh_model_caps(bool quiet) {
     }
     if (hosted) {
         int rc = provider_model_info(g_cfg.model, &g_model_info, g_model_err, sizeof g_model_err);
-        g_model_info.tools = true;   /* the endpoint does not say; a Messages model does the work with the same tools */
+        g_model_info.tools = true;   /* the endpoint does not say; a hosted model does the work with the same tools */
         g_model_tools = true;
         g_model_max_ctx = g_model_info.context_length;
         g_placement_checked = true;   /* nothing is loaded here for /api/ps to place */
@@ -3198,11 +3200,11 @@ static bool parallel_runs_here(void) {
     const char *sm = batch_model_of(NULL);
     return batch_can_call(sm ? sm : g_cfg.model);
 }
-/* whether a model can be called by a batch: one of Ollama's, or a provider's that speaks Messages (what model_chat accepts too) */
+/* whether a model can be called by a batch: one of Ollama's, or a provider's that can do the work (what model_chat accepts too) */
 static bool batch_can_call(const char *name) {
     if (!name || !*name) return false;
     const provider_def *p = provider_find(name, NULL);
-    return !p || p->style == PROVIDER_MESSAGES;
+    return !p || provider_works(p);
 }
 /* whether a reply's calls can run as one batch: all task calls, at least two, all on the same model */
 static bool tasks_batchable(cJSON *calls) {
@@ -6057,17 +6059,24 @@ static void cmd_model_host(const char *arg) {
     printf(C_DIM "  use it as /advisor %s:MODEL, or a /goal worker; %s must be exported before corbienest starts (it is never saved)" C_RESET "\n", p->name, p->key_env);
 }
 
-/* /model's picker: the Ollama server's models, then the hosted ones that can do the work (the Messages
- * providers, named "anthropic:ID"). xAI and OpenAI are advisors only and are not offered here. A list
- * that cannot be had says why, under the menu's place; the menu is empty only when both are. */
+/* /model's picker: the Ollama server's models, then the hosted ones that can do the work ("anthropic:ID", "openai:ID",
+ * "google:ID", "xai:ID"): Anthropic's always, so that it says why when its key is missing, and those of the others whose key is in the
+ * environment. Their lists hold every model a provider serves, so embeddings, images and speech are left out (provider_model_chat).
+ * A list that cannot be had says why, under the menu's place; the menu is empty only when all are. */
 static void cmd_model_picker(void) {
     cJSON *list = ollama_list_models();   /* NULL: the server is down, and it has said so */
-    const provider_def *hp = NULL, *p;
-    for (int i = 0; (p = provider_at(i)); i++) if (p->style == PROVIDER_MESSAGES && !hp) hp = p;
-    const char *why = NULL;
-    cJSON *hosted = hp ? model_list_get(provider_slot_of(hp), hp, &why) : NULL;
-    int nl = list ? cJSON_GetArraySize(list) : 0, nh = hosted ? cJSON_GetArraySize(hosted) : 0, n = nl + nh;
-    if (hp && !hosted && why) printf(C_DIM "%s models: %s" C_RESET "\n", hp->label, why);
+    const provider_def *p;
+    const provider_def *hp[8]; cJSON *hl[8]; int nhp = 0, nh = 0;
+    for (int i = 0; (p = provider_at(i)) && nhp < 8; i++) {
+        const char *key = getenv(p->key_env);
+        if (!provider_works(p) || (p->style != PROVIDER_MESSAGES && !(key && *key))) continue;
+        const char *why = NULL;
+        cJSON *l = model_list_get(provider_slot_of(p), p, &why);
+        if (!l && why) printf(C_DIM "%s models: %s" C_RESET "\n", p->label, why);
+        hp[nhp] = p; hl[nhp] = l; nhp++;
+        nh += l ? cJSON_GetArraySize(l) : 0;
+    }
+    int nl = list ? cJSON_GetArraySize(list) : 0, n = nl + nh;
     if (n == 0) { if (list) printf(C_YELLOW "no models installed — run: ollama pull <model>" C_RESET "\n"); cJSON_Delete(list); return; }
     const char **names = xmalloc(sizeof(char*) * (size_t)n);
     const char **descs = xmalloc(sizeof(char*) * (size_t)n);
@@ -6084,26 +6093,30 @@ static void cmd_model_picker(void) {
         char *dt = sb_detach(&d); own[nown++] = dt; descs[i] = dt;
         if (g_cfg.model && !strcmp(names[i], g_cfg.model)) current = i;
     }
-    for (int j = 0; j < nh; j++) {
-        int i = nl + j;
-        cJSON *m = cJSON_GetArrayItem(hosted, j);
-        cJSON *id = cJSON_GetObjectItemCaseSensitive(m, "id"), *name = cJSON_GetObjectItemCaseSensitive(m, "name");
-        if (!cJSON_IsString(id)) { names[i] = descs[i] = ""; continue; }
-        sbuf nm; sb_init(&nm); sb_printf(&nm, "%s:%s", hp->name, id->valuestring);
-        char *nt = sb_detach(&nm); own[nown++] = nt; names[i] = nt;
-        sbuf d; sb_init(&d);
-        sb_printf(&d, "%s%s%s", hp->label, cJSON_IsString(name) ? " · " : "", cJSON_IsString(name) ? name->valuestring : "");
-        char *dt = sb_detach(&d); own[nown++] = dt; descs[i] = dt;
-        if (g_cfg.model && !strcmp(names[i], g_cfg.model)) current = i;
+    int k = nl;   /* the rows so far: a hosted model that is no chat model is not a row */
+    for (int h = 0; h < nhp; h++) {
+        cJSON *m;
+        cJSON_ArrayForEach(m, hl[h]) {
+            cJSON *id = cJSON_GetObjectItemCaseSensitive(m, "id"), *name = cJSON_GetObjectItemCaseSensitive(m, "name");
+            if (!cJSON_IsString(id) || !provider_model_chat(hp[h], id->valuestring)) continue;
+            sbuf nm; sb_init(&nm); sb_printf(&nm, "%s:%s", hp[h]->name, id->valuestring);
+            char *nt = sb_detach(&nm); own[nown++] = nt; names[k] = nt;
+            sbuf d; sb_init(&d);
+            sb_printf(&d, "%s%s%s", hp[h]->label, cJSON_IsString(name) ? " · " : "", cJSON_IsString(name) ? name->valuestring : "");
+            char *dt = sb_detach(&d); own[nown++] = dt; descs[k] = dt;
+            if (g_cfg.model && !strcmp(names[k], g_cfg.model)) current = k;
+            k++;
+        }
     }
-    int r = term_select("Select model", names, descs, n, current);
+    n = k;
+    int r = n > 0 ? term_select("Select model", names, descs, n, current) : -1;
     if (r >= 0) {
         free(g_cfg.model); g_cfg.model = xstrdup(names[r]);
         refresh_model_caps(false); config_save();
         printf(C_GREEN "✓ model set to %s" C_RESET "%s%s\n", g_cfg.model, g_model_tools ? "" : C_DIM " (chat-only: no tool support)" C_RESET, model_effort_note());
     } else printf(C_DIM "model unchanged: %s" C_RESET "\n", g_cfg.model);
     for (int i = 0; i < nown; i++) free(own[i]);
-    free(own); free(names); free(descs); cJSON_Delete(list);   /* (the hosted list is the cache's: not freed here) */
+    free(own); free(names); free(descs); cJSON_Delete(list);   /* (the hosted lists are the cache's: not freed here) */
 }
 
 /* ---------- /effort: how hard a model thinks ----------
@@ -6258,7 +6271,7 @@ static void cmd_subagent(const char *arg) {
         return;
     }
     const provider_def *pv = provider_find(arg, NULL);
-    if (pv && pv->style != PROVIDER_MESSAGES) { printf(C_RED "✗ %s is an advisor only: the sub-agents need a model that does the work (a local one, or anthropic:)" C_RESET "\n", pv->label); return; }
+    if (pv && !provider_works(pv)) { printf(C_RED "✗ %s is an advisor only: the sub-agents need a model that does the work (a local one, or anthropic:, openai:, xai:, google:)" C_RESET "\n", pv->label); return; }
     char *prev = g_cfg.subagent;
     g_cfg.subagent = xstrdup(arg);
     if (!subagent_info()) { free(g_cfg.subagent); g_cfg.subagent = prev; printf(C_RED "✗ %s" C_RESET "\n", g_subagent_err); return; }
@@ -7153,8 +7166,9 @@ static cJSON *model_list_get(int slot, const provider_def *p, const char **why) 
 static void sug_add(term_sug **v, int *n, const char *text, const char *desc, bool open);
 
 /* What /advisor or /model could be given besides its options: an installed model, or a hosted
- * provider's prefix — and behind the prefix, the models its key can use. /model only offers
- * Anthropic (it can do the work; xAI and OpenAI stay advisors). The providers come before the
+ * provider's prefix — and behind the prefix, the models its key can use. /model only offers the
+ * providers that can do the work (provider_works: Anthropic, OpenAI, xAI, Google; DeepSeek and Kimi stay advisors),
+ * and of their models those a chat can use (provider_model_chat). The providers come before the
  * installed models (those can be many, and a hosted one is what nobody would guess is there);
  * of the models, names that start with what was typed come first, then those that contain it. */
 static void suggest_advisor(const char *word, term_sug **items, int *n, bool working) {
@@ -7165,7 +7179,7 @@ static void suggest_advisor(const char *word, term_sug **items, int *n, bool wor
         sbuf probe; sb_init(&probe); sb_append(&probe, word, (size_t)(colon - word) + 1); sb_putc(&probe, 'x');
         pv = provider_find(probe.data, NULL);
         sb_free(&probe);
-        if (working && pv && pv->style != PROVIDER_MESSAGES) pv = NULL;   /* xAI and OpenAI are advisors; /model does not offer them */
+        if (working && pv && !provider_works(pv)) pv = NULL;   /* an advisor only: /model does not offer it */
     }
     cJSON *m;
     if (pv) {
@@ -7182,6 +7196,7 @@ static void suggest_advisor(const char *word, term_sug **items, int *n, bool wor
         for (int pass = 0; pass < 2; pass++) cJSON_ArrayForEach(m, list) {
             cJSON *id = cJSON_GetObjectItemCaseSensitive(m, "id"), *name = cJSON_GetObjectItemCaseSensitive(m, "name");
             bool starts = !strncasecmp(id->valuestring, rest, rl);
+            if (working && !provider_model_chat(pv, id->valuestring)) continue;
             if (*n >= MODEL_SUG_MAX || (pass == 0 ? !starts : starts || rl < 2 || !strcasestr(id->valuestring, rest))) continue;
             sbuf t; sb_init(&t); sb_append(&t, word, (size_t)(colon - word) + 1); sb_puts(&t, id->valuestring);
             sug_add(items, n, t.data, cJSON_IsString(name) ? name->valuestring : NULL, false);
@@ -7190,7 +7205,7 @@ static void suggest_advisor(const char *word, term_sug **items, int *n, bool wor
         return;
     }
     for (int i = 0; (p = provider_at(i)); i++) {   /* by either name: "grok", "chatgpt" and "claude" are what people type */
-        if (working && p->style != PROVIDER_MESSAGES) continue;
+        if (working && !provider_works(p)) continue;
         char pre[48], desc[160]; snprintf(pre, sizeof pre, "%s:", p->name);
         if (strncasecmp(pre, word, wl) && (!p->alias || strncasecmp(p->alias, word, wl))) continue;
         const char *key = getenv(p->key_env);
@@ -7198,12 +7213,13 @@ static void suggest_advisor(const char *word, term_sug **items, int *n, bool wor
         sug_add(items, n, pre, desc, true);
     }
     if (working) for (int i = 0; (p = provider_at(i)); i++) {   /* the hosted models that do the work: "anthropic:ID", found by what is typed of it */
-        if (p->style != PROVIDER_MESSAGES) continue;
+        const char *pkey = getenv(p->key_env);
+        if (!provider_works(p) || (p->style != PROVIDER_MESSAGES && !(pkey && *pkey))) continue;   /* a list is asked for only where a key is set (Anthropic's says so when it is not) */
         const char *why;
         cJSON *hl = model_list_get(provider_slot_of(p), p, &why);
         for (int pass = 0; pass < 2; pass++) cJSON_ArrayForEach(m, hl) {
             cJSON *id = cJSON_GetObjectItemCaseSensitive(m, "id"), *name = cJSON_GetObjectItemCaseSensitive(m, "name");
-            if (!cJSON_IsString(id)) continue;
+            if (!cJSON_IsString(id) || !provider_model_chat(p, id->valuestring)) continue;
             sbuf t; sb_init(&t); sb_printf(&t, "%s:%s", p->name, id->valuestring);
             bool starts = !strncasecmp(t.data, word, wl);
             if (*n < MODEL_SUG_MAX && (pass == 0 ? starts : !starts && wl >= 2 && strcasestr(t.data, word))) {
@@ -7675,19 +7691,19 @@ static void usage(void) {
            "  -h, --help           this help\n");
 }
 
-/* No model in the config and none on the Ollama server: the first provider that speaks Messages (Anthropic)
- * with its key in the environment becomes the working model, for this run only (it is not saved). Only the
- * Messages providers can do the work; the others are advisors. Returns false when there is no key. */
+/* No model in the config and none on the Ollama server: a provider that can do the work and has its key in the environment becomes
+ * the working model, for this run only (it is not saved) — Anthropic first, then Google, OpenAI and xAI, by what is in the table.
+ * The others are advisors. Returns false when there is no key. */
 static bool hosted_fallback(bool quiet) {
     const provider_def *p = NULL;
-    for (int i = 0; (p = provider_at(i)) != NULL; i++) {
-        if (p->style != PROVIDER_MESSAGES) continue;
-        const char *key = getenv(p->key_env);
-        if (key && *key) break;
-        p = NULL;
-    }
+    for (int pass = 0; pass < 2 && !p; pass++)   /* pass 0: the Messages providers; pass 1: the rest that can work */
+        for (int i = 0; (p = provider_at(i)) != NULL; i++) {
+            if (!provider_works(p) || (p->style == PROVIDER_MESSAGES) != (pass == 0)) continue;
+            const char *key = getenv(p->key_env);
+            if (key && *key) break;
+        }
     if (!p) {
-        snprintf(g_model_err, sizeof g_model_err, "no model yet: ollama has none at %s — ollama pull <model>, set ANTHROPIC_API_KEY, or /model", g_cfg.host);
+        snprintf(g_model_err, sizeof g_model_err, "no model yet: ollama has none at %s — ollama pull <model>, set ANTHROPIC_API_KEY (or GEMINI_API_KEY, OPENAI_API_KEY, XAI_API_KEY), or /model", g_cfg.host);
         return false;
     }
     char m[256]; snprintf(m, sizeof m, "%s:%s", p->name, p->example);

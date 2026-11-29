@@ -1429,7 +1429,7 @@ check(s.expect("Tool said: REPORT", 15), "its report comes back to the main mode
 sub = [r for r in requests() if r["messages"][0]["role"] == "system" and "You are a sub-agent" in r["messages"][0]["content"]]
 check(sub and sub[-1]["model"] == "fake-levels:latest" and sub[-1].get("think") == "low", f"the sub-agent's call is to that model, at its effort: {sub[-1:]!r}")
 s.send("/subagent nosuchmodel:1b\r"); check(s.expect("does not know a model"), "an unknown model is refused there and then")
-s.send("/subagent xai:grok-fake\r"); check(s.expect("is an advisor only"), "an advisor-only provider is refused: it could not do the sub-agents' work")
+s.send("/subagent deepseek:deepseek-fake\r"); check(s.expect("is an advisor only"), "an advisor-only provider is refused: it could not do the sub-agents' work")
 s.send("/subagent default\r"); check(s.expect("run on the model doing the work"), "/subagent default")
 os.remove(os.path.join(WORK, "hay.txt"))
 print("test interactive: the options the model offers come up as a picker; the choice is the next message")
@@ -2605,18 +2605,19 @@ s.send("/advisor effort on\r"); check(seen(s, "advisor effort: on"), "a thinking
 s.send("\x04"); s.close()
 check(key_nowhere() is None, f"still nowhere: {key_nowhere()!r}")
 
-print("test interactive: /model completes a local name and an Anthropic one")
+print("test interactive: /model completes a local name and a hosted one that can do the work")
 s = Session(["-m", "fake-coder:latest", "--yolo"], env=ENVK); s.expect("Ctrl-D to quit")
 s.send("\x15"); s.expect("(no such text)", 0.5)
 s.send("/model fake-co"); s.send("\t"); check(s.expect("/model fake-coder:latest", 5), "a typed local name is completed by Tab, and the list is not needed for it")
 s.send("\x15"); s.expect("(no such text)", 0.5)
-s.send("/model xai"); s.send("\t"); s.expect("(no such text)", 0.8)
-check("xai:grok" not in since_send(s) and "grok-fake" not in since_send(s), f"an advisor-only provider is not offered on /model: {since_send(s)[-200:]!r}")
+s.send("/model deepseek"); s.send("\t"); s.expect("(no such text)", 0.8)
+check("deepseek:" not in since_send(s), f"an advisor-only provider is not offered on /model: {since_send(s)[-200:]!r}")
 s.send("\x15"); s.expect("(no such text)", 0.5)
 s.send("/model fake-co"); s.send("\t\r"); check(s.expect("model set to fake-coder:latest"), "Enter sets it")
 s.send("/model "); view = listed()
-check("anthropic:" in view and "fake-coder:latest" in view and "the model that does the work" in view and "xai:" not in view and "openai:" not in view,
-      f"a bare argument offers Anthropic and the installed models: {view!r}")
+check("anthropic:" in view and "openai:" in view and "xai:" in view and "google:" in view and "fake-coder:latest" in view and "the model that does the work" in view
+      and "deepseek:" not in view and "kimi:" not in view,
+      f"a bare argument offers the providers that can do the work (not DeepSeek or Kimi) and the installed models: {view!r}")
 s.send("anthropic"); s.send(":"); view = listed()
 check("anthropic:claude-fake-opus" in view and "Claude Fake Haiku" in view and "grok-fake" not in view,
       f"behind anthropic: its own models are listed: {view!r}")
@@ -2624,8 +2625,10 @@ s.send("laude-fake-hai"); s.send("\t\r"); check(s.expect("model set to anthropic
 s.send("/model claude:"); s.send("c"); view = listed()
 check("claude:claude-fake-opus" in view and "claude:claude-fake-haiku" in view and "grok-fake" not in view,
       f"claude: is the same list, under the name that was typed: {view!r}")
+s.send("\x03"); s.send("/model deepseek"); s.send(":"); view = listed()
+check("deepseek-flash" not in view and "deepseek:deepseek" not in view, f"deepseek: is not completed on /model: {view!r}")   # (the typed "deepseek:" is on the field's line)
 s.send("\x03"); s.send("/model xai"); s.send(":"); view = listed()
-check("grok-fake" not in view and "xai:grok" not in view, f"xai: is not completed on /model: {view!r}")   # (the typed "xai:" is on the field's line)
+check("xai:grok-fake" in view, f"xai: is completed on /model, as it can do the work: {view!r}")
 s.send("\x03"); s.send("/model\r"); check(s.expect("Select model"), "Enter with no name still opens the local picker")
 s.send("think"); time.sleep(0.2); s.send("\r"); check(s.expect("model set to fake-thinker:latest"), "and typing in it still filters")
 s.send("\x04"); s.close()

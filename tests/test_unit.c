@@ -2373,6 +2373,23 @@ static void test_provider(void) {
     unsetenv("GEMINI_BASE_URL"); CHECK_STR(provider_base_url(p), "https://generativelanguage.googleapis.com/v1beta/openai");
     setenv("GEMINI_BASE_URL", "http://127.0.0.1:9/gemini", 1); CHECK_STR(provider_base_url(p), "http://127.0.0.1:9/gemini"); unsetenv("GEMINI_BASE_URL");
     CHECK_STR(provider_chat_path(p), "/chat/completions");
+    /* who can be the model doing the work: Anthropic by its API, OpenAI, xAI and Google by their row; DeepSeek, Kimi and added hosts only advise */
+    CHECK(provider_works(provider_find("anthropic:x", NULL)) && provider_works(provider_find("openai:x", NULL)) && provider_works(provider_find("xai:x", NULL)) && provider_works(provider_find("gemini:x", NULL)));
+    CHECK(!provider_works(provider_find("deepseek:x", NULL)) && !provider_works(provider_find("kimi:x", NULL)) && !provider_works(NULL));
+    {
+        char herr[160];
+        CHECK(provider_host_add("works-test", "https://x.example/v1", NULL, herr, sizeof herr) == 0 && !provider_works(provider_find("works-test:x", NULL)));
+        CHECK(provider_host_remove("works-test"));
+    }
+    /* the models of a list that a chat turn can use */
+    const provider_def *gp = provider_find("google:x", NULL), *op = provider_find("openai:x", NULL), *ap = provider_find("anthropic:x", NULL);
+    CHECK(provider_model_chat(gp, "gemini-4-neon") && provider_model_chat(gp, "gemini-3.8-flash") && provider_model_chat(gp, "gemini-2.5-pro"));
+    CHECK(!provider_model_chat(gp, "gemini-embedding-2") && !provider_model_chat(gp, "gemini-3.8-flash-tts") && !provider_model_chat(gp, "gemini-3.1-flash-image")
+          && !provider_model_chat(gp, "gemini-3.8-live") && !provider_model_chat(gp, "imagen-4.0-generate") && !provider_model_chat(gp, "veo-3.1-generate-preview")
+          && !provider_model_chat(gp, "gemini-omni-1.2-flash") && !provider_model_chat(gp, "gemini-robotics-er-2-preview"));
+    CHECK(provider_model_chat(op, "gpt-5.2") && provider_model_chat(op, "o3") && !provider_model_chat(op, "text-embedding-3-large") && !provider_model_chat(op, "whisper-1")
+          && !provider_model_chat(op, "gpt-4o-mini-tts") && !provider_model_chat(op, "omni-moderation-latest") && !provider_model_chat(op, "gpt-4o-realtime-preview") && !provider_model_chat(op, "dall-e-3"));
+    CHECK(provider_model_chat(ap, "claude-opus-5") && !provider_model_chat(gp, "") && !provider_model_chat(NULL, "gpt-5.2"));
     CHECK(!provider_find("qwen3:32b", NULL) && !provider_find("gpt-oss:120b-cloud", NULL) && !provider_find("xai:", NULL) && !provider_find(NULL, NULL));
     CHECK(provider_at(0) && !strcmp(provider_at(0)->name, "xai") && provider_at(0)->example && !provider_at(99) && !provider_at(-1));
     cJSON *ml = provider_parse_models("{\"data\":[{\"id\":\"claude-opus-5\",\"display_name\":\"Claude Opus 5\"},{\"id\":\"gpt-5.2\"},{\"object\":\"model\"}],\"has_more\":false}");
