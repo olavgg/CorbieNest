@@ -988,6 +988,10 @@ static const struct { const char *name; double in, out, cache; } LIST_PRICES[] =
     { "openai:gpt-4.1", 2, 8, 0.25 },         { "openai:gpt-4.1-mini", 0.40, 1.60, 0.25 }, { "openai:gpt-4.1-nano", 0.10, 0.40, 0.25 },
     { "openai:gpt-4o", 2.50, 10, 0.50 },      { "openai:gpt-4o-mini", 0.15, 0.60, 0.50 },
     { "openai:o3", 2, 8, 0.25 },              { "openai:o3-pro", 20, 80, 1 },        { "openai:o3-mini", 1.10, 4.40, 0.50 },   { "openai:o4-mini", 1.10, 4.40, 0.25 },
+    /* Gemini 4 (aistudio.google.com/docs/pricing, read 2026-11-29; standard tier, implicit caching only). Carbon and Argon are
+     * 2/10 until 2026-11-30 and 4/20 from the day after: the later figure is the one listed */
+    { "google:gemini-4-carbon", 4, 20, 0.05 }, { "google:gemini-4-argon", 4, 20, 0.05 },
+    { "google:gemini-4-neon", 3, 15, 0.05 },   { "google:gemini-4-hydrogen", 1.50, 7.50, 0.05 },
     { "xai:grok-4.7", 2, 6, 0.25 },           { "xai:grok-4.6", 2, 6, 0.25 },           { "xai:grok-4.5", 2, 6, 0.15 },
     { "xai:grok-4.3", 1.25, 2.50, 0.16 },     { "xai:grok-4.20", 1.25, 2.50, 0.16 },    { "xai:grok-4.20-multi-agent", 1.25, 2.50, 0.16 }, { "xai:grok-build-0.1", 1, 2, 0.20 },
 };

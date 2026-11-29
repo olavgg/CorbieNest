@@ -2321,7 +2321,7 @@ static void test_gzip_setting(void) {
 static void test_hosts(void) {
     char err[200] = "";
     int nb = 0; while (provider_at(nb) && !provider_at(nb)->host) nb++;   /* the built-in table, before any host */
-    CHECK(nb == 5);
+    CHECK(nb == 6);
     CHECK(provider_name_ok("openrouter", err, sizeof err) && provider_name_ok("my-host2", err, sizeof err));
     CHECK(!provider_name_ok("a", err, sizeof err) && !provider_name_ok("Upper", err, sizeof err) && !provider_name_ok("1abc", err, sizeof err) && !provider_name_ok("my_host", err, sizeof err));
     CHECK(!provider_name_ok("xai", err, sizeof err) && !provider_name_ok("grok", err, sizeof err) && !provider_name_ok("claude", err, sizeof err) && !provider_name_ok("moonshot", err, sizeof err));
@@ -2367,12 +2367,23 @@ static void test_provider(void) {
     p = provider_find("claude:claude-opus-5", &model); CHECK(p && p->style == PROVIDER_MESSAGES); CHECK_STR(model, "claude-opus-5");
     CHECK(provider_find("OpenAI:gpt-5.2", NULL) != NULL);
     p = provider_find("chatgpt:gpt-5.2", &model); CHECK(p && !strcmp(p->name, "openai")); CHECK_STR(model, "gpt-5.2");
+    p = provider_find("google:gemini-4-neon", &model); CHECK(p && !strcmp(p->name, "google") && p->style == PROVIDER_CHAT_COMPLETIONS && !p->host); CHECK_STR(model, "gemini-4-neon");
+    p = provider_find("Gemini:gemini-4-hydrogen", &model); CHECK(p && !strcmp(p->name, "google")); CHECK_STR(model, "gemini-4-hydrogen");   /* the alias people type */
+    CHECK_STR(p->key_env, "GEMINI_API_KEY");
+    unsetenv("GEMINI_BASE_URL"); CHECK_STR(provider_base_url(p), "https://generativelanguage.googleapis.com/v1beta/openai");
+    setenv("GEMINI_BASE_URL", "http://127.0.0.1:9/gemini", 1); CHECK_STR(provider_base_url(p), "http://127.0.0.1:9/gemini"); unsetenv("GEMINI_BASE_URL");
+    CHECK_STR(provider_chat_path(p), "/chat/completions");
     CHECK(!provider_find("qwen3:32b", NULL) && !provider_find("gpt-oss:120b-cloud", NULL) && !provider_find("xai:", NULL) && !provider_find(NULL, NULL));
     CHECK(provider_at(0) && !strcmp(provider_at(0)->name, "xai") && provider_at(0)->example && !provider_at(99) && !provider_at(-1));
     cJSON *ml = provider_parse_models("{\"data\":[{\"id\":\"claude-opus-5\",\"display_name\":\"Claude Opus 5\"},{\"id\":\"gpt-5.2\"},{\"object\":\"model\"}],\"has_more\":false}");
     CHECK(ml && cJSON_GetArraySize(ml) == 2);
     CHECK_STR(jstr_at(cJSON_GetArrayItem(ml, 0), "id"), "claude-opus-5"); CHECK_STR(jstr_at(cJSON_GetArrayItem(ml, 0), "name"), "Claude Opus 5");
     CHECK_STR(jstr_at(cJSON_GetArrayItem(ml, 1), "id"), "gpt-5.2"); CHECK(!jstr_at(cJSON_GetArrayItem(ml, 1), "name"));
+    cJSON_Delete(ml);
+    ml = provider_parse_models("{\"data\":[{\"id\":\"models/gemini-4-neon\"},{\"id\":\"gemini-4-hydrogen\"},{\"id\":\"models/\"}]}");   /* Gemini's list names every model "models/ID" */
+    CHECK(ml && cJSON_GetArraySize(ml) == 3);
+    CHECK_STR(jstr_at(cJSON_GetArrayItem(ml, 0), "id"), "gemini-4-neon"); CHECK_STR(jstr_at(cJSON_GetArrayItem(ml, 1), "id"), "gemini-4-hydrogen");
+    CHECK_STR(jstr_at(cJSON_GetArrayItem(ml, 2), "id"), "models/");   /* nothing behind the prefix: left as it is */
     cJSON_Delete(ml);
     CHECK(!provider_parse_models("{\"error\":{\"message\":\"nope\"}}") && !provider_parse_models("not json") && !provider_parse_models(NULL));
     {   /* prices: the list by name or dated snapshot, and what /usage price sets */
@@ -2384,6 +2395,11 @@ static void test_provider(void) {
         CHECK(model_price("openai:gpt-5-2025-08-07", &pi, &po) == 1 && pi == 1.25);
         CHECK(model_price("openai:gpt-5.9", &pi, &po) == 0 && model_price("openai:gpt-5-turbo", &pi, &po) == 0);   /* "gpt-5" says nothing about these */
         CHECK(model_price("xai:grok-4.7", &pi, &po) == 1 && pi == 2 && po == 6);
+        CHECK(model_price("google:gemini-4-neon", &pi, &po) == 1 && pi == 3 && po == 15);
+        CHECK(model_price("gemini:gemini-4-hydrogen", &pi, &po) == 1 && pi == 1.50 && po == 7.50);   /* under either name of the provider */
+        CHECK(model_price("google:gemini-4-carbon", &pi, &po) == 1 && pi == 4 && po == 20);
+        CHECK(model_price("google:gemini-4-neonx", &pi, &po) == 0 && model_price("google:gemini-9", &pi, &po) == 0);
+        CHECK(model_cache_read_ratio("google:gemini-4-neon") == 0.05);
         CHECK(model_price("qwen3:32b", &pi, &po) == 0 && model_price("anthropic:claude-opus-5x", &pi, &po) == 0 && model_price(NULL, &pi, &po) == 0);
         /* prompt caching: a read costs a fraction of the input, a write more; the reply's usage splits them out */
         CHECK(model_cache_read_ratio("anthropic:claude-opus-5") == 0.10 && model_cache_read_ratio("claude:claude-sonnet-5-5") == 0.05);
@@ -2428,7 +2444,14 @@ static void test_provider(void) {
     model_info mi;
     provider_parse_model("openai:gpt-5.2", "{\"id\":\"gpt-5.2\",\"object\":\"model\"}", &mi);
     CHECK(mi.thinking && mi.think_off && !mi.think_on && mi.n_think_levels == 6 && !strcmp(mi.think_levels[0], "minimal") && !strcmp(mi.think_levels[5], "max"));
+    CHECK(mi.context_length == 0 && mi.max_output == 0);
+    provider_parse_model("google:gemini-4-neon", "{\"name\":\"models/gemini-4-neon\"}", &mi);
+    CHECK(mi.thinking && mi.think_declared && !mi.think_off && !mi.think_on && mi.n_think_levels == 5 && !strcmp(mi.think_levels[0], "minimal") && !strcmp(mi.think_levels[4], "xhigh"));
+    CHECK(mi.context_length == 1048576 && mi.max_output == 65536);   /* the models page: the endpoint does not say */
+    CHECK_STR(effort_resolve(&mi, "max", NULL), "xhigh");
+    CHECK(effort_supported(&mi, "off") == 0);   /* Gemini 3 and 4 cannot stop thinking */
     provider_parse_model("xai:grok-4.7", NULL, &mi);
+    CHECK(mi.context_length == 0 && mi.max_output == 0);   /* a window nobody told us: unknown, not guessed */
     CHECK(mi.thinking && mi.n_think_levels == 4 && !strcmp(mi.think_levels[3], "xhigh"));
     CHECK_STR(effort_resolve(&mi, "max", NULL), "xhigh");   /* as hard as it goes, in its own name */
     const char *OPUS = "{\"id\":\"claude-opus-5\",\"max_input_tokens\":1000000,\"max_tokens\":128000,\"capabilities\":{"

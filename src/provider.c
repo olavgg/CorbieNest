@@ -1,5 +1,5 @@
 /* Hosted model APIs, named PROVIDER:MODEL — "xai:grok-4.7", "openai:gpt-5.2",
- * "anthropic:claude-opus-5". xAI, OpenAI, DeepSeek and Kimi speak Chat Completions: advisors, and the workers of /goal.
+ * "anthropic:claude-opus-5". xAI, OpenAI, Google (Gemini), DeepSeek and Kimi speak Chat Completions: advisors, and the workers of /goal.
  * Anthropic speaks the Messages API: a consultation (provider_chat) is one toolless question,
  * and a turn (provider_turn) is the model that does the work — tools, streaming, the same
  * conversation ollama_chat() speaks, translated at the wire.
@@ -27,6 +27,9 @@ static const provider_def PROVIDERS[] = {
     /* verified against the vendors' docs (2026-10): DeepSeek's API is OpenAI-compatible at the root, Kimi's at /v1 */
     { "deepseek",  "deepseek","DeepSeek","DEEPSEEK_API_KEY",  "DEEPSEEK_BASE_URL",  "https://api.deepseek.com",  PROVIDER_CHAT_COMPLETIONS, "deepseek-flash", "DeepSeek", false },
     { "kimi",      "moonshot","Kimi",    "MOONSHOT_API_KEY",  "MOONSHOT_BASE_URL",  "https://api.moonshot.ai/v1", PROVIDER_CHAT_COMPLETIONS, "kimi-k2.6", "Kimi", false },
+    /* Gemini through its OpenAI-compatible endpoint (aistudio.google.com/docs/openai, read 2026-11): Bearer key, /chat/completions,
+     * /models and /models/ID under /v1beta/openai. No trailing slash: the paths are added with their own. */
+    { "google",    "gemini", "Google",   "GEMINI_API_KEY",    "GEMINI_BASE_URL",    "https://generativelanguage.googleapis.com/v1beta/openai", PROVIDER_CHAT_COMPLETIONS, "gemini-4-neon", "Gemini", false },
 };
 
 /* The hosts the user added (/model add), after the built-in table. A fixed array: a pointer from provider_at
@@ -169,12 +172,24 @@ bool provider_fallbacks(const char *advisor) {
 static void chat_levels(const provider_def *p, model_info *mi) {
     static const char *XAI[] = { "low", "medium", "high", "xhigh", NULL };
     static const char *OPENAI[] = { "minimal", "low", "medium", "high", "xhigh", "max", NULL };
-    const char **lv = !strcmp(p->name, "xai") ? XAI : OPENAI;
-    mi->thinking = mi->think_declared = mi->think_off = true;
+    /* Gemini's reasoning_effort (the compatibility page's table): minimal to high, xhigh on the Gemini 4 models that have it
+     * (neon, hydrogen). Thinking cannot be turned off on Gemini 2.5 Pro, 3 or 4, so there is no "off" to offer */
+    static const char *GOOGLE[] = { "minimal", "low", "medium", "high", "xhigh", NULL };
+    bool google = !strcmp(p->name, "google");
+    const char **lv = !strcmp(p->name, "xai") ? XAI : google ? GOOGLE : OPENAI;
+    mi->thinking = mi->think_declared = true;
+    mi->think_off = !google;
     for (int i = 0; lv[i] && mi->n_think_levels < EFFORT_LEVELS_MAX; i++) snprintf(mi->think_levels[mi->n_think_levels++], EFFORT_NAME_MAX, "%s", lv[i]);
 }
 
 static void info_reset(model_info *mi) { memset(mi, 0, sizeof *mi); mi->draft = -1; }
+
+/* What a Chat Completions model endpoint does not say: Gemini's window and reply cap, from the models page (all of the Gemini 4, 3.x
+ * and 2.5 text models: 1,048,576 tokens of input and output together, 65,536 of reply). Others stay 0 — unknown — and the
+ * configured budget (num_ctx) is what is kept and sent. */
+static void chat_window(const provider_def *p, const char *model, model_info *mi) {
+    if (p && !strcmp(p->name, "google") && !strncmp(model, "gemini-", 7)) { mi->context_length = 1048576; mi->max_output = 65536; }
+}
 
 static bool supported(cJSON *node) {
     cJSON *s = node ? cJSON_GetObjectItemCaseSensitive(node, "supported") : NULL;
@@ -185,9 +200,10 @@ static bool supported(cJSON *node) {
  * types and effort levels, and its window); the Chat Completions ones only that it exists. */
 void provider_parse_model(const char *advisor, const char *json, model_info *mi) {
     info_reset(mi);
-    const provider_def *p = provider_find(advisor, NULL);
+    const char *mid = "";
+    const provider_def *p = provider_find(advisor, &mid);
     if (!p) return;
-    if (p->style == PROVIDER_CHAT_COMPLETIONS) { chat_levels(p, mi); return; }
+    if (p->style == PROVIDER_CHAT_COMPLETIONS) { chat_levels(p, mi); chat_window(p, mid, mi); return; }
     mi->tools = true;   /* a Messages model does the work with the same tools; the endpoint does not say so */
     cJSON *j = cJSON_Parse(json ? json : "");
     if (!j) return;
@@ -897,7 +913,7 @@ int provider_model_info(const char *advisor, model_info *mi, char *err, size_t n
     return ret;
 }
 
-/* A provider's model list — {"data":[{"id":…}]} at all three, Anthropic's with a display_name —
+/* A provider's model list — {"data":[{"id":…}]} at all of them, Anthropic's with a display_name —
  * as an array of {"id","name"}, in the order given. NULL when the answer is not a list. */
 cJSON *provider_parse_models(const char *json) {
     cJSON *j = cJSON_Parse(json ? json : ""), *data = cJSON_GetObjectItemCaseSensitive(j, "data"), *m;
@@ -907,7 +923,9 @@ cJSON *provider_parse_models(const char *json) {
         cJSON *id = cJSON_GetObjectItemCaseSensitive(m, "id"), *dn = cJSON_GetObjectItemCaseSensitive(m, "display_name");
         if (!cJSON_IsString(id) || !id->valuestring[0]) continue;
         cJSON *o = cJSON_CreateObject();
-        cJSON_AddStringToObject(o, "id", id->valuestring);
+        const char *name = id->valuestring;
+        if (!strncmp(name, "models/", 7) && name[7]) name += 7;   /* Gemini lists "models/gemini-4-neon" and takes the bare name */
+        cJSON_AddStringToObject(o, "id", name);
         if (cJSON_IsString(dn)) cJSON_AddStringToObject(o, "name", dn->valuestring);
         cJSON_AddItemToArray(arr, o);
     }
