@@ -520,8 +520,11 @@ static cJSON *assistant_blocks(cJSON *m, cJSON *tools, turn_call *pend, int *pn)
     return blocks;
 }
 
+static char *cc_turn_body(const provider_def *p, const char *mid, cJSON *messages, cJSON *tools, int max_tokens, double temperature, const char *effort, bool stream);
+
 char *provider_turn_body(const char *model_name, const model_info *mi, cJSON *messages, cJSON *tools, int max_tokens, const char *effort, bool thinking, double temperature, bool stream) {
-    const char *model = ""; provider_find(model_name, &model);
+    const char *model = ""; const provider_def *pd = provider_find(model_name, &model);
+    if (pd && pd->style == PROVIDER_CHAT_COMPLETIONS) return cc_turn_body(pd, model, messages, tools, max_tokens, temperature, effort, stream);   /* (thinking: a level, or none) */
     cJSON *req = cJSON_CreateObject();
     cJSON_AddStringToObject(req, "model", model);
     cJSON_AddNumberToObject(req, "max_tokens", max_tokens > 0 ? max_tokens : 32000);
@@ -693,10 +696,32 @@ static void take_usage(cJSON *u, chat_stats *st, bool inputs) {
  * translated here, at the wire. Calls that arrive without an id get one, and the results that follow
  * them without one are matched to those ids in order. */
 static bool cc_openai(const provider_def *p) { return !strcmp(p->name, "openai"); }
+static bool cc_google(const provider_def *p) { return !strcmp(p->name, "google"); }
+/* the providers whose reasoning_effort is a level of their own (chat_levels): the others get none */
+static bool cc_effort_ok(const provider_def *p) { return cc_openai(p) || cc_google(p) || !strcmp(p->name, "xai"); }
 
-static cJSON *cc_messages(cJSON *messages) {
+/* Gemini 3 and 4 refuse a conversation whose tool call has lost its thought signature: it rides on the call as
+ * extra_content.google.thought_signature, and goes back as it came. A call that never had one (the history of another
+ * model, an Ollama session resumed here) gets Gemini's documented stand-in, which skips the check. */
+#define GEMINI_SKIP_SIGNATURE "skip_thought_signature_validator"
+static cJSON *google_extra(const char *signature) {
+    cJSON *x = cJSON_CreateObject(), *g = cJSON_AddObjectToObject(x, "google");
+    cJSON_AddStringToObject(g, "thought_signature", signature);
+    return x;
+}
+static bool has_signature(cJSON *extra) {
+    cJSON *g = cJSON_IsObject(extra) ? cJSON_GetObjectItemCaseSensitive(extra, "google") : NULL;
+    cJSON *t = cJSON_IsObject(g) ? cJSON_GetObjectItemCaseSensitive(g, "thought_signature") : NULL;
+    return cJSON_IsString(t) && t->valuestring[0];
+}
+
+/* p is where the conversation is going: what only one provider understands (Gemini's signatures and its names on
+ * results) is written for that one and left out for the rest */
+static cJSON *cc_messages(const provider_def *p, cJSON *messages) {
+    bool google = p && cc_google(p);
     cJSON *out = cJSON_CreateArray();
     cJSON *pending = cJSON_CreateArray();   /* the ids of the last assistant message's calls */
+    cJSON *pending_names = cJSON_CreateArray();   /* and their function names, in the same order */
     int seq = 0, next = 0;
     cJSON *m;
     cJSON_ArrayForEach(m, messages) {
@@ -711,6 +736,10 @@ static cJSON *cc_messages(cJSON *messages) {
             if (!cid && next < cJSON_GetArraySize(pending)) cid = cJSON_GetArrayItem(pending, next++)->valuestring;
             cJSON_AddStringToObject(o, "role", "tool");
             if (cid) cJSON_AddStringToObject(o, "tool_call_id", cid);
+            if (google && cid) {   /* Gemini finds the function a result answers by its name: the id's call has it */
+                for (int k = 0; k < cJSON_GetArraySize(pending); k++)
+                    if (!strcmp(cJSON_GetArrayItem(pending, k)->valuestring, cid)) { cJSON_AddStringToObject(o, "name", cJSON_GetArrayItem(pending_names, k)->valuestring); break; }
+            }
             cJSON_AddStringToObject(o, "content", text);
         } else if (!strcmp(role->valuestring, "assistant")) {
             cJSON_AddStringToObject(o, "role", "assistant");
@@ -719,7 +748,8 @@ static cJSON *cc_messages(cJSON *messages) {
             if (cJSON_IsArray(calls) && cJSON_GetArraySize(calls)) {
                 cJSON *tc = cJSON_AddArrayToObject(o, "tool_calls");
                 cJSON_Delete(pending); pending = cJSON_CreateArray(); next = 0;
-                cJSON *call;
+                cJSON_Delete(pending_names); pending_names = cJSON_CreateArray();
+                cJSON *call; bool first = true;
                 cJSON_ArrayForEach(call, calls) {
                     cJSON *fn = cJSON_GetObjectItemCaseSensitive(call, "function");
                     cJSON *nm = fn ? cJSON_GetObjectItemCaseSensitive(fn, "name") : NULL;
@@ -736,30 +766,41 @@ static cJSON *cc_messages(cJSON *messages) {
                     char *as = cJSON_IsString(args) ? xstrdup(args->valuestring) : args ? cJSON_PrintUnformatted(args) : xstrdup("{}");
                     cJSON_AddStringToObject(f, "arguments", as);
                     free(as);
+                    if (google) {
+                        cJSON *x = cJSON_GetObjectItemCaseSensitive(call, "extra_content");
+                        if (has_signature(x)) cJSON_AddItemToObject(t, "extra_content", cJSON_Duplicate(x, 1));
+                        else if (first) cJSON_AddItemToObject(t, "extra_content", google_extra(GEMINI_SKIP_SIGNATURE));   /* only the first call of a step is checked */
+                    }
+                    first = false;
                     cJSON_AddItemToArray(tc, t);
                     cJSON_AddItemToArray(pending, cJSON_CreateString(idbuf));
+                    cJSON_AddItemToArray(pending_names, cJSON_CreateString(cJSON_IsString(nm) ? nm->valuestring : ""));
                 }
             }
         } else {
             cJSON_AddStringToObject(o, "role", role->valuestring);
             cJSON_AddStringToObject(o, "content", text);
             cJSON_Delete(pending); pending = cJSON_CreateArray(); next = 0;
+            cJSON_Delete(pending_names); pending_names = cJSON_CreateArray();
         }
         cJSON_AddItemToArray(out, o);
     }
-    cJSON_Delete(pending);
+    cJSON_Delete(pending); cJSON_Delete(pending_names);
     return out;
 }
 
 /* the body of one turn for a Chat Completions provider; mid is the model's own name (no prefix) */
-static char *cc_turn_body(const provider_def *p, const char *mid, cJSON *messages, cJSON *tools, int max_tokens, double temperature) {
+static char *cc_turn_body(const provider_def *p, const char *mid, cJSON *messages, cJSON *tools, int max_tokens, double temperature, const char *effort, bool stream) {
     cJSON *b = cJSON_CreateObject();
     cJSON_AddStringToObject(b, "model", mid);
-    cJSON_AddItemToObject(b, "messages", cc_messages(messages));
+    cJSON_AddItemToObject(b, "messages", cc_messages(p, messages));
     if (tools && cJSON_GetArraySize(tools)) { cJSON_AddItemToObject(b, "tools", cJSON_Duplicate(tools, 1)); cJSON_AddStringToObject(b, "tool_choice", "auto"); }
-    cJSON_AddBoolToObject(b, "stream", false);
-    if (max_tokens > 0) cJSON_AddNumberToObject(b, cc_openai(p) ? "max_completion_tokens" : "max_tokens", max_tokens);
+    cJSON_AddBoolToObject(b, "stream", stream);
+    if (stream) { cJSON *so = cJSON_AddObjectToObject(b, "stream_options"); cJSON_AddBoolToObject(so, "include_usage", true); }   /* the token counts come in a last chunk of their own */
+    /* Gemini's reply cap is its own 65,536, which is also all the page allows: no cap is sent to it */
+    if (max_tokens > 0 && !cc_google(p)) cJSON_AddNumberToObject(b, cc_openai(p) ? "max_completion_tokens" : "max_tokens", max_tokens);
     if (temperature >= 0) cJSON_AddNumberToObject(b, "temperature", temperature);
+    if (effort && *effort && cc_effort_ok(p)) cJSON_AddStringToObject(b, "reasoning_effort", !strcmp(effort, "off") ? "none" : effort);
     /* Kimi's K2 thinking models keep their reasoning between turns only when asked to; corbienest does not
      * carry it, so thinking is off for them. kimi-k3 always reasons (reasoning_effort) and is left alone. */
     if (!strcmp(p->name, "kimi") && !strncmp(mid, "kimi-k2", 7)) {
@@ -799,6 +840,8 @@ static cJSON *cc_turn_reply(const provider_def *p, const char *mid, const char *
             else snprintf(idbuf, sizeof idbuf, "call_%d", ++k);
             cJSON *c = cJSON_CreateObject();
             cJSON_AddStringToObject(c, "id", idbuf);
+            cJSON *x = cJSON_GetObjectItemCaseSensitive(t, "extra_content");   /* Gemini's thought signature: it goes back with the call */
+            if (cJSON_IsObject(x)) cJSON_AddItemToObject(c, "extra_content", cJSON_Duplicate(x, 1));
             cJSON *f = cJSON_AddObjectToObject(c, "function");
             cJSON_AddStringToObject(f, "name", cJSON_IsString(nm) ? nm->valuestring : "");
             cJSON *parsed = cJSON_IsString(args) ? cJSON_Parse(args->valuestring) : NULL;
@@ -1112,6 +1155,12 @@ static void turn_ask(const char *model, const model_info *mi, int *max_tokens, c
     if (ollama_call.think == 0 || !mi) return;
     const char *level = NULL;
     think_kind k = think_decide(ollama_call.model ? -1 : g_cfg.think, false, ollama_call.followup, effort_get(model), mi, &level);
+    const provider_def *p = provider_find(model, NULL);
+    if (p && p->style == PROVIDER_CHAT_COMPLETIONS) {   /* no thinking switch: a level the provider has, or "off" where it can be turned off */
+        if (k == THINK_LEVEL && level && strcmp(level, "on")) *effort = level;
+        else if (k == THINK_FALSE && mi->think_off) *effort = "off";
+        return;
+    }
     if ((k == THINK_TRUE || k == THINK_LEVEL) && (mi->think_adaptive || mi->think_budget)) *thinking = true;
     if (*thinking && k == THINK_LEVEL && level && strcmp(level, "off") && strcmp(level, "on")) *effort = level;
 }
@@ -1122,8 +1171,6 @@ char *provider_turn_request(cJSON *messages, cJSON *tools) {
     const model_info *mi = ollama_call.model ? (ollama_call.info ? ollama_call.info : &no_info) : &g_model_info;
     int max_tokens; const char *effort; bool thinking; double temperature;
     turn_ask(model, mi, &max_tokens, &effort, &thinking, &temperature);
-    const char *mid = ""; const provider_def *p = provider_find(model, &mid);
-    if (p && p->style == PROVIDER_CHAT_COMPLETIONS) return cc_turn_body(p, mid, messages, tools, max_tokens, temperature);
     return provider_turn_body(model, mi, messages, tools, max_tokens, effort, thinking, temperature, false);
 }
 

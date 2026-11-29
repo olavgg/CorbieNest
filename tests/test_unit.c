@@ -2714,6 +2714,55 @@ static void test_provider(void) {
     cJSON_Delete(msg);
     t = provider_parse_reply("anthropic:claude-fable-5", REF, 200, &st, err, sizeof err);
     CHECK(!t && strstr(err, "declined") && strstr(err, "cyber"));
+
+    /* the same conversation to a Chat Completions provider: the stored one, translated at the wire */
+    {
+        model_info gm; provider_parse_model("google:gemini-4-neon", NULL, &gm);
+        body = provider_turn_body("google:gemini-4-neon", &gm, msgs, tools, 64000, "high", false, -1, false);
+        j = cJSON_Parse(body);
+        CHECK_STR(jstr_at(j, "model"), "gemini-4-neon"); CHECK(!jget(j, "max_tokens") && !jget(j, "max_completion_tokens"));   /* its own cap */
+        CHECK_STR(jstr_at(j, "reasoning_effort"), "high"); CHECK(!jget(j, "stream_options") && jget(j, "stream") && !cJSON_IsTrue(jget(j, "stream")));
+        CHECK_STR(jstr_at(j, "tool_choice"), "auto"); CHECK_STR(jstr_at(j, "tools.0.function.name"), "bash");
+        CHECK_STR(jstr_at(j, "messages.2.tool_calls.0.id"), "toolu_bash");
+        CHECK_STR(jstr_at(j, "messages.2.tool_calls.0.function.arguments"), "{\"command\":\"echo hi\"}");   /* a string on the wire */
+        CHECK_STR(jstr_at(j, "messages.2.tool_calls.0.extra_content.google.thought_signature"), "skip_thought_signature_validator");   /* a call of another model's */
+        CHECK_STR(jstr_at(j, "messages.3.role"), "tool"); CHECK_STR(jstr_at(j, "messages.3.tool_call_id"), "toolu_bash"); CHECK_STR(jstr_at(j, "messages.3.name"), "bash");
+        cJSON_Delete(j); free(body);
+
+        /* Gemini's reply: the signature stays on its call, and goes back as it came — on the first of two calls only */
+        memset(&st, 0, sizeof st);
+        cJSON *gm_reply = provider_turn_reply("google:gemini-4-neon",
+            "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":["
+            "{\"id\":\"call_a\",\"type\":\"function\",\"extra_content\":{\"google\":{\"thought_signature\":\"SIG-A\"}},\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}},"
+            "{\"id\":\"call_b\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"pwd\\\"}\"}}]}}],"
+            "\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":9,\"prompt_tokens_details\":{\"cached_tokens\":100}}}", 200, &st, err, sizeof err);
+        CHECK(gm_reply && !jget(gm_reply, "provider_content"));
+        CHECK_STR(jstr_at(gm_reply, "tool_calls.0.extra_content.google.thought_signature"), "SIG-A"); CHECK(!jget(gm_reply, "tool_calls.1.extra_content"));
+        CHECK_STR(jstr_at(gm_reply, "tool_calls.1.function.arguments.command"), "pwd");   /* arguments are an object in the stored shape */
+        CHECK(st.prompt_tokens == 120 && st.cache_read == 100 && st.cache_write == 0 && st.eval_tokens == 9);   /* the cached part is a part of the prompt */
+        cJSON *conv = cJSON_Parse("[{\"role\":\"user\",\"content\":\"go\"}]");
+        cJSON_AddItemToArray(conv, gm_reply);
+        cJSON *r1 = cJSON_Parse("{\"role\":\"tool\",\"content\":\"a\"}"), *r2 = cJSON_Parse("{\"role\":\"tool\",\"content\":\"b\"}");
+        cJSON_AddItemToArray(conv, r1); cJSON_AddItemToArray(conv, r2);   /* results with no id: matched to the calls in order */
+        body = provider_turn_body("google:gemini-4-neon", &gm, conv, NULL, 64000, NULL, false, -1, true);
+        j = cJSON_Parse(body);
+        CHECK(cJSON_IsTrue(jget(j, "stream")) && cJSON_IsTrue(jget(j, "stream_options.include_usage")) && !jget(j, "reasoning_effort") && !jget(j, "tools"));
+        CHECK_STR(jstr_at(j, "messages.1.tool_calls.0.extra_content.google.thought_signature"), "SIG-A");
+        CHECK(!jget(j, "messages.1.tool_calls.1.extra_content"));   /* only the first call of a step carries one */
+        CHECK_STR(jstr_at(j, "messages.2.tool_call_id"), "call_a"); CHECK_STR(jstr_at(j, "messages.3.tool_call_id"), "call_b"); CHECK_STR(jstr_at(j, "messages.3.name"), "bash");
+        cJSON_Delete(j); free(body);
+        /* …and to a provider that does not know the field: neither the signature nor the name is sent */
+        body = provider_turn_body("openai:gpt-5.2", &oai, conv, NULL, 4000, "xhigh", false, -1, false);
+        j = cJSON_Parse(body);
+        CHECK(!jget(j, "messages.1.tool_calls.0.extra_content") && !jget(j, "messages.2.name") && !strstr(body, "thought_signature"));
+        CHECK(cJSON_GetNumberValue(jget(j, "max_completion_tokens")) == 4000); CHECK_STR(jstr_at(j, "reasoning_effort"), "xhigh");
+        cJSON_Delete(j); free(body);
+        body = provider_turn_body("openai:gpt-5.2", &oai, conv, NULL, 4000, "off", false, -1, false);
+        j = cJSON_Parse(body); CHECK_STR(jstr_at(j, "reasoning_effort"), "none"); cJSON_Delete(j); free(body);
+        body = provider_turn_body("deepseek:deepseek-flash", &oai, conv, NULL, 4000, "high", false, -1, false);   /* its levels are not OpenAI's: none is sent */
+        j = cJSON_Parse(body); CHECK(!jget(j, "reasoning_effort") && cJSON_GetNumberValue(jget(j, "max_tokens")) == 4000); cJSON_Delete(j); free(body);
+        cJSON_Delete(conv);
+    }
     cJSON_Delete(msgs); cJSON_Delete(tools);
 }
 
