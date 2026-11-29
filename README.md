@@ -3,7 +3,7 @@
 [![CI](https://github.com/olavgg/CorbieNest/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/olavgg/CorbieNest/actions/workflows/ci.yml)
 
 A Claude-Code-style terminal coding agent written in plain C. It runs **local models** through
-Ollama, and **hosted models** from Anthropic, xAI, OpenAI, DeepSeek and Kimi. It streams responses,
+Ollama, and **hosted models** from Anthropic, xAI, OpenAI, Google (Gemini), DeepSeek and Kimi. It streams responses,
 reads, writes and edits files, searches the codebase, and runs shell and git commands. Every mutating action is shown to you and
 confirmed before it runs.
 
@@ -33,7 +33,7 @@ confirmed before it runs.
   `sandbox=bwrap` runs the model's shell commands inside bubblewrap. Hooks are guardrails, not a sandbox.
 - **More tools.** MCP servers over stdio (`/mcp`), background bash commands you can read or stop
   later, a `todo_write` task list the model keeps for a request, and stream-json input and output.
-- **Providers.** Anthropic, xAI, OpenAI, DeepSeek and Kimi, and your own OpenAI-compatible hosts
+- **Providers.** Anthropic, xAI, OpenAI, Google (Gemini), DeepSeek and Kimi, and your own OpenAI-compatible hosts
   (`/model add`). Request bodies can be gzipped for the providers that accept them (`/gzip`).
 - **Quiet transcript.** `/config bash hide` leaves the model's bash commands and their output out of the transcript
   (a command you are asked about still shows in the question); `/config read|grep|list|fetch|search|edit|write hide` drop the

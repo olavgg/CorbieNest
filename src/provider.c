@@ -1,5 +1,6 @@
 /* Hosted model APIs, named PROVIDER:MODEL — "xai:grok-4.7", "openai:gpt-5.2",
- * "anthropic:claude-opus-5". xAI, OpenAI, DeepSeek and Kimi speak Chat Completions: advisors, and the workers of /goal.
+ * "anthropic:claude-opus-5". xAI, OpenAI, Google (Gemini), DeepSeek and Kimi speak Chat Completions: advisors, and the workers of /goal;
+ * OpenAI, xAI and Google can also be the model that does the work (provider_works), through a streamed turn like Anthropic's.
  * Anthropic speaks the Messages API: a consultation (provider_chat) is one toolless question,
  * and a turn (provider_turn) is the model that does the work — tools, streaming, the same
  * conversation ollama_chat() speaks, translated at the wire.
@@ -20,13 +21,16 @@
 #include <unistd.h>
 
 static const provider_def PROVIDERS[] = {
-    { "xai",       "grok",   "xAI",       "XAI_API_KEY",       "XAI_BASE_URL",       "https://api.x.ai/v1",       PROVIDER_CHAT_COMPLETIONS, "grok-4.7", "Grok", false },
-    { "openai",    "chatgpt","OpenAI",    "OPENAI_API_KEY",    "OPENAI_BASE_URL",    "https://api.openai.com/v1", PROVIDER_CHAT_COMPLETIONS, "gpt-5.2", "ChatGPT", false },
+    { "xai",       "grok",   "xAI",       "XAI_API_KEY",       "XAI_BASE_URL",       "https://api.x.ai/v1",       PROVIDER_CHAT_COMPLETIONS, "grok-4.7", "Grok", false, true },
+    { "openai",    "chatgpt","OpenAI",    "OPENAI_API_KEY",    "OPENAI_BASE_URL",    "https://api.openai.com/v1", PROVIDER_CHAT_COMPLETIONS, "gpt-5.2", "ChatGPT", false, true },
     /* no /v1 in the base: ANTHROPIC_BASE_URL is written that way for the SDKs (and Claude Code) */
-    { "anthropic", "claude", "Anthropic", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "https://api.anthropic.com", PROVIDER_MESSAGES,         "claude-opus-5", "Claude", false },
+    { "anthropic", "claude", "Anthropic", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "https://api.anthropic.com", PROVIDER_MESSAGES,         "claude-opus-5", "Claude", false, false },   /* Messages: works by its style */
     /* verified against the vendors' docs (2026-10): DeepSeek's API is OpenAI-compatible at the root, Kimi's at /v1 */
-    { "deepseek",  "deepseek","DeepSeek","DEEPSEEK_API_KEY",  "DEEPSEEK_BASE_URL",  "https://api.deepseek.com",  PROVIDER_CHAT_COMPLETIONS, "deepseek-flash", "DeepSeek", false },
-    { "kimi",      "moonshot","Kimi",    "MOONSHOT_API_KEY",  "MOONSHOT_BASE_URL",  "https://api.moonshot.ai/v1", PROVIDER_CHAT_COMPLETIONS, "kimi-k2.6", "Kimi", false },
+    { "deepseek",  "deepseek","DeepSeek","DEEPSEEK_API_KEY",  "DEEPSEEK_BASE_URL",  "https://api.deepseek.com",  PROVIDER_CHAT_COMPLETIONS, "deepseek-flash", "DeepSeek", false, false },
+    { "kimi",      "moonshot","Kimi",    "MOONSHOT_API_KEY",  "MOONSHOT_BASE_URL",  "https://api.moonshot.ai/v1", PROVIDER_CHAT_COMPLETIONS, "kimi-k2.6", "Kimi", false, false },
+    /* Gemini through its OpenAI-compatible endpoint (aistudio.google.com/docs/openai, read 2026-11): Bearer key, /chat/completions,
+     * /models and /models/ID under /v1beta/openai. No trailing slash: the paths are added with their own. */
+    { "google",    "gemini", "Google",   "GEMINI_API_KEY",    "GEMINI_BASE_URL",    "https://generativelanguage.googleapis.com/v1beta/openai", PROVIDER_CHAT_COMPLETIONS, "gemini-4-neon", "Gemini", false, true },
 };
 
 /* The hosts the user added (/model add), after the built-in table. A fixed array: a pointer from provider_at
@@ -36,6 +40,8 @@ static provider_def g_hosts[PROVIDER_HOSTS_MAX];
 static int g_nhosts = 0;
 
 int provider_host_count(void) { return g_nhosts; }
+
+bool provider_works(const provider_def *p) { return p && (p->style == PROVIDER_MESSAGES || p->works); }
 
 const provider_def *provider_at(int i) {
     if (i < 0) return NULL;
@@ -169,12 +175,24 @@ bool provider_fallbacks(const char *advisor) {
 static void chat_levels(const provider_def *p, model_info *mi) {
     static const char *XAI[] = { "low", "medium", "high", "xhigh", NULL };
     static const char *OPENAI[] = { "minimal", "low", "medium", "high", "xhigh", "max", NULL };
-    const char **lv = !strcmp(p->name, "xai") ? XAI : OPENAI;
-    mi->thinking = mi->think_declared = mi->think_off = true;
+    /* Gemini's reasoning_effort (the compatibility page's table): minimal to high, xhigh on the Gemini 4 models that have it
+     * (neon, hydrogen). Thinking cannot be turned off on Gemini 2.5 Pro, 3 or 4, so there is no "off" to offer */
+    static const char *GOOGLE[] = { "minimal", "low", "medium", "high", "xhigh", NULL };
+    bool google = !strcmp(p->name, "google");
+    const char **lv = !strcmp(p->name, "xai") ? XAI : google ? GOOGLE : OPENAI;
+    mi->thinking = mi->think_declared = true;
+    mi->think_off = !google;
     for (int i = 0; lv[i] && mi->n_think_levels < EFFORT_LEVELS_MAX; i++) snprintf(mi->think_levels[mi->n_think_levels++], EFFORT_NAME_MAX, "%s", lv[i]);
 }
 
 static void info_reset(model_info *mi) { memset(mi, 0, sizeof *mi); mi->draft = -1; }
+
+/* What a Chat Completions model endpoint does not say: Gemini's window and reply cap, from the models page (all of the Gemini 4, 3.x
+ * and 2.5 text models: 1,048,576 tokens of input and output together, 65,536 of reply). Others stay 0 — unknown — and the
+ * configured budget (num_ctx) is what is kept and sent. */
+static void chat_window(const provider_def *p, const char *model, model_info *mi) {
+    if (p && !strcmp(p->name, "google") && !strncmp(model, "gemini-", 7)) { mi->context_length = 1048576; mi->max_output = 65536; }
+}
 
 static bool supported(cJSON *node) {
     cJSON *s = node ? cJSON_GetObjectItemCaseSensitive(node, "supported") : NULL;
@@ -185,9 +203,10 @@ static bool supported(cJSON *node) {
  * types and effort levels, and its window); the Chat Completions ones only that it exists. */
 void provider_parse_model(const char *advisor, const char *json, model_info *mi) {
     info_reset(mi);
-    const provider_def *p = provider_find(advisor, NULL);
+    const char *mid = "";
+    const provider_def *p = provider_find(advisor, &mid);
     if (!p) return;
-    if (p->style == PROVIDER_CHAT_COMPLETIONS) { chat_levels(p, mi); return; }
+    if (p->style == PROVIDER_CHAT_COMPLETIONS) { chat_levels(p, mi); chat_window(p, mid, mi); return; }
     mi->tools = true;   /* a Messages model does the work with the same tools; the endpoint does not say so */
     cJSON *j = cJSON_Parse(json ? json : "");
     if (!j) return;
@@ -255,11 +274,13 @@ char *provider_request_body(const char *advisor, const model_info *mi, const pro
 /* what a failed request says about itself, on one line */
 static void error_detail(const char *json, char *out, size_t n) {
     cJSON *j = cJSON_Parse(json ? json : "");
-    cJSON *e = j ? cJSON_GetObjectItemCaseSensitive(j, "error") : NULL;
+    cJSON *top = j;
+    if (cJSON_IsArray(j)) top = cJSON_GetArrayItem(j, 0);   /* Gemini answers an error as [{"error": {…}}] */
+    cJSON *e = top ? cJSON_GetObjectItemCaseSensitive(top, "error") : NULL;
     cJSON *m = cJSON_IsObject(e) ? cJSON_GetObjectItemCaseSensitive(e, "message") : NULL;
     if (cJSON_IsString(m)) snprintf(out, n, "%s", m->valuestring);
     else if (cJSON_IsString(e)) snprintf(out, n, "%s", e->valuestring);   /* xAI: {"code": …, "error": "…"} */
-    else if (j && cJSON_IsString(m = cJSON_GetObjectItemCaseSensitive(j, "message"))) snprintf(out, n, "%s", m->valuestring);
+    else if (top && cJSON_IsString(m = cJSON_GetObjectItemCaseSensitive(top, "message"))) snprintf(out, n, "%s", m->valuestring);
     else snprintf(out, n, "%.200s", json && *json ? json : "no details");
     for (char *c = out; *c; c++) if (*c == '\n' || *c == '\r') *c = ' ';
     /* "Incorrect API key provided: sk-proj-********abcd." — even masked, a piece of the key has no
@@ -504,8 +525,11 @@ static cJSON *assistant_blocks(cJSON *m, cJSON *tools, turn_call *pend, int *pn)
     return blocks;
 }
 
+static char *cc_turn_body(const provider_def *p, const char *mid, cJSON *messages, cJSON *tools, int max_tokens, double temperature, const char *effort, bool stream);
+
 char *provider_turn_body(const char *model_name, const model_info *mi, cJSON *messages, cJSON *tools, int max_tokens, const char *effort, bool thinking, double temperature, bool stream) {
-    const char *model = ""; provider_find(model_name, &model);
+    const char *model = ""; const provider_def *pd = provider_find(model_name, &model);
+    if (pd && pd->style == PROVIDER_CHAT_COMPLETIONS) return cc_turn_body(pd, model, messages, tools, max_tokens, temperature, effort, stream);   /* (thinking: a level, or none) */
     cJSON *req = cJSON_CreateObject();
     cJSON_AddStringToObject(req, "model", model);
     cJSON_AddNumberToObject(req, "max_tokens", max_tokens > 0 ? max_tokens : 32000);
@@ -677,10 +701,32 @@ static void take_usage(cJSON *u, chat_stats *st, bool inputs) {
  * translated here, at the wire. Calls that arrive without an id get one, and the results that follow
  * them without one are matched to those ids in order. */
 static bool cc_openai(const provider_def *p) { return !strcmp(p->name, "openai"); }
+static bool cc_google(const provider_def *p) { return !strcmp(p->name, "google"); }
+/* the providers whose reasoning_effort is a level of their own (chat_levels): the others get none */
+static bool cc_effort_ok(const provider_def *p) { return cc_openai(p) || cc_google(p) || !strcmp(p->name, "xai"); }
 
-static cJSON *cc_messages(cJSON *messages) {
+/* Gemini 3 and 4 refuse a conversation whose tool call has lost its thought signature: it rides on the call as
+ * extra_content.google.thought_signature, and goes back as it came. A call that never had one (the history of another
+ * model, an Ollama session resumed here) gets Gemini's documented stand-in, which skips the check. */
+#define GEMINI_SKIP_SIGNATURE "skip_thought_signature_validator"
+static cJSON *google_extra(const char *signature) {
+    cJSON *x = cJSON_CreateObject(), *g = cJSON_AddObjectToObject(x, "google");
+    cJSON_AddStringToObject(g, "thought_signature", signature);
+    return x;
+}
+static bool has_signature(cJSON *extra) {
+    cJSON *g = cJSON_IsObject(extra) ? cJSON_GetObjectItemCaseSensitive(extra, "google") : NULL;
+    cJSON *t = cJSON_IsObject(g) ? cJSON_GetObjectItemCaseSensitive(g, "thought_signature") : NULL;
+    return cJSON_IsString(t) && t->valuestring[0];
+}
+
+/* p is where the conversation is going: what only one provider understands (Gemini's signatures and its names on
+ * results) is written for that one and left out for the rest */
+static cJSON *cc_messages(const provider_def *p, cJSON *messages) {
+    bool google = p && cc_google(p);
     cJSON *out = cJSON_CreateArray();
     cJSON *pending = cJSON_CreateArray();   /* the ids of the last assistant message's calls */
+    cJSON *pending_names = cJSON_CreateArray();   /* and their function names, in the same order */
     int seq = 0, next = 0;
     cJSON *m;
     cJSON_ArrayForEach(m, messages) {
@@ -695,6 +741,10 @@ static cJSON *cc_messages(cJSON *messages) {
             if (!cid && next < cJSON_GetArraySize(pending)) cid = cJSON_GetArrayItem(pending, next++)->valuestring;
             cJSON_AddStringToObject(o, "role", "tool");
             if (cid) cJSON_AddStringToObject(o, "tool_call_id", cid);
+            if (google && cid) {   /* Gemini finds the function a result answers by its name: the id's call has it */
+                for (int k = 0; k < cJSON_GetArraySize(pending); k++)
+                    if (!strcmp(cJSON_GetArrayItem(pending, k)->valuestring, cid)) { cJSON_AddStringToObject(o, "name", cJSON_GetArrayItem(pending_names, k)->valuestring); break; }
+            }
             cJSON_AddStringToObject(o, "content", text);
         } else if (!strcmp(role->valuestring, "assistant")) {
             cJSON_AddStringToObject(o, "role", "assistant");
@@ -703,7 +753,8 @@ static cJSON *cc_messages(cJSON *messages) {
             if (cJSON_IsArray(calls) && cJSON_GetArraySize(calls)) {
                 cJSON *tc = cJSON_AddArrayToObject(o, "tool_calls");
                 cJSON_Delete(pending); pending = cJSON_CreateArray(); next = 0;
-                cJSON *call;
+                cJSON_Delete(pending_names); pending_names = cJSON_CreateArray();
+                cJSON *call; bool first = true;
                 cJSON_ArrayForEach(call, calls) {
                     cJSON *fn = cJSON_GetObjectItemCaseSensitive(call, "function");
                     cJSON *nm = fn ? cJSON_GetObjectItemCaseSensitive(fn, "name") : NULL;
@@ -720,30 +771,41 @@ static cJSON *cc_messages(cJSON *messages) {
                     char *as = cJSON_IsString(args) ? xstrdup(args->valuestring) : args ? cJSON_PrintUnformatted(args) : xstrdup("{}");
                     cJSON_AddStringToObject(f, "arguments", as);
                     free(as);
+                    if (google) {
+                        cJSON *x = cJSON_GetObjectItemCaseSensitive(call, "extra_content");
+                        if (has_signature(x)) cJSON_AddItemToObject(t, "extra_content", cJSON_Duplicate(x, 1));
+                        else if (first) cJSON_AddItemToObject(t, "extra_content", google_extra(GEMINI_SKIP_SIGNATURE));   /* only the first call of a step is checked */
+                    }
+                    first = false;
                     cJSON_AddItemToArray(tc, t);
                     cJSON_AddItemToArray(pending, cJSON_CreateString(idbuf));
+                    cJSON_AddItemToArray(pending_names, cJSON_CreateString(cJSON_IsString(nm) ? nm->valuestring : ""));
                 }
             }
         } else {
             cJSON_AddStringToObject(o, "role", role->valuestring);
             cJSON_AddStringToObject(o, "content", text);
             cJSON_Delete(pending); pending = cJSON_CreateArray(); next = 0;
+            cJSON_Delete(pending_names); pending_names = cJSON_CreateArray();
         }
         cJSON_AddItemToArray(out, o);
     }
-    cJSON_Delete(pending);
+    cJSON_Delete(pending); cJSON_Delete(pending_names);
     return out;
 }
 
 /* the body of one turn for a Chat Completions provider; mid is the model's own name (no prefix) */
-static char *cc_turn_body(const provider_def *p, const char *mid, cJSON *messages, cJSON *tools, int max_tokens, double temperature) {
+static char *cc_turn_body(const provider_def *p, const char *mid, cJSON *messages, cJSON *tools, int max_tokens, double temperature, const char *effort, bool stream) {
     cJSON *b = cJSON_CreateObject();
     cJSON_AddStringToObject(b, "model", mid);
-    cJSON_AddItemToObject(b, "messages", cc_messages(messages));
+    cJSON_AddItemToObject(b, "messages", cc_messages(p, messages));
     if (tools && cJSON_GetArraySize(tools)) { cJSON_AddItemToObject(b, "tools", cJSON_Duplicate(tools, 1)); cJSON_AddStringToObject(b, "tool_choice", "auto"); }
-    cJSON_AddBoolToObject(b, "stream", false);
-    if (max_tokens > 0) cJSON_AddNumberToObject(b, cc_openai(p) ? "max_completion_tokens" : "max_tokens", max_tokens);
+    cJSON_AddBoolToObject(b, "stream", stream);
+    if (stream) { cJSON *so = cJSON_AddObjectToObject(b, "stream_options"); cJSON_AddBoolToObject(so, "include_usage", true); }   /* the token counts come in a last chunk of their own */
+    /* Gemini's reply cap is its own 65,536, which is also all the page allows: no cap is sent to it */
+    if (max_tokens > 0 && !cc_google(p)) cJSON_AddNumberToObject(b, cc_openai(p) ? "max_completion_tokens" : "max_tokens", max_tokens);
     if (temperature >= 0) cJSON_AddNumberToObject(b, "temperature", temperature);
+    if (effort && *effort && cc_effort_ok(p)) cJSON_AddStringToObject(b, "reasoning_effort", !strcmp(effort, "off") ? "none" : effort);
     /* Kimi's K2 thinking models keep their reasoning between turns only when asked to; corbienest does not
      * carry it, so thinking is off for them. kimi-k3 always reasons (reasoning_effort) and is left alone. */
     if (!strcmp(p->name, "kimi") && !strncmp(mid, "kimi-k2", 7)) {
@@ -783,6 +845,8 @@ static cJSON *cc_turn_reply(const provider_def *p, const char *mid, const char *
             else snprintf(idbuf, sizeof idbuf, "call_%d", ++k);
             cJSON *c = cJSON_CreateObject();
             cJSON_AddStringToObject(c, "id", idbuf);
+            cJSON *x = cJSON_GetObjectItemCaseSensitive(t, "extra_content");   /* Gemini's thought signature: it goes back with the call */
+            if (cJSON_IsObject(x)) cJSON_AddItemToObject(c, "extra_content", cJSON_Duplicate(x, 1));
             cJSON *f = cJSON_AddObjectToObject(c, "function");
             cJSON_AddStringToObject(f, "name", cJSON_IsString(nm) ? nm->valuestring : "");
             cJSON *parsed = cJSON_IsString(args) ? cJSON_Parse(args->valuestring) : NULL;
@@ -897,7 +961,7 @@ int provider_model_info(const char *advisor, model_info *mi, char *err, size_t n
     return ret;
 }
 
-/* A provider's model list — {"data":[{"id":…}]} at all three, Anthropic's with a display_name —
+/* A provider's model list — {"data":[{"id":…}]} at all of them, Anthropic's with a display_name —
  * as an array of {"id","name"}, in the order given. NULL when the answer is not a list. */
 cJSON *provider_parse_models(const char *json) {
     cJSON *j = cJSON_Parse(json ? json : ""), *data = cJSON_GetObjectItemCaseSensitive(j, "data"), *m;
@@ -907,12 +971,26 @@ cJSON *provider_parse_models(const char *json) {
         cJSON *id = cJSON_GetObjectItemCaseSensitive(m, "id"), *dn = cJSON_GetObjectItemCaseSensitive(m, "display_name");
         if (!cJSON_IsString(id) || !id->valuestring[0]) continue;
         cJSON *o = cJSON_CreateObject();
-        cJSON_AddStringToObject(o, "id", id->valuestring);
+        const char *name = id->valuestring;
+        if (!strncmp(name, "models/", 7) && name[7]) name += 7;   /* Gemini lists "models/gemini-4-neon" and takes the bare name */
+        cJSON_AddStringToObject(o, "id", name);
         if (cJSON_IsString(dn)) cJSON_AddStringToObject(o, "name", dn->valuestring);
         cJSON_AddItemToArray(arr, o);
     }
     cJSON_Delete(j);
     return arr;
+}
+
+/* Whether a model of a provider's list can be the one that does the work. OpenAI's and Gemini's lists hold every model they serve —
+ * embeddings, images, speech, live audio, video, search previews — and a picker of those would offer what a chat turn cannot use. By name,
+ * as the lists say nothing else; a model this misses is still taken when named in full (/model PROVIDER:ID). */
+bool provider_model_chat(const provider_def *p, const char *id) {
+    if (!p || !id || !*id) return false;
+    if (p->style == PROVIDER_MESSAGES) return true;
+    static const char *NOT[] = { "embedding", "imagen", "image", "tts", "audio", "transcribe", "whisper", "moderation", "dall-e", "realtime",
+                                 "veo", "lyria", "genie", "-live", "search-preview", "robotics", "computer-use", "omni", "decision", NULL };
+    for (int i = 0; NOT[i]; i++) if (strcasestr(id, NOT[i])) return false;
+    return true;
 }
 
 /* The models the key in the environment can use, for the suggestions under the input field:
@@ -1094,6 +1172,12 @@ static void turn_ask(const char *model, const model_info *mi, int *max_tokens, c
     if (ollama_call.think == 0 || !mi) return;
     const char *level = NULL;
     think_kind k = think_decide(ollama_call.model ? -1 : g_cfg.think, false, ollama_call.followup, effort_get(model), mi, &level);
+    const provider_def *p = provider_find(model, NULL);
+    if (p && p->style == PROVIDER_CHAT_COMPLETIONS) {   /* no thinking switch: a level the provider has, or "off" where it can be turned off */
+        if (k == THINK_LEVEL && level && strcmp(level, "on")) *effort = level;
+        else if (k == THINK_FALSE && mi->think_off) *effort = "off";
+        return;
+    }
     if ((k == THINK_TRUE || k == THINK_LEVEL) && (mi->think_adaptive || mi->think_budget)) *thinking = true;
     if (*thinking && k == THINK_LEVEL && level && strcmp(level, "off") && strcmp(level, "on")) *effort = level;
 }
@@ -1104,8 +1188,6 @@ char *provider_turn_request(cJSON *messages, cJSON *tools) {
     const model_info *mi = ollama_call.model ? (ollama_call.info ? ollama_call.info : &no_info) : &g_model_info;
     int max_tokens; const char *effort; bool thinking; double temperature;
     turn_ask(model, mi, &max_tokens, &effort, &thinking, &temperature);
-    const char *mid = ""; const provider_def *p = provider_find(model, &mid);
-    if (p && p->style == PROVIDER_CHAT_COMPLETIONS) return cc_turn_body(p, mid, messages, tools, max_tokens, temperature);
     return provider_turn_body(model, mi, messages, tools, max_tokens, effort, thinking, temperature, false);
 }
 
@@ -1124,6 +1206,11 @@ typedef struct {
     char error[512];
     char stop_reason[32];
     char refusal[160];
+    /* a Chat Completions stream */
+    cJSON *calls;                 /* the calls being put together: {id, name, args (text so far), extra} */
+    int cc_map[TURN_CALLS];       /* a delta's "index" → its slot in calls, plus 1 (0 = none yet) */
+    sbuf text, raw;               /* the reply's text; the lines of a body that is no event stream (an error) */
+    char finish[32];
     bool got_content, thinking_header, spinner_shown;
     int think_tokens, out_chunks, spin_i, index;
     struct timeval t0, t_think;
@@ -1185,6 +1272,17 @@ static void turn_text(turn_ctx *c, const char *s) {
         if (*s) md_feed(&c->md, s, strlen(s));
     } else md_feed(&c->md, s, strlen(s));
 }
+/* a piece of the model's thinking: counted, and shown when /think show is on */
+static void turn_think(turn_ctx *c, const char *th) {
+    if (c->think_tokens == 0) { term_busy(turn_busy("thinking")); gettimeofday(&c->t_think, NULL); }
+    c->think_tokens++;
+    term_status_live(++c->out_chunks); term_busy_tick();
+    if (g_cfg.show_thinking && !ollama_quiet) {
+        turn_spin_clear(c);
+        if (!c->thinking_header) { printf(C_MAGENTA "✻ Thinking…" C_RESET "\n" C_GRAY); c->thinking_header = true; }
+        fputs(th, stdout); fflush(stdout);
+    } else if (!c->thinking_header) c->thinking_header = true;
+}
 static void turn_event(turn_ctx *c, cJSON *j, const char *type) {
     if (!strcmp(type, "error")) {
         cJSON *e = cJSON_GetObjectItemCaseSensitive(j, "error");
@@ -1244,15 +1342,8 @@ static void turn_event(turn_ctx *c, cJSON *j, const char *type) {
         } else if (!strcmp(k, "thinking_delta")) {
             cJSON *th = cJSON_GetObjectItemCaseSensitive(d, "thinking");
             if (!cJSON_IsString(th) || !th->valuestring[0]) return;
-            if (c->think_tokens == 0) { term_busy(turn_busy("thinking")); gettimeofday(&c->t_think, NULL); }
-            c->think_tokens++;
-            term_status_live(++c->out_chunks); term_busy_tick();
             jstr_append(blk, "thinking", th->valuestring);
-            if (g_cfg.show_thinking && !ollama_quiet) {
-                turn_spin_clear(c);
-                if (!c->thinking_header) { printf(C_MAGENTA "✻ Thinking…" C_RESET "\n" C_GRAY); c->thinking_header = true; }
-                fputs(th->valuestring, stdout); fflush(stdout);
-            } else if (!c->thinking_header) c->thinking_header = true;
+            turn_think(c, th->valuestring);
         } else if (!strcmp(k, "signature_delta")) {
             cJSON *sg = cJSON_GetObjectItemCaseSensitive(d, "signature");
             if (cJSON_IsString(sg)) jstr_append(blk, "signature", sg->valuestring);
@@ -1298,15 +1389,176 @@ static int turn_line(const char *line, size_t len, void *ud) {
     return 0;
 }
 
+/* ---------- a streamed Chat Completions turn ----------
+ * "data: {chunk}" lines and a final "data: [DONE]". A chunk's choices[0].delta carries text (content), thinking
+ * (reasoning_content, where a provider sends it) and pieces of tool calls: the first of a call has its id and name,
+ * the rest its arguments in parts. The calls are told apart by their id when there is one and by the delta's index
+ * otherwise — Gemini has been seen to give every call index 0, and a name arriving where the slot already has one
+ * is a new call. With stream_options.include_usage the token counts come in a chunk of their own after the last
+ * choice, with no choices in it. */
+static cJSON *cc_slot(turn_ctx *c, int index, const char *id, bool has_name) {
+    bool have_id = id && *id, mapped = index >= 0 && index < TURN_CALLS && c->cc_map[index] > 0;
+    int slot = -1, n = cJSON_GetArraySize(c->calls);
+    if (have_id) for (int k = 0; k < n; k++) {
+        cJSON *sid = cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(c->calls, k), "id");
+        if (cJSON_IsString(sid) && !strcmp(sid->valuestring, id)) slot = k;
+    }
+    if (slot < 0 && mapped) {   /* the slot this index named last, unless this delta starts another call */
+        int k = c->cc_map[index] - 1;
+        cJSON *it = cJSON_GetArrayItem(c->calls, k);
+        cJSON *sid = cJSON_GetObjectItemCaseSensitive(it, "id"), *snm = cJSON_GetObjectItemCaseSensitive(it, "name");
+        bool its_id = cJSON_IsString(sid) && sid->valuestring[0], its_name = cJSON_IsString(snm) && snm->valuestring[0];
+        if (!((have_id && its_id) || (!have_id && has_name && its_name))) slot = k;
+    }
+    if (slot < 0) {
+        if (n >= TURN_CALLS) return NULL;
+        cJSON *it = cJSON_CreateObject();
+        cJSON_AddStringToObject(it, "id", ""); cJSON_AddStringToObject(it, "name", ""); cJSON_AddStringToObject(it, "args", "");
+        cJSON_AddItemToArray(c->calls, it);
+        slot = n;
+    }
+    if (index >= 0 && index < TURN_CALLS) c->cc_map[index] = slot + 1;
+    return cJSON_GetArrayItem(c->calls, slot);
+}
+
+static void cc_usage(turn_ctx *c, cJSON *u) {
+    if (!cJSON_IsObject(u) || !c->stats) return;
+    cJSON *v, *pd = cJSON_GetObjectItemCaseSensitive(u, "prompt_tokens_details");
+    if (cJSON_IsNumber(v = cJSON_GetObjectItemCaseSensitive(u, "prompt_tokens"))) c->stats->prompt_tokens = (int)v->valuedouble;
+    if (cJSON_IsNumber(v = cJSON_GetObjectItemCaseSensitive(u, "completion_tokens"))) c->stats->eval_tokens = (int)v->valuedouble;
+    if (pd && cJSON_IsNumber(v = cJSON_GetObjectItemCaseSensitive(pd, "cached_tokens"))) c->stats->cache_read = (int)v->valuedouble;   /* a part of prompt_tokens */
+    if (pd && cJSON_IsNumber(v = cJSON_GetObjectItemCaseSensitive(pd, "cache_write_tokens"))) c->stats->cache_write = (int)v->valuedouble;
+}
+
+static void cc_event(turn_ctx *c, cJSON *j) {
+    if (cJSON_IsArray(j)) j = cJSON_GetArrayItem(j, 0);   /* an error can come as [{"error": …}] */
+    if (!cJSON_IsObject(j)) return;
+    cJSON *e = cJSON_GetObjectItemCaseSensitive(j, "error");
+    if (e) {
+        cJSON *m = cJSON_IsObject(e) ? cJSON_GetObjectItemCaseSensitive(e, "message") : e;
+        snprintf(c->error, sizeof c->error, "%s", cJSON_IsString(m) ? m->valuestring : "the API refused the call");
+        return;
+    }
+    cc_usage(c, cJSON_GetObjectItemCaseSensitive(j, "usage"));
+    cJSON *ch = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(j, "choices"), 0);
+    if (!ch) return;
+    cJSON *fr = cJSON_GetObjectItemCaseSensitive(ch, "finish_reason");
+    if (cJSON_IsString(fr) && fr->valuestring[0]) snprintf(c->finish, sizeof c->finish, "%s", fr->valuestring);
+    cJSON *d = cJSON_GetObjectItemCaseSensitive(ch, "delta"), *v;
+    if (!cJSON_IsObject(d)) return;
+    v = cJSON_GetObjectItemCaseSensitive(d, "reasoning_content");
+    if (!cJSON_IsString(v) || !v->valuestring[0]) v = cJSON_GetObjectItemCaseSensitive(d, "reasoning");
+    if (cJSON_IsString(v) && v->valuestring[0]) turn_think(c, v->valuestring);
+    v = cJSON_GetObjectItemCaseSensitive(d, "content");
+    if (!cJSON_IsString(v) || !v->valuestring[0]) v = cJSON_GetObjectItemCaseSensitive(d, "refusal");   /* a refusal is said to the user, as text */
+    if (cJSON_IsString(v) && v->valuestring[0]) {
+        term_status_live(++c->out_chunks); term_busy_tick();
+        sb_puts(&c->text, v->valuestring);
+        turn_text(c, v->valuestring);
+    }
+    cJSON *tcs = cJSON_GetObjectItemCaseSensitive(d, "tool_calls"), *t;
+    cJSON_ArrayForEach(t, tcs) {
+        cJSON *ix = cJSON_GetObjectItemCaseSensitive(t, "index"), *id = cJSON_GetObjectItemCaseSensitive(t, "id");
+        cJSON *fn = cJSON_GetObjectItemCaseSensitive(t, "function");
+        cJSON *nm = fn ? cJSON_GetObjectItemCaseSensitive(fn, "name") : NULL, *ar = fn ? cJSON_GetObjectItemCaseSensitive(fn, "arguments") : NULL;
+        bool has_name = cJSON_IsString(nm) && nm->valuestring[0];
+        cJSON *slot = cc_slot(c, cJSON_IsNumber(ix) ? (int)ix->valuedouble : 0, cJSON_IsString(id) ? id->valuestring : NULL, has_name);
+        if (!slot) continue;
+        turn_close_thinking(c);
+        term_busy(turn_busy("calling tools"));
+        cJSON *sid = cJSON_GetObjectItemCaseSensitive(slot, "id"), *snm = cJSON_GetObjectItemCaseSensitive(slot, "name");
+        if (cJSON_IsString(id) && id->valuestring[0] && !sid->valuestring[0]) cJSON_ReplaceItemInObject(slot, "id", cJSON_CreateString(id->valuestring));
+        if (has_name && !snm->valuestring[0]) cJSON_ReplaceItemInObject(slot, "name", cJSON_CreateString(nm->valuestring));
+        if (cJSON_IsString(ar)) jstr_append(slot, "args", ar->valuestring);
+        cJSON *x = cJSON_GetObjectItemCaseSensitive(t, "extra_content");   /* Gemini's thought signature, on its call */
+        if (cJSON_IsObject(x)) {
+            if (cJSON_GetObjectItemCaseSensitive(slot, "extra")) cJSON_ReplaceItemInObject(slot, "extra", cJSON_Duplicate(x, 1));
+            else cJSON_AddItemToObject(slot, "extra", cJSON_Duplicate(x, 1));
+        }
+    }
+}
+
+static int cc_line(const char *line, size_t len, void *ud) {
+    turn_ctx *c = ud;
+    while (len && (*line == ' ' || *line == '\r')) { line++; len--; }
+    while (len && (line[len - 1] == '\r' || line[len - 1] == ' ')) len--;
+    if (len == 0 || line[0] == ':' || (len >= 6 && !strncmp(line, "event:", 6)) || (len >= 3 && !strncmp(line, "id:", 3))) return 0;
+    if (len >= 5 && !strncmp(line, "data:", 5)) {
+        const char *v = line + 5; size_t vl = len - 5; while (vl && *v == ' ') { v++; vl--; }
+        if (vl == 6 && !strncmp(v, "[DONE]", 6)) return 0;
+        cJSON *j = cJSON_ParseWithLength(v, vl);
+        if (j) { cc_event(c, j); cJSON_Delete(j); }
+        return 0;
+    }
+    sb_append(&c->raw, line, len); sb_putc(&c->raw, '\n');   /* not an event: the body of an error answer, which may span lines */
+    return 0;
+}
+
+/* the assistant message of a finished stream, in the shape ollama_chat() returns: text, and calls with their arguments as an object */
+static cJSON *cc_finish(turn_ctx *c, chat_stats *st) {
+    cJSON *msg = cJSON_CreateObject();
+    cJSON_AddStringToObject(msg, "role", "assistant");
+    cJSON_AddStringToObject(msg, "content", c->text.data ? c->text.data : "");
+    cJSON *out = cJSON_CreateArray(), *it;
+    int seq = 0;
+    cJSON_ArrayForEach(it, c->calls) {
+        cJSON *id = cJSON_GetObjectItemCaseSensitive(it, "id"), *nm = cJSON_GetObjectItemCaseSensitive(it, "name"), *ar = cJSON_GetObjectItemCaseSensitive(it, "args");
+        seq++;
+        if (!cJSON_IsString(nm) || !nm->valuestring[0]) continue;   /* arguments with no function to call */
+        cJSON *call = cJSON_CreateObject(), *fn = cJSON_AddObjectToObject(call, "function");
+        char idbuf[48];
+        if (cJSON_IsString(id) && id->valuestring[0]) snprintf(idbuf, sizeof idbuf, "%s", id->valuestring); else snprintf(idbuf, sizeof idbuf, "call_%d", seq);
+        cJSON_AddStringToObject(call, "id", idbuf);
+        cJSON *x = cJSON_GetObjectItemCaseSensitive(it, "extra");
+        if (x) cJSON_AddItemToObject(call, "extra_content", cJSON_Duplicate(x, 1));
+        cJSON_AddStringToObject(fn, "name", nm->valuestring);
+        const char *as = cJSON_IsString(ar) && ar->valuestring[0] ? ar->valuestring : "{}";
+        cJSON *parsed = cJSON_Parse(as);
+        if (parsed) cJSON_AddItemToObject(fn, "arguments", parsed); else cJSON_AddStringToObject(fn, "arguments", as);
+        cJSON_AddItemToArray(out, call);
+    }
+    if (cJSON_GetArraySize(out) > 0) cJSON_AddItemToObject(msg, "tool_calls", out); else cJSON_Delete(out);
+    if (st) snprintf(st->done_reason, sizeof st->done_reason, "%s", !strcmp(c->finish, "length") ? "length" : "stop");
+    return msg;
+}
+
+static void cc_ctx_init(turn_ctx *c) {
+    md_init(&c->md); sb_init(&c->data); sb_init(&c->text); sb_init(&c->raw);
+    c->blocks = cJSON_CreateArray(); c->calls = cJSON_CreateArray(); c->index = -1;
+}
+static void cc_ctx_free(turn_ctx *c) {
+    cJSON_Delete(c->blocks); cJSON_Delete(c->calls); sb_free(&c->data); sb_free(&c->text); sb_free(&c->raw);
+}
+
+/* a whole stream of lines at once, nothing shown: the pure half, for the tests */
+cJSON *provider_stream_parse(const char *stream, chat_stats *st, char *err, size_t n) {
+    turn_ctx c; memset(&c, 0, sizeof c);
+    cc_ctx_init(&c); c.stats = st;
+    if (st) memset(st, 0, sizeof *st);
+    bool quiet = ollama_quiet; ollama_quiet = true;
+    for (const char *p = stream; p && *p; ) {
+        const char *nl = strchr(p, '\n'); size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        cc_line(p, len, &c);
+        p += len + (nl ? 1 : 0);
+    }
+    ollama_quiet = quiet;
+    cJSON *msg = NULL;
+    if (c.error[0]) snprintf(err, n, "%s", c.error);
+    else if (c.raw.len) snprintf(err, n, "%.200s", c.raw.data);
+    else { err[0] = 0; msg = cc_finish(&c, st); }
+    cc_ctx_free(&c);
+    return msg;
+}
+
 /* A streamed turn the server refused as a gzipped body, before anything was shown: it starts again from nothing.
  * The stats and the start time stay; the rest of the context is as a new turn's. */
 static void turn_restart(turn_ctx *c) {
     turn_spin_clear(c);
-    cJSON_Delete(c->blocks); sb_free(&c->data);
+    cc_ctx_free(c);
     chat_stats *st = c->stats; struct timeval t0 = c->t0;
     memset(c, 0, sizeof *c);
-    c->stats = st; c->t0 = t0; c->index = -1;
-    md_init(&c->md); sb_init(&c->data); c->blocks = cJSON_CreateArray();
+    c->stats = st; c->t0 = t0;
+    cc_ctx_init(c);
 }
 
 cJSON *provider_turn(cJSON *messages, cJSON *tools, chat_stats *stats, bool *aborted) {
@@ -1315,8 +1567,8 @@ cJSON *provider_turn(cJSON *messages, cJSON *tools, chat_stats *stats, bool *abo
     if (stats) memset(stats, 0, sizeof *stats);
     const char *model = ollama_call.model ? ollama_call.model : g_cfg.model;
     const char *mid = ""; const provider_def *p = provider_find(model, &mid);
-    if (!p || p->style != PROVIDER_MESSAGES) {
-        snprintf(ollama_error, sizeof ollama_error, "'%s' is not an Anthropic model", model ? model : "");
+    if (!p) {
+        snprintf(ollama_error, sizeof ollama_error, "'%s' is not a hosted model", model ? model : "");
         printf(C_RED "✗ %s" C_RESET "\n", ollama_error);
         return NULL;
     }
@@ -1325,6 +1577,9 @@ cJSON *provider_turn(cJSON *messages, cJSON *tools, chat_stats *stats, bool *abo
     int max_tokens; const char *effort; bool thinking; double temperature;
     turn_ask(model, mi, &max_tokens, &effort, &thinking, &temperature);
     char *body = provider_turn_body(model, mi, messages, tools, max_tokens, effort, thinking, temperature, true);
+    bool cc = p->style == PROVIDER_CHAT_COMPLETIONS;
+    const char *path = provider_chat_path(p);
+    http_line_cb on_line = cc ? cc_line : turn_line;
     char err[512]; const char *hdrs[4]; sbuf keep;
     if (!provider_call_headers(model, hdrs, &keep, err, sizeof err)) {
         snprintf(ollama_error, sizeof ollama_error, "%s", err);
@@ -1333,7 +1588,7 @@ cJSON *provider_turn(cJSON *messages, cJSON *tools, chat_stats *stats, bool *abo
         return NULL;
     }
     turn_ctx c; memset(&c, 0, sizeof c);
-    md_init(&c.md); sb_init(&c.data); c.blocks = cJSON_CreateArray(); c.stats = stats; c.index = -1;
+    cc_ctx_init(&c); c.stats = stats;
     gettimeofday(&c.t0, NULL);
     term_raw(true);
     http_interrupt_fd = g_cfg.interactive ? term_interrupt_fd() : -1;
@@ -1346,10 +1601,10 @@ cJSON *provider_turn(cJSON *messages, cJSON *tools, chat_stats *stats, bool *abo
     int idle_was = http_idle_timeout_ms;
     if (ollama_call.idle_ms > 0) http_idle_timeout_ms = ollama_call.idle_ms;
     char *zbody; size_t zlen; bool gz = wire_gzip(p, body, false, &zbody, &zlen);
-    int rc = http_request_bytes(provider_base_url(p), "POST", "/v1/messages", gz ? zbody : body, gz ? zlen : strlen(body), gz, NULL, turn_line, &c, &res);
-    if (gz && rc == 0 && !res.aborted && gzip_refused(res.status, c.error) && !c.got_content && !c.think_tokens && !c.out_chunks) {
+    int rc = http_request_bytes(provider_base_url(p), "POST", path, gz ? zbody : body, gz ? zlen : strlen(body), gz, NULL, on_line, &c, &res);
+    if (gz && rc == 0 && !res.aborted && gzip_refused(res.status, c.error[0] ? c.error : c.raw.data) && !c.got_content && !c.think_tokens && !c.out_chunks) {
         turn_restart(&c);   /* nothing was shown: the same call plain, once */
-        rc = http_request_bytes(provider_base_url(p), "POST", "/v1/messages", body, strlen(body), false, NULL, turn_line, &c, &res);
+        rc = http_request_bytes(provider_base_url(p), "POST", path, body, strlen(body), false, NULL, on_line, &c, &res);
         if (rc == 0 && !res.aborted && res.status >= 200 && res.status <= 299) provider_gzip_refused(p);
     }
     free(zbody);
@@ -1358,7 +1613,7 @@ cJSON *provider_turn(cJSON *messages, cJSON *tools, chat_stats *stats, bool *abo
     term_busy(NULL);
     ratelimit_set(model, &res.rl);
     free(body); sb_free(&keep);
-    if (c.data.len) turn_dispatch(&c);
+    if (c.data.len && !cc) turn_dispatch(&c);
     term_status_live(0);
     turn_spin_clear(&c);
     if (c.got_content) md_finish(&c.md);
@@ -1380,20 +1635,20 @@ cJSON *provider_turn(cJSON *messages, cJSON *tools, chat_stats *stats, bool *abo
         if (strstr(res.err, "connect")) printf(C_DIM "  is %s reachable? (%s)" C_RESET "\n", p->label, provider_base_url(p));
     } else if (c.error[0] || res.status >= 400 || res.status == 0) {
         failed = true;
-        if (!c.error[0]) status_error(p, mid, res.status, "", ollama_error, sizeof ollama_error);
+        if (!c.error[0]) status_error(p, mid, res.status, c.raw.data ? c.raw.data : "", ollama_error, sizeof ollama_error);   /* an error body is no event: its lines were kept */
         else snprintf(ollama_error, sizeof ollama_error, "%s", c.error);
         printf(C_RED "✗ %s" C_RESET "\n", ollama_error);
     }
     if (res.aborted || !failed) {
         if (c.got_content && !ollama_quiet) printf("\n");
-        msg = assistant_from_blocks(c.blocks, c.stop_reason, c.refusal, stats);
+        msg = cc ? cc_finish(&c, stats) : assistant_from_blocks(c.blocks, c.stop_reason, c.refusal, stats);
         if (res.aborted) {
             cJSON *ct = cJSON_GetObjectItemCaseSensitive(msg, "content");
             if (!cJSON_IsString(ct) || !ct->valuestring[0]) { cJSON_Delete(msg); msg = NULL; }
             else { cJSON_DeleteItemFromObject(msg, "tool_calls"); cJSON_DeleteItemFromObject(msg, "provider_content"); }
         }
     }
-    cJSON_Delete(c.blocks); sb_free(&c.data);
+    cc_ctx_free(&c);
     fflush(stdout);
     return msg;
 }

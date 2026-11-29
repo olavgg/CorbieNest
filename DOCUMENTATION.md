@@ -79,7 +79,7 @@ without thinking about them: the status bar, the field, and the strip.
 
 | command | what it does |
 |---|---|
-| `/model` | interactive picker of the local models and the Anthropic models (↑/↓, type to filter, Enter; xAI and OpenAI are advisors only and are not listed). Typing `/model` completes a local name, an Anthropic model (`anthropic:ID`, found by what is typed), or `anthropic:` / `claude:` and that key's models — `/model NAME` switches directly, and `anthropic:NAME` or `claude:NAME` makes that Claude model the one that does the work (`ANTHROPIC_API_KEY`) |
+| `/model` | interactive picker of the local models and the hosted ones that can do the work — Anthropic's, and those of OpenAI, xAI and Google when their key is set (↑/↓, type to filter, Enter; chat models only, no embeddings, images or speech; DeepSeek and Kimi are advisors only and are not listed). Typing `/model` completes a local name, a hosted model (`anthropic:ID`, `openai:ID`, `xai:ID`, `google:ID`, found by what is typed), or a provider prefix and that key's models — `/model NAME` switches directly, and `anthropic:NAME`, `openai:NAME`, `xai:NAME` or `google:NAME` (`claude:`, `chatgpt:`, `grok:`, `gemini:` too) makes that model the one that does the work (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `XAI_API_KEY`, `GEMINI_API_KEY`) |
 | `/models` | list installed models with tool/thinking capabilities |
 | `/clear` | new conversation |
 | `/compact` | have the model summarise the conversation to free context |
@@ -1284,13 +1284,16 @@ Build 3 tasks in 2 layers with qwen3-coder:30b, building after each layer?
 |---|---|---|---|---|
 | xAI (Grok) | `xai:grok-4.7` (or `grok:…`) | `XAI_API_KEY` | `https://api.x.ai/v1` (`XAI_BASE_URL`) | Chat Completions |
 | OpenAI | `openai:gpt-5.2` (or `chatgpt:…`) | `OPENAI_API_KEY` | `https://api.openai.com/v1` (`OPENAI_BASE_URL`) | Chat Completions |
+| Google (Gemini) | `google:gemini-4-neon` (or `gemini:…`) | `GEMINI_API_KEY` | `https://generativelanguage.googleapis.com/v1beta/openai` (`GEMINI_BASE_URL`) | Chat Completions (Gemini's OpenAI-compatible endpoint) |
 | Anthropic (Claude) | `anthropic:claude-opus-5` (or `claude:…`) | `ANTHROPIC_API_KEY` | `https://api.anthropic.com` (`ANTHROPIC_BASE_URL`) | Messages |
 
-Anthropic can also be **the model that does the work**, not only the advisor.
-`--model anthropic:claude-haiku-5.5` (or `claude:…`, or `/model` the same way) reads, edits and
-runs tools through the Messages API, and `--advisor anthropic:claude-opus-5.5` is still a separate
-consultation. xAI and OpenAI stay advisors: `/model xai:…` or `openai:…` is refused. The
-conversation is sent on every model call. `/ctx` is only the local budget for what is kept and
+Anthropic, OpenAI, xAI and Google can also be **the model that does the work**, not only the advisor.
+`--model anthropic:claude-haiku-5.5`, `--model openai:gpt-5.2` or `--model google:gemini-4-neon` (or the short
+names `claude:`, `chatgpt:`, `grok:`, `gemini:`, or `/model` the same way) reads, edits and runs tools through
+that provider's API, streamed like a local model, and `--advisor anthropic:claude-opus-5.5` is still a separate
+consultation. DeepSeek and Kimi stay advisors: `/model deepseek:…` is refused. With no model in the
+config and none on the Ollama server, the first of Anthropic, then Google, OpenAI and xAI whose key is set
+does the work for that run. The conversation is sent on every model call. `/ctx` is only the local budget for what is kept and
 sent — it is not a parameter of the API, and it is clamped to the model's input window.
 `keep_alive` and `--draft` apply to Ollama only, and `--benchmark` measures an Ollama model.
 
@@ -1302,10 +1305,17 @@ sent — it is not a parameter of the API, and it is clamped to the model's inpu
   took.
 - **Effort.** For Anthropic models the levels come from the API itself (`low` … `max`, or a
   thinking budget `on`/`off` for models that have no levels), and thinking is always adaptive.
-  xAI and OpenAI do not say per model, so `/advisor effort` offers what their models take between
-  them (OpenAI: `minimal` … `max`; xAI: `low` … `xhigh`; `off` goes out as `none`); a level the
-  model lacks is refused by the server, which says so — `/advisor effort default` leaves it to the
+  xAI, OpenAI and Google do not say per model, so `/advisor effort` (and `/effort`, for the one doing the work)
+  offers what their models take between them (OpenAI: `minimal` … `max`; xAI: `low` … `xhigh`; Google:
+  `minimal` … `xhigh`, and no `off`, as Gemini 3 and 4 cannot stop thinking; `off` goes out as `none`); a
+  level the model lacks is refused by the server, which says so — `/advisor effort default` leaves it to the
   model.
+- **Gemini and the context window.** Gemini's models page gives 1,048,576 tokens of input and output together
+  and a 65,536 reply, so `/ctx` is clamped to that window. OpenAI's and xAI's endpoints do not say what
+  their window is: the budget stays what `/ctx` says (32k by default), which is what is kept and
+  sent, and `/ctx` raises it. A Gemini 3 or 4 tool call comes back with a thought signature that must
+  be sent back with it; corbienest keeps it with the call (and in the session), and for a conversation that
+  came from another model it sends Gemini's documented stand-in.
 - An Anthropic model with server-side refusal fallbacks (Opus 5, Fable 5.x) is asked with
   `fallbacks: "default"`: a consultation its safety classifiers decline — security tooling can
   look like that — is answered by the fallback model instead of not at all. A refusal that
@@ -1335,8 +1345,8 @@ of models behind one such API:
 - `KEY_ENV` is the environment variable the key is read from at each call (default `NAME_API_KEY`:
   `my-host` is `MY_HOST_API_KEY`). The key is never written to the config; the config keeps
   `host.NAME=URL|KEY_ENV`.
-- A host is an advisor and a `/goal` worker, like xAI and OpenAI. It cannot be the model that
-  does the work: that stays a local model or `anthropic:`.
+- A host is an advisor and a `/goal` worker. It cannot be the model that
+  does the work: that stays a local model, or `anthropic:`, `openai:`, `xai:`, `google:`.
 - Adding the same name again replaces its URL and key variable. Hosts are limited to 16.
 - The model list is downloaded when the suggestions need it; a host that refuses the list says
   why in the suggestions, as the built-in ones do. A host's OpenAI-specific request fields are

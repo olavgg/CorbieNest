@@ -53,14 +53,18 @@ BUDGET = {"thinking": {"supported": True, "types": {"enabled": {"supported": Tru
 SCORES = {"grok": 9, "deepseek": 7, "kimi": 3}   # what TOOL_SCORE writes, by the model's name (5 otherwise)
 PROVIDER_MODELS = {
     "xai": {"grok-fake": {}},
-    "openai": {"gpt-fake": {}},   # takes reasoning_effort up to high, like the gpt-5 family
+    "openai": {"gpt-fake": {}, "text-embedding-fake": {}},   # takes reasoning_effort up to high, like the gpt-5 family; the embedding model is in its list, as the real one's are
+    "google": {"gemini-4-neon": {}, "gemini-4-hydrogen": {}, "gemini-embedding-2": {}},   # Gemini's OpenAI-compatible endpoint: its list says "models/ID"
     "deepseek": {"deepseek-flash": {}, "deepseek-v4-pro": {}},   # the DeepSeek API, OpenAI-compatible at the root
     "kimi": {"kimi-k2.6": {}, "kimi-k3": {}},                    # the Kimi API, OpenAI-compatible under /v1
     "anthropic": {"claude-fake-opus": {"max_input_tokens": 1_000_000, "max_tokens": 128_000, "capabilities": ADAPTIVE},
                   "claude-opus-5": {"max_input_tokens": 1_000_000, "max_tokens": 128_000, "capabilities": ADAPTIVE},   # has refusal fallbacks
                   "claude-fake-haiku": {"max_input_tokens": 200_000, "max_tokens": 64_000, "capabilities": BUDGET}},
 }
-EFFORTS = {"xai": ("none", "low", "medium", "high", "xhigh"), "openai": ("none", "minimal", "low", "medium", "high")}
+EFFORTS = {"xai": ("none", "low", "medium", "high", "xhigh"), "openai": ("none", "minimal", "low", "medium", "high"),
+           "google": ("minimal", "low", "medium", "high", "xhigh")}   # Gemini 3 and 4 cannot stop thinking: no "none"
+GEMINI_SKIP = "skip_thought_signature_validator"
+GEMINI_SIGS = set()   # the signatures this fake has issued: a Gemini 4 call is refused without one of them (or the skip value)
 
 def advisor_text(brief):
     """What the fake advisor says, whichever way it is reached. A review (before the request
@@ -659,7 +663,8 @@ class H(BaseHTTPRequestHandler):
             pass   # the client gave up waiting (Esc, a queued message)
     def _provider(self):
         path = self.path.replace("/nogzip", "", 1)   # /nogzip/ is a host that refuses gzipped bodies: the same API otherwise
-        m = re.match(r"^/(xai|openai|anthropic|kimi)/v1(/.*)$", path) or re.match(r"^/(deepseek)(/chat/completions)$", path)
+        m = (re.match(r"^/(xai|openai|anthropic|kimi)/v1(/.*)$", path) or re.match(r"^/(deepseek)(/chat/completions)$", path)
+             or re.match(r"^/(google)/v1beta/openai(/.*)$", path))
         return (m.group(1), m.group(2)) if m else (None, None)
     def _provider_auth(self, prov):
         """None if the request may go on, else the error already sent"""
@@ -678,7 +683,7 @@ class H(BaseHTTPRequestHandler):
     def _provider_get(self, prov, rest):
         if self._provider_auth(prov): return
         if rest.split("?")[0] == "/models":   # the list: what /advisor's suggestions are made of
-            return self._json(200, {"data": [dict({"id": k, "object": "model"}, **({"display_name": k.replace("-", " ").title()} if prov == "anthropic" else {}))
+            return self._json(200, {"data": [dict({"id": ("models/" + k) if prov == "google" else k, "object": "model"}, **({"display_name": k.replace("-", " ").title()} if prov == "anthropic" else {}))
                                              for k in PROVIDER_MODELS[prov]], "has_more": False})
         mid = rest[len("/models/"):] if rest.startswith("/models/") else None
         entry = PROVIDER_MODELS[prov].get(mid) if mid else None
@@ -697,6 +702,7 @@ class H(BaseHTTPRequestHandler):
         if prov == "anthropic":
             if rest != "/messages": return self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": "Not found"}})
             return self._messages(model, req)
+        if req.get("stream") is True: return self._cc_stream(prov, model, req)   # the model doing the work: a streamed turn
         if "tools" in req: return self._cc_turn(prov, model, req)   # a worker's turn (the tool calls of /goal)
         if rest != "/chat/completions": return self._json(404, {"error": {"message": "Unknown request URL"}})
         if prov == "openai" and "max_tokens" in req:
@@ -730,6 +736,83 @@ class H(BaseHTTPRequestHandler):
             msg, why = {"role": "assistant", "content": "Done."}, "stop"
         return self._json(200, {"id": "chatcmpl-fake", "object": "chat.completion", "model": model, "choices": [{"index": 0, "message": msg, "finish_reason": why}],
                                 "usage": {"prompt_tokens": 120, "completion_tokens": 12, "total_tokens": 132}})
+    def _sse_data(self, chunks):
+        """Chat Completions' event stream: "data: {chunk}" lines and a [DONE]; no event names."""
+        try:
+            self.send_response(200); self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
+            for c in chunks:
+                b = (f"data: {json.dumps(c)}\n\n" if c != "[DONE]" else "data: [DONE]\n\n").encode()
+                self.wfile.write(b"%x\r\n" % len(b) + b + b"\r\n"); self.wfile.flush()
+            self.wfile.write(b"0\r\n\r\n"); self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+    def _cc_stream(self, prov, model, req):
+        """A streamed Chat Completions turn of the model doing the work, scripted by the same keywords as the Messages one.
+        google behaves as Gemini does: every call at index 0, a thought signature on the first call that must come back (it
+        is refused without), the name on a tool result, no reply cap, errors as an array over several lines."""
+        bad = lambda m: self._json(400, {"error": {"message": m, "type": "invalid_request_error"}})
+        gem = prov == "google"
+        msgs = req.get("messages") or []
+        if prov == "openai" and "max_tokens" in req: return bad("Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.")
+        if gem and ("max_tokens" in req or "max_completion_tokens" in req): return bad("max tokens are not taken here")
+        eff = req.get("reasoning_effort")
+        if eff is not None and eff not in EFFORTS[prov]: return bad(f"Unsupported value: '{eff}' is not supported with the '{model}' model.")
+        last_user = max([i for i, m in enumerate(msgs) if m.get("role") == "user"] or [0])
+        if gem:
+            for i, m in enumerate(msgs):
+                calls = m.get("tool_calls") or []
+                if m.get("role") == "assistant" and calls and i > last_user:   # the current turn: the first call of each step carries its signature
+                    sig = (((calls[0].get("extra_content") or {}).get("google") or {}).get("thought_signature"))
+                    if sig not in GEMINI_SIGS and sig != GEMINI_SKIP:
+                        return self._json(400, [{"error": {"code": 400, "message": f"Function call `{calls[0]['function']['name']}` in the {i}. content block is missing a `thought_signature`.", "status": "INVALID_ARGUMENT"}}])
+                if m.get("role") == "tool" and not m.get("name"):
+                    return self._json(400, [{"error": {"code": 400, "message": "tool message without a function name", "status": "INVALID_ARGUMENT"}}])
+        text = "\n".join(m["content"] for m in msgs if isinstance(m.get("content"), str))
+        typed = msgs[last_user].get("content") if msgs and isinstance(msgs[last_user].get("content"), str) else ""
+        if "GEMBAD" in typed:   # an error body that is no event stream: pretty-printed, as Gemini's
+            b = json.dumps([{"error": {"code": 400, "message": "the fake says no", "status": "INVALID_ARGUMENT"}}], indent=2).encode()
+            self.send_response(400); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+            return
+        if "SLOW" in typed: time.sleep(3)
+        calls, say = [], None
+        if msgs and msgs[-1].get("role") == "tool":
+            first = str(msgs[-1].get("content") or "").strip().splitlines()[:1]
+            say = "Tool said: " + (first[0][:60] if first else "")
+        elif "TOOL_PAR" in typed:
+            say = "Two at once."
+            calls = [("bash", {"command": "echo first-call"}), ("bash", {"command": "echo second-call"})]
+        elif "TOOL_BASH" in typed:
+            say = "Running it."
+            calls = [("bash", {"command": "echo hello-from-tool"})]
+        elif "persistent memory file" in text:
+            say = "NO_CHANGE"
+        else:
+            say = "Echo: " + (typed.strip().splitlines()[0] if typed.strip() else "")
+        chunks = [{"id": "chatcmpl-fake", "object": "chat.completion.chunk", "model": model, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}}]}]
+        if req.get("reasoning_effort") and not gem:
+            chunks.append({"model": model, "choices": [{"index": 0, "delta": {"reasoning_content": "weighing it... "}}]})
+        if say:
+            half = max(1, len(say) // 2)
+            for part in (say[:half], say[half:]):
+                if part: chunks.append({"model": model, "choices": [{"index": 0, "delta": {"content": part}}]})
+        for n, (name, args) in enumerate(calls):
+            cid = f"fc_{len(PROVIDER_LOG)}_{n}" if gem else f"call_{n}"
+            tc = {"index": 0 if gem else n, "id": cid, "type": "function", "function": {"name": name, "arguments": ""}}
+            if gem and n == 0:
+                sig = f"SIG-{len(GEMINI_SIGS) + 1}"; GEMINI_SIGS.add(sig)
+                tc["extra_content"] = {"google": {"thought_signature": sig}}
+            chunks.append({"model": model, "choices": [{"index": 0, "delta": {"tool_calls": [tc]}}]})
+            body = json.dumps(args)
+            for part in (body[:6], body[6:]):   # the arguments in pieces, as they stream
+                chunks.append({"model": model, "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0 if gem else n, "function": {"arguments": part}}]}}]})
+        chunks.append({"model": model, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if calls else "stop"}]})
+        if (req.get("stream_options") or {}).get("include_usage"):
+            usage = {"prompt_tokens": 120, "completion_tokens": 12, "total_tokens": 132}
+            if "CACHE" in json.dumps(msgs): usage["prompt_tokens_details"] = {"cached_tokens": 100}
+            chunks.append({"model": model, "choices": [], "usage": usage})
+        chunks.append("[DONE]")
+        return self._sse_data(chunks)
     def _messages(self, model, req):
         caps = PROVIDER_MODELS["anthropic"][model]["capabilities"]
         bad = lambda m: self._json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": m}})

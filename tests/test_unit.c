@@ -57,6 +57,13 @@ static void md_run(void *ud) {
     md_finish(&m);
 }
 static void test_md(void) {
+    {   /* where the conversation is kept and mapped, code carries the theme's role; elsewhere (a pipe) the terminal's cyan */
+        term_sb_test(true);
+        char *r = capture(md_run, "a `d` e\n```c\nint x;\n```\n");
+        CHECK(strstr(r, "\x1b[1005m`d`") != NULL && strstr(r, "\x1b[36m") == NULL && strstr(r, "int") != NULL);
+        free(r);
+        term_sb_test(false);
+    }
     char *o = capture(md_run, "a **b** c `d` e\n```\nx*y*\n```\n");
     CHECK(strstr(o, "a " C_BOLD "b" C_RESET " c " C_CYAN "`d`" C_RESET " e") != NULL);   /* bold + inline code */
     CHECK(strstr(o, "x*y*") != NULL);                                                     /* no bold inside fence */
@@ -2321,7 +2328,7 @@ static void test_gzip_setting(void) {
 static void test_hosts(void) {
     char err[200] = "";
     int nb = 0; while (provider_at(nb) && !provider_at(nb)->host) nb++;   /* the built-in table, before any host */
-    CHECK(nb == 5);
+    CHECK(nb == 6);
     CHECK(provider_name_ok("openrouter", err, sizeof err) && provider_name_ok("my-host2", err, sizeof err));
     CHECK(!provider_name_ok("a", err, sizeof err) && !provider_name_ok("Upper", err, sizeof err) && !provider_name_ok("1abc", err, sizeof err) && !provider_name_ok("my_host", err, sizeof err));
     CHECK(!provider_name_ok("xai", err, sizeof err) && !provider_name_ok("grok", err, sizeof err) && !provider_name_ok("claude", err, sizeof err) && !provider_name_ok("moonshot", err, sizeof err));
@@ -2367,12 +2374,40 @@ static void test_provider(void) {
     p = provider_find("claude:claude-opus-5", &model); CHECK(p && p->style == PROVIDER_MESSAGES); CHECK_STR(model, "claude-opus-5");
     CHECK(provider_find("OpenAI:gpt-5.2", NULL) != NULL);
     p = provider_find("chatgpt:gpt-5.2", &model); CHECK(p && !strcmp(p->name, "openai")); CHECK_STR(model, "gpt-5.2");
+    p = provider_find("google:gemini-4-neon", &model); CHECK(p && !strcmp(p->name, "google") && p->style == PROVIDER_CHAT_COMPLETIONS && !p->host); CHECK_STR(model, "gemini-4-neon");
+    p = provider_find("Gemini:gemini-4-hydrogen", &model); CHECK(p && !strcmp(p->name, "google")); CHECK_STR(model, "gemini-4-hydrogen");   /* the alias people type */
+    CHECK_STR(p->key_env, "GEMINI_API_KEY");
+    unsetenv("GEMINI_BASE_URL"); CHECK_STR(provider_base_url(p), "https://generativelanguage.googleapis.com/v1beta/openai");
+    setenv("GEMINI_BASE_URL", "http://127.0.0.1:9/gemini", 1); CHECK_STR(provider_base_url(p), "http://127.0.0.1:9/gemini"); unsetenv("GEMINI_BASE_URL");
+    CHECK_STR(provider_chat_path(p), "/chat/completions");
+    /* who can be the model doing the work: Anthropic by its API, OpenAI, xAI and Google by their row; DeepSeek, Kimi and added hosts only advise */
+    CHECK(provider_works(provider_find("anthropic:x", NULL)) && provider_works(provider_find("openai:x", NULL)) && provider_works(provider_find("xai:x", NULL)) && provider_works(provider_find("gemini:x", NULL)));
+    CHECK(!provider_works(provider_find("deepseek:x", NULL)) && !provider_works(provider_find("kimi:x", NULL)) && !provider_works(NULL));
+    {
+        char herr[160];
+        CHECK(provider_host_add("works-test", "https://x.example/v1", NULL, herr, sizeof herr) == 0 && !provider_works(provider_find("works-test:x", NULL)));
+        CHECK(provider_host_remove("works-test"));
+    }
+    /* the models of a list that a chat turn can use */
+    const provider_def *gp = provider_find("google:x", NULL), *op = provider_find("openai:x", NULL), *ap = provider_find("anthropic:x", NULL);
+    CHECK(provider_model_chat(gp, "gemini-4-neon") && provider_model_chat(gp, "gemini-3.8-flash") && provider_model_chat(gp, "gemini-2.5-pro"));
+    CHECK(!provider_model_chat(gp, "gemini-embedding-2") && !provider_model_chat(gp, "gemini-3.8-flash-tts") && !provider_model_chat(gp, "gemini-3.1-flash-image")
+          && !provider_model_chat(gp, "gemini-3.8-live") && !provider_model_chat(gp, "imagen-4.0-generate") && !provider_model_chat(gp, "veo-3.1-generate-preview")
+          && !provider_model_chat(gp, "gemini-omni-1.2-flash") && !provider_model_chat(gp, "gemini-robotics-er-2-preview"));
+    CHECK(provider_model_chat(op, "gpt-5.2") && provider_model_chat(op, "o3") && !provider_model_chat(op, "text-embedding-3-large") && !provider_model_chat(op, "whisper-1")
+          && !provider_model_chat(op, "gpt-4o-mini-tts") && !provider_model_chat(op, "omni-moderation-latest") && !provider_model_chat(op, "gpt-4o-realtime-preview") && !provider_model_chat(op, "dall-e-3"));
+    CHECK(provider_model_chat(ap, "claude-opus-5") && !provider_model_chat(gp, "") && !provider_model_chat(NULL, "gpt-5.2"));
     CHECK(!provider_find("qwen3:32b", NULL) && !provider_find("gpt-oss:120b-cloud", NULL) && !provider_find("xai:", NULL) && !provider_find(NULL, NULL));
     CHECK(provider_at(0) && !strcmp(provider_at(0)->name, "xai") && provider_at(0)->example && !provider_at(99) && !provider_at(-1));
     cJSON *ml = provider_parse_models("{\"data\":[{\"id\":\"claude-opus-5\",\"display_name\":\"Claude Opus 5\"},{\"id\":\"gpt-5.2\"},{\"object\":\"model\"}],\"has_more\":false}");
     CHECK(ml && cJSON_GetArraySize(ml) == 2);
     CHECK_STR(jstr_at(cJSON_GetArrayItem(ml, 0), "id"), "claude-opus-5"); CHECK_STR(jstr_at(cJSON_GetArrayItem(ml, 0), "name"), "Claude Opus 5");
     CHECK_STR(jstr_at(cJSON_GetArrayItem(ml, 1), "id"), "gpt-5.2"); CHECK(!jstr_at(cJSON_GetArrayItem(ml, 1), "name"));
+    cJSON_Delete(ml);
+    ml = provider_parse_models("{\"data\":[{\"id\":\"models/gemini-4-neon\"},{\"id\":\"gemini-4-hydrogen\"},{\"id\":\"models/\"}]}");   /* Gemini's list names every model "models/ID" */
+    CHECK(ml && cJSON_GetArraySize(ml) == 3);
+    CHECK_STR(jstr_at(cJSON_GetArrayItem(ml, 0), "id"), "gemini-4-neon"); CHECK_STR(jstr_at(cJSON_GetArrayItem(ml, 1), "id"), "gemini-4-hydrogen");
+    CHECK_STR(jstr_at(cJSON_GetArrayItem(ml, 2), "id"), "models/");   /* nothing behind the prefix: left as it is */
     cJSON_Delete(ml);
     CHECK(!provider_parse_models("{\"error\":{\"message\":\"nope\"}}") && !provider_parse_models("not json") && !provider_parse_models(NULL));
     {   /* prices: the list by name or dated snapshot, and what /usage price sets */
@@ -2384,6 +2419,11 @@ static void test_provider(void) {
         CHECK(model_price("openai:gpt-5-2025-08-07", &pi, &po) == 1 && pi == 1.25);
         CHECK(model_price("openai:gpt-5.9", &pi, &po) == 0 && model_price("openai:gpt-5-turbo", &pi, &po) == 0);   /* "gpt-5" says nothing about these */
         CHECK(model_price("xai:grok-4.7", &pi, &po) == 1 && pi == 2 && po == 6);
+        CHECK(model_price("google:gemini-4-neon", &pi, &po) == 1 && pi == 3 && po == 15);
+        CHECK(model_price("gemini:gemini-4-hydrogen", &pi, &po) == 1 && pi == 1.50 && po == 7.50);   /* under either name of the provider */
+        CHECK(model_price("google:gemini-4-carbon", &pi, &po) == 1 && pi == 4 && po == 20);
+        CHECK(model_price("google:gemini-4-neonx", &pi, &po) == 0 && model_price("google:gemini-9", &pi, &po) == 0);
+        CHECK(model_cache_read_ratio("google:gemini-4-neon") == 0.05);
         CHECK(model_price("qwen3:32b", &pi, &po) == 0 && model_price("anthropic:claude-opus-5x", &pi, &po) == 0 && model_price(NULL, &pi, &po) == 0);
         /* prompt caching: a read costs a fraction of the input, a write more; the reply's usage splits them out */
         CHECK(model_cache_read_ratio("anthropic:claude-opus-5") == 0.10 && model_cache_read_ratio("claude:claude-sonnet-5-5") == 0.05);
@@ -2428,7 +2468,14 @@ static void test_provider(void) {
     model_info mi;
     provider_parse_model("openai:gpt-5.2", "{\"id\":\"gpt-5.2\",\"object\":\"model\"}", &mi);
     CHECK(mi.thinking && mi.think_off && !mi.think_on && mi.n_think_levels == 6 && !strcmp(mi.think_levels[0], "minimal") && !strcmp(mi.think_levels[5], "max"));
+    CHECK(mi.context_length == 0 && mi.max_output == 0);
+    provider_parse_model("google:gemini-4-neon", "{\"name\":\"models/gemini-4-neon\"}", &mi);
+    CHECK(mi.thinking && mi.think_declared && !mi.think_off && !mi.think_on && mi.n_think_levels == 5 && !strcmp(mi.think_levels[0], "minimal") && !strcmp(mi.think_levels[4], "xhigh"));
+    CHECK(mi.context_length == 1048576 && mi.max_output == 65536);   /* the models page: the endpoint does not say */
+    CHECK_STR(effort_resolve(&mi, "max", NULL), "xhigh");
+    CHECK(effort_supported(&mi, "off") == 0);   /* Gemini 3 and 4 cannot stop thinking */
     provider_parse_model("xai:grok-4.7", NULL, &mi);
+    CHECK(mi.context_length == 0 && mi.max_output == 0);   /* a window nobody told us: unknown, not guessed */
     CHECK(mi.thinking && mi.n_think_levels == 4 && !strcmp(mi.think_levels[3], "xhigh"));
     CHECK_STR(effort_resolve(&mi, "max", NULL), "xhigh");   /* as hard as it goes, in its own name */
     const char *OPUS = "{\"id\":\"claude-opus-5\",\"max_input_tokens\":1000000,\"max_tokens\":128000,\"capabilities\":{"
@@ -2691,7 +2738,134 @@ static void test_provider(void) {
     cJSON_Delete(msg);
     t = provider_parse_reply("anthropic:claude-fable-5", REF, 200, &st, err, sizeof err);
     CHECK(!t && strstr(err, "declined") && strstr(err, "cyber"));
+
+    /* the same conversation to a Chat Completions provider: the stored one, translated at the wire */
+    {
+        model_info gm; provider_parse_model("google:gemini-4-neon", NULL, &gm);
+        body = provider_turn_body("google:gemini-4-neon", &gm, msgs, tools, 64000, "high", false, -1, false);
+        j = cJSON_Parse(body);
+        CHECK_STR(jstr_at(j, "model"), "gemini-4-neon"); CHECK(!jget(j, "max_tokens") && !jget(j, "max_completion_tokens"));   /* its own cap */
+        CHECK_STR(jstr_at(j, "reasoning_effort"), "high"); CHECK(!jget(j, "stream_options") && jget(j, "stream") && !cJSON_IsTrue(jget(j, "stream")));
+        CHECK_STR(jstr_at(j, "tool_choice"), "auto"); CHECK_STR(jstr_at(j, "tools.0.function.name"), "bash");
+        CHECK_STR(jstr_at(j, "messages.2.tool_calls.0.id"), "toolu_bash");
+        CHECK_STR(jstr_at(j, "messages.2.tool_calls.0.function.arguments"), "{\"command\":\"echo hi\"}");   /* a string on the wire */
+        CHECK_STR(jstr_at(j, "messages.2.tool_calls.0.extra_content.google.thought_signature"), "skip_thought_signature_validator");   /* a call of another model's */
+        CHECK_STR(jstr_at(j, "messages.3.role"), "tool"); CHECK_STR(jstr_at(j, "messages.3.tool_call_id"), "toolu_bash"); CHECK_STR(jstr_at(j, "messages.3.name"), "bash");
+        cJSON_Delete(j); free(body);
+
+        /* Gemini's reply: the signature stays on its call, and goes back as it came — on the first of two calls only */
+        memset(&st, 0, sizeof st);
+        cJSON *gm_reply = provider_turn_reply("google:gemini-4-neon",
+            "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":["
+            "{\"id\":\"call_a\",\"type\":\"function\",\"extra_content\":{\"google\":{\"thought_signature\":\"SIG-A\"}},\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}},"
+            "{\"id\":\"call_b\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"pwd\\\"}\"}}]}}],"
+            "\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":9,\"prompt_tokens_details\":{\"cached_tokens\":100}}}", 200, &st, err, sizeof err);
+        CHECK(gm_reply && !jget(gm_reply, "provider_content"));
+        CHECK_STR(jstr_at(gm_reply, "tool_calls.0.extra_content.google.thought_signature"), "SIG-A"); CHECK(!jget(gm_reply, "tool_calls.1.extra_content"));
+        CHECK_STR(jstr_at(gm_reply, "tool_calls.1.function.arguments.command"), "pwd");   /* arguments are an object in the stored shape */
+        CHECK(st.prompt_tokens == 120 && st.cache_read == 100 && st.cache_write == 0 && st.eval_tokens == 9);   /* the cached part is a part of the prompt */
+        cJSON *conv = cJSON_Parse("[{\"role\":\"user\",\"content\":\"go\"}]");
+        cJSON_AddItemToArray(conv, gm_reply);
+        cJSON *r1 = cJSON_Parse("{\"role\":\"tool\",\"content\":\"a\"}"), *r2 = cJSON_Parse("{\"role\":\"tool\",\"content\":\"b\"}");
+        cJSON_AddItemToArray(conv, r1); cJSON_AddItemToArray(conv, r2);   /* results with no id: matched to the calls in order */
+        body = provider_turn_body("google:gemini-4-neon", &gm, conv, NULL, 64000, NULL, false, -1, true);
+        j = cJSON_Parse(body);
+        CHECK(cJSON_IsTrue(jget(j, "stream")) && cJSON_IsTrue(jget(j, "stream_options.include_usage")) && !jget(j, "reasoning_effort") && !jget(j, "tools"));
+        CHECK_STR(jstr_at(j, "messages.1.tool_calls.0.extra_content.google.thought_signature"), "SIG-A");
+        CHECK(!jget(j, "messages.1.tool_calls.1.extra_content"));   /* only the first call of a step carries one */
+        CHECK_STR(jstr_at(j, "messages.2.tool_call_id"), "call_a"); CHECK_STR(jstr_at(j, "messages.3.tool_call_id"), "call_b"); CHECK_STR(jstr_at(j, "messages.3.name"), "bash");
+        cJSON_Delete(j); free(body);
+        /* …and to a provider that does not know the field: neither the signature nor the name is sent */
+        body = provider_turn_body("openai:gpt-5.2", &oai, conv, NULL, 4000, "xhigh", false, -1, false);
+        j = cJSON_Parse(body);
+        CHECK(!jget(j, "messages.1.tool_calls.0.extra_content") && !jget(j, "messages.2.name") && !strstr(body, "thought_signature"));
+        CHECK(cJSON_GetNumberValue(jget(j, "max_completion_tokens")) == 4000); CHECK_STR(jstr_at(j, "reasoning_effort"), "xhigh");
+        cJSON_Delete(j); free(body);
+        body = provider_turn_body("openai:gpt-5.2", &oai, conv, NULL, 4000, "off", false, -1, false);
+        j = cJSON_Parse(body); CHECK_STR(jstr_at(j, "reasoning_effort"), "none"); cJSON_Delete(j); free(body);
+        body = provider_turn_body("deepseek:deepseek-flash", &oai, conv, NULL, 4000, "high", false, -1, false);   /* its levels are not OpenAI's: none is sent */
+        j = cJSON_Parse(body); CHECK(!jget(j, "reasoning_effort") && cJSON_GetNumberValue(jget(j, "max_tokens")) == 4000); cJSON_Delete(j); free(body);
+        cJSON_Delete(conv);
+    }
     cJSON_Delete(msgs); cJSON_Delete(tools);
+}
+
+/* ---------- a streamed Chat Completions reply: chunks into one assistant message ---------- */
+static void test_cc_stream(void) {
+    chat_stats st; char err[256];
+    /* OpenAI's way: text, one call whose arguments come in parts, a last chunk with the usage and no choices */
+    cJSON *m = provider_stream_parse(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Let me \"}}]}\n\n"
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"look.\"}}]}\n\n"
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"\"}}]}}]}\n\n"
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"comm\"}}]}}]}\n\n"
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"and\\\":\\\"ls\\\"}\"}}]}}]}\n\n"
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":7,\"prompt_tokens_details\":{\"cached_tokens\":40}}}\n\n"
+        "data: [DONE]\n\n", &st, err, sizeof err);
+    CHECK(m != NULL);
+    CHECK_STR(jstr_at(m, "role"), "assistant"); CHECK_STR(jstr_at(m, "content"), "Let me look.");
+    CHECK(cJSON_GetArraySize(jget(m, "tool_calls")) == 1);
+    CHECK_STR(jstr_at(m, "tool_calls.0.id"), "call_1"); CHECK_STR(jstr_at(m, "tool_calls.0.function.name"), "bash");
+    CHECK_STR(jstr_at(m, "tool_calls.0.function.arguments.command"), "ls");   /* the parts are one object */
+    CHECK(!jget(m, "tool_calls.0.extra_content"));
+    CHECK(st.prompt_tokens == 50 && st.eval_tokens == 7 && st.cache_read == 40 && st.cache_write == 0); CHECK_STR(st.done_reason, "stop");
+    cJSON_Delete(m);
+
+    /* Gemini's: every call at index 0, told apart by their id; the signature on the first */
+    m = provider_stream_parse(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"fc_a\",\"extra_content\":{\"google\":{\"thought_signature\":\"SIG-A\"}},"
+        "\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]}}]}\n\n"
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"fc_b\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"x\\\"}\"}}]}}]}\n\n"
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":3}}\n\n", &st, err, sizeof err);
+    CHECK(m && cJSON_GetArraySize(jget(m, "tool_calls")) == 2);
+    CHECK_STR(jstr_at(m, "tool_calls.0.id"), "fc_a"); CHECK_STR(jstr_at(m, "tool_calls.0.extra_content.google.thought_signature"), "SIG-A");
+    CHECK_STR(jstr_at(m, "tool_calls.0.function.arguments.command"), "ls");
+    CHECK_STR(jstr_at(m, "tool_calls.1.id"), "fc_b"); CHECK_STR(jstr_at(m, "tool_calls.1.function.name"), "read_file"); CHECK(!jget(m, "tool_calls.1.extra_content"));
+    CHECK_STR(jstr_at(m, "tool_calls.1.function.arguments.path"), "x");
+    CHECK_STR(jstr_at(m, "content"), ""); CHECK(st.prompt_tokens == 9);
+    cJSON_Delete(m);
+
+    /* … or with no id at all: a name where the slot has one is the next call, and they are numbered */
+    m = provider_stream_parse(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"a\\\"}\"}}]}}]}\n"
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"b\\\"}\"}}]}}]}\n"
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"\",\"arguments\":\"\"}}]},\"finish_reason\":\"tool_calls\"}]}\n", &st, err, sizeof err);
+    CHECK(m && cJSON_GetArraySize(jget(m, "tool_calls")) == 2);
+    CHECK_STR(jstr_at(m, "tool_calls.0.id"), "call_1"); CHECK_STR(jstr_at(m, "tool_calls.1.id"), "call_2");
+    CHECK_STR(jstr_at(m, "tool_calls.0.function.arguments.command"), "a"); CHECK_STR(jstr_at(m, "tool_calls.1.function.arguments.command"), "b");
+    cJSON_Delete(m);
+
+    /* two calls with their own indexes, their pieces interleaved */
+    m = provider_stream_parse(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"x\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\"\"}},"
+        "{\"index\":1,\"id\":\"y\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\"\"}}]}}]}\n"
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\":\\\"two\\\"}\"}},{\"index\":0,\"function\":{\"arguments\":\":\\\"one\\\"}\"}}]}}]}\n", &st, err, sizeof err);
+    CHECK(m && cJSON_GetArraySize(jget(m, "tool_calls")) == 2);
+    CHECK_STR(jstr_at(m, "tool_calls.0.function.arguments.command"), "one"); CHECK_STR(jstr_at(m, "tool_calls.1.function.arguments.command"), "two");
+    cJSON_Delete(m);
+
+    /* arguments that never became JSON stay text; a call with no name is not a call; thinking is not part of the reply; a cap is "length" */
+    m = provider_stream_parse(
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm\"}}]}\n"
+        "data: {\"choices\":[{\"delta\":{\"content\":\"cut\"}}]}\n"
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"z\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"comm\"}}]},\"finish_reason\":\"length\"}]}\n"
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"w\",\"function\":{\"arguments\":\"{}\"}}]}}]}\n", &st, err, sizeof err);
+    CHECK(m && cJSON_GetArraySize(jget(m, "tool_calls")) == 1);
+    CHECK_STR(jstr_at(m, "content"), "cut"); CHECK_STR(jstr_at(m, "tool_calls.0.function.arguments"), "{\"comm"); CHECK_STR(st.done_reason, "length");
+    cJSON_Delete(m);
+
+    /* errors: an event's, and a body that is no event stream at all (Gemini's is an array over several lines) */
+    m = provider_stream_parse("data: {\"error\":{\"message\":\"overloaded\",\"type\":\"server_error\"}}\n", &st, err, sizeof err);
+    CHECK(!m && !strcmp(err, "overloaded"));
+    m = provider_stream_parse("[{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Function call is missing a thought_signature\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}]\n", &st, err, sizeof err);
+    CHECK(!m && strstr(err, "thought_signature"));   /* the lines are kept, so that status_error can read them whole */
+    m = provider_stream_parse("", &st, err, sizeof err);
+    CHECK(m && !strcmp(jstr_at(m, "content"), "") && !jget(m, "tool_calls")); cJSON_Delete(m);
+    /* …and status_error() reads that body whole, array and all */
+    char said[512];
+    free(provider_parse_reply("google:gemini-4-neon", "[{\n  \"error\": {\"code\": 400, \"message\": \"bad thing\"}\n}]", 400, &st, said, sizeof said));
+    CHECK(strstr(said, "Google answered 400: bad thing"));
 }
 
 /* ---------- what a request body must satisfy: valid UTF-8, every call answered ---------- */
@@ -3091,6 +3265,25 @@ static void test_theme(void) {
     char *a = map_all("\x1b[31mred\x1b[0m");
     CHECK_STR(a, "\x1b[38;2;191;97;106mred\x1b[0m");   /* #BF616A */
     free(a);
+    {   /* code in a reply: a theme role (THEME_ROLE_CODE), drawn in a light cyan on the dark theme, and readable on both grounds */
+        a = map_all("\x1b[1005m`x`\x1b[0m");
+        CHECK_STR(a, "\x1b[38;2;143;227;240m`x`\x1b[0m");   /* #8FE3F0 */
+        free(a);
+        for (int t = 0; t < 2; t++) {
+            CHECK(theme_set(t ? "bright" : "default"));
+            unsigned fg = g_theme->code, grounds[] = { 0x000000u, 0x161A24u, 0x1E2330u, 0x2C3445u, 0x2A1F3Du, 0xFFFFFFu, 0xF6F8FAu };
+            double lf; { double ch[3]; for (int k = 0; k < 3; k++) { double v = ((fg >> (16 - 8 * k)) & 255) / 255.0; ch[k] = v <= 0.03928 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4); } lf = 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2]; }
+            double worst = 99;
+            for (int g = t ? 5 : 0; g < (t ? 7 : 5); g++) {   /* the dark theme's grounds: black, the bar, the menu, a sent line, the bar's far end; the bright one's: white and its menu */
+                double lg; { double ch[3]; for (int k = 0; k < 3; k++) { double v = ((grounds[g] >> (16 - 8 * k)) & 255) / 255.0; ch[k] = v <= 0.03928 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4); } lg = 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2]; }
+                double c = (lf > lg ? lf + 0.05 : lg + 0.05) / (lf > lg ? lg + 0.05 : lf + 0.05);
+                if (c < worst) worst = c;
+            }
+            CHECK(worst >= 7.0);   /* WCAG's bar for body text at its best (AAA): the cyan it replaces was 5.3 on a sent line */
+        }
+        CHECK(theme_set("default"));
+        CHECK(g_theme->code != g_theme->info);
+    }
     a = map_all("\x1b[1;36mx\x1b[m");
     CHECK_STR(a, "\x1b[1;38;2;86;182;194mx\x1b[m");     /* bold stays; 36 is the info colour #56B6C2 */
     free(a);
@@ -3322,7 +3515,7 @@ int main(void) {
         { "text_tool_calls", test_text_tool_calls }, { "tools", test_tools }, { "write preview", test_write_preview }, { "fold head", test_fold_head }, { "scrollback spill", test_sb_spill }, { "modes", test_modes },
         { "close button", test_close_x }, { "queue", test_queue }, { "skills", test_skills }, { "files", test_files }, { "http", test_http },
         { "web", test_web }, { "model_info", test_model_info }, { "transcript", test_transcript },
-        { "config merge", test_config_merge }, { "effort", test_effort }, { "suggest", test_suggest }, { "advisor", test_advisor }, { "provider", test_provider }, { "hosts", test_hosts }, { "base64", test_base64 }, { "gzip round trip", test_gzip_round_trip }, { "gzip verdicts", test_gzip_judge }, { "gzip setting", test_gzip_setting }, { "orchestrate", test_orchestrate }, { "workflow", test_workflow }, { "goal", test_goal }, { "agent log", test_agent_log }, { "strip", test_strip }, { "paste", test_paste }, { "paste more", test_paste_more }, { "wellformed", test_wellformed }, { "copy key", test_copy_key }, { "notcurses pure", test_nc_pure }, { "word wrap", test_wrap }, { "menu rows", test_menu_rows }, { "themes", test_theme }, { "title", test_title }, { "worktree", test_worktree },
+        { "config merge", test_config_merge }, { "effort", test_effort }, { "suggest", test_suggest }, { "advisor", test_advisor }, { "provider", test_provider }, { "cc stream", test_cc_stream }, { "hosts", test_hosts }, { "base64", test_base64 }, { "gzip round trip", test_gzip_round_trip }, { "gzip verdicts", test_gzip_judge }, { "gzip setting", test_gzip_setting }, { "orchestrate", test_orchestrate }, { "workflow", test_workflow }, { "goal", test_goal }, { "agent log", test_agent_log }, { "strip", test_strip }, { "paste", test_paste }, { "paste more", test_paste_more }, { "wellformed", test_wellformed }, { "copy key", test_copy_key }, { "notcurses pure", test_nc_pure }, { "word wrap", test_wrap }, { "menu rows", test_menu_rows }, { "themes", test_theme }, { "title", test_title }, { "worktree", test_worktree },
     };
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
         int before = g_fail;

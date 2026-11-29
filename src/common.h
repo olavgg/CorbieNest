@@ -50,6 +50,7 @@ typedef struct {
     unsigned crow_dark, crow_body, crow_light, crow_beak;   /* the banner's crow: outline, body, highlight, beak */
     unsigned rainbow_lo, rainbow_hi;   /* the [parallel] label's rainbow: the dimmest and the brightest channel value (0..255); a pale rainbow does not read on a white window */
     unsigned accent, ok, bad, warn, info, blue, magenta, gray;   /* the orange, and the basic codes 32, 31, 33, 36, 34, 35, 90 */
+    unsigned code;   /* the text of inline and fenced code in a reply (THEME_ROLE_CODE): lighter than the cyan (36) it was, which is dim on a dark ground */
 } theme_t;
 typedef struct {
     char pend[32]; int np;                      /* an escape sequence the last write ended inside, not yet written */
@@ -67,6 +68,7 @@ const char *theme_base_sgr(void);              /* the SGR for the window's groun
 #define THEME_ROLE_USER_BG   1002   /* the ground of a line the user sent (theme user_bg) */
 #define THEME_ROLE_SHELL_TEXT 1003  /* the text of a `!command` line (theme shell_text) */
 #define THEME_ROLE_SHELL_BG  1004   /* the ground of a `!command` line (theme shell_bg) */
+#define THEME_ROLE_CODE      1005   /* the text of inline and fenced code in a reply (theme code) */
 bool theme_role(int code, unsigned *rgb, bool *bg);   /* the colour a role code stands for, and whether it is a background; false if it is no role */
 void theme_recolor(const char *s, sbuf *out, const unsigned *from, const unsigned *to, int count);   /* the 38;2 colours in s that are from[i] become to[i] */
 void theme_map_bytes(theme_map *m, const char *in, size_t n, sbuf *out);   /* the bytes with their themed codes mapped */
@@ -1042,8 +1044,8 @@ int    ollama_model_placement(const char *model, double *size, double *size_vram
 cJSON *parse_text_tool_calls(const char *content);
 
 /* ---------- provider.c: hosted model APIs ----------
- * A hosted model, named PROVIDER:MODEL — "xai:grok-4.7", "openai:gpt-5.2", "anthropic:claude-opus-5"
- * (grok:, chatgpt: and claude: work too) — can be the advisor, or the model that does the work.
+ * A hosted model, named PROVIDER:MODEL — "xai:grok-4.7", "openai:gpt-5.2", "google:gemini-4-neon", "anthropic:claude-opus-5"
+ * (grok:, chatgpt:, gemini: and claude: work too) — can be the advisor, or (provider_works) the model that does the work.
  * The key comes from the environment and is never saved. A turn (provider_turn) speaks the same
  * conversation ollama_chat() does: the messages, the tools, a streamed reply, and an assistant
  * message of the same shape back. A consultation (provider_chat) stays one toolless question. */
@@ -1054,8 +1056,14 @@ typedef struct {
     provider_style style;                  /* Chat Completions (xAI, OpenAI) or Anthropic's Messages API */
     const char *example, *known_as;        /* a model of theirs and what people call them ("Grok"), for /advisor's explanation and suggestions */
     bool host;                             /* added by the user (/model add): an OpenAI-compatible endpoint; url_env is "" and example/known_as NULL */
+    bool works;                            /* a Chat Completions provider that can also be the model doing the work (OpenAI, xAI, Google): see provider_works() */
 } provider_def;
 #define PROVIDER_HOSTS_MAX 16   /* the hosts a user can add (/model add), after the built-in providers */
+/* Whether a provider's model can be the one that does the work (provider_turn): the Messages API always, a Chat Completions one when its
+ * table row says so. DeepSeek, Kimi and the hosts a user adds are advisors and /goal workers only — their tool streaming and reasoning rules are
+ * not known well enough to carry a whole session on. */
+bool provider_works(const provider_def *p);
+bool provider_model_chat(const provider_def *p, const char *id);   /* a model of its list that a chat turn can use (not an embedding, image, speech or live model) */
 const provider_def *provider_at(int i);   /* the providers in turn (built-in, then hosts), NULL past the last */
 const provider_def *provider_find(const char *advisor, const char **model);   /* NULL = a model on the Ollama server */
 const char *provider_base_url(const provider_def *p);
@@ -1109,5 +1117,8 @@ char  *provider_turn_body(const char *model, const model_info *mi, cJSON *messag
 cJSON *provider_turn_reply(const char *model, const char *json, int status, chat_stats *st, char *err, size_t n);
 char  *provider_turn_request(cJSON *messages, cJSON *tools);   /* that body for the working model, from ollama_call / g_cfg, not streamed */
 cJSON *provider_turn(cJSON *messages, cJSON *tools, chat_stats *stats, bool *aborted);   /* streamed; same contract as ollama_chat() */
+/* The assistant message of a whole Chat Completions event stream ("data: {chunk}" lines), nothing shown: what provider_turn()
+ * builds from the same lines, for the tests. NULL with err when the stream is an error (an event's, or a body that is no stream). */
+cJSON *provider_stream_parse(const char *stream, chat_stats *st, char *err, size_t n);
 
 #endif
