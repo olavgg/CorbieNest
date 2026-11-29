@@ -6067,9 +6067,12 @@ static void cmd_model_picker(void) {
     cJSON *list = ollama_list_models();   /* NULL: the server is down, and it has said so */
     const provider_def *p;
     const provider_def *hp[8]; cJSON *hl[8]; int nhp = 0, nh = 0;
+    sbuf nokey; sb_init(&nokey);   /* the providers that could do the work if their key were set: said below, once, with how to set it */
+    const char *nokey_env = "API_KEY";   /* the first of their variables, as the example */
     for (int i = 0; (p = provider_at(i)) && nhp < 8; i++) {
         const char *key = getenv(p->key_env);
-        if (!provider_works(p) || (p->style != PROVIDER_MESSAGES && !(key && *key))) continue;
+        if (!provider_works(p)) continue;
+        if (!(key && *key)) { if (!nokey.len) nokey_env = p->key_env; sb_printf(&nokey, "%s%s (%s)", nokey.len ? ", " : "", p->label, p->key_env); continue; }
         const char *why = NULL;
         cJSON *l = model_list_get(provider_slot_of(p), p, &why);
         if (!l && why) printf(C_DIM "%s models: %s" C_RESET "\n", p->label, why);
@@ -6077,6 +6080,10 @@ static void cmd_model_picker(void) {
         nh += l ? cJSON_GetArraySize(l) : 0;
     }
     int nl = list ? cJSON_GetArraySize(list) : 0, n = nl + nh;
+    if (nokey.len)
+        printf(C_YELLOW "no API key for %s" C_RESET C_DIM " — before starting corbienest: `export %s=…` (never saved)" C_RESET "\n",
+               nokey.data, nokey_env);
+    sb_free(&nokey);
     if (n == 0) { if (list) printf(C_YELLOW "no models installed — run: ollama pull <model>" C_RESET "\n"); cJSON_Delete(list); return; }
     const char **names = xmalloc(sizeof(char*) * (size_t)n);
     const char **descs = xmalloc(sizeof(char*) * (size_t)n);
