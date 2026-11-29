@@ -2121,13 +2121,36 @@ static int plain_width(const char *s) {
 /* `lead` is what the head starts with (NULL: the usual "  ⎿  "); a bash call's result line passes its
  * header, so the call is one line with its output's fold on it */
 /* A task list is shown whole, not folded: it is the state the user follows. */
+/* The task list as the transcript shows it (tools_todo_render's text, which is also what the model reads and so stays
+ * plain): the header bold with its count green once everything is done, and each task by its mark — done: green, its text
+ * dimmed so it recedes; in progress: the accent orange, its text bold so the current one stands out; to do: grey, text as
+ * it is. Basic codes, so both screens draw them in the theme's colours. A line that is none of these is printed as it is. */
+static void print_task_line(const char *p, size_t l) {
+    static const char DONE[] = "  ☑ ", DOING[] = "  ◐ ", TODO[] = "  ☐ ";
+    int done = 0, n = 0, used = 0;
+    if (l > 7 && !strncmp(p, "Tasks (", 7) && sscanf(p, "Tasks (%d of %d done)%n", &done, &n, &used) == 2 && used > 0 && (size_t)used <= l) {
+        printf(C_BOLD "Tasks " C_RESET "(%s%d of %d done" C_RESET ")%.*s", n > 0 && done == n ? C_GREEN : C_BOLD, done, n, (int)(l - (size_t)used), p + used);
+        return;
+    }
+    struct { const char *mark; const char *mark_col, *text_col; } K[] = { { DONE, C_GREEN, C_DIM }, { DOING, C_ORANGE, C_BOLD }, { TODO, C_GRAY, "" } };
+    for (int i = 0; i < 3; i++) {
+        size_t ml = strlen(K[i].mark);
+        if (l >= ml && !strncmp(p, K[i].mark, ml)) {
+            printf("  %s%.*s" C_RESET " %s%.*s", K[i].mark_col, (int)(ml - 3), p + 2, K[i].text_col, (int)(l - ml), p + ml);   /* (the caller ends the line with a reset) */
+            return;
+        }
+    }
+    printf("%.*s", (int)l, p);
+}
 static void print_task_lines(const char *text) {
     const char *p = text ? text : "";
     bool first = true;
     while (*p) {
         const char *nl = strchr(p, '\n');
         size_t l = nl ? (size_t)(nl - p) : strlen(p);
-        printf("%s%.*s" C_RESET "\n", first ? "  ⎿  " : "     ", (int)l, p);
+        fputs(first ? "  ⎿  " : "     ", stdout);
+        print_task_line(p, l);
+        fputs(C_RESET "\n", stdout);
         first = false;
         if (!nl) break;
         p = nl + 1;

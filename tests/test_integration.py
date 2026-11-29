@@ -3395,6 +3395,11 @@ cfg, proj, env = feat("todo")
 out, err, rc = in_proj(proj, ["--yolo", "-p", "TOOL_TODO please"], env)
 check("Tasks (1 of 3 done)" in out and "☑ read the code" in out and "◐ make the change" in out and "☐ run the tests" in out,
       f"the list is shown: {out[-300:]!r}")
+raw = subprocess.run([BIN, "--yolo", "-p", "TOOL_TODO please"], cwd=proj, env=env, capture_output=True, timeout=120).stdout.decode("utf-8", "replace")
+check("\x1b[1mTasks \x1b[0m(\x1b[1m1 of 3 done\x1b[0m)" in raw, f"the header is bold, its count too while the list is open: {raw[-500:]!r}")
+check("\x1b[32m☑\x1b[0m \x1b[2mread the code\x1b[0m\n" in raw, "a done task: a green mark, its text dim")
+check("\x1b[38;5;208m◐\x1b[0m \x1b[1mmake the change\x1b[0m\n" in raw, "the task in progress: an orange mark, its text bold")
+check("\x1b[90m☐\x1b[0m run the tests\x1b[0m\n" in raw, "a task to do: a grey mark, its text as it is")
 shutil.rmtree(proj, ignore_errors=True); shutil.rmtree(cfg, ignore_errors=True)
 
 print("test feature: an MCP server's tool is offered, called, and guarded; the server stops with the run")
