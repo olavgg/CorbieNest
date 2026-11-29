@@ -43,6 +43,7 @@ EVICTED = set()   # models an advisor call pushed out of memory: gone from /api/
 REQUEST_LOG = []
 INFLIGHT = {"now": 0, "max": 0}   # unstreamed chat calls under way (the workers of /orchestrate), and the most there were at once
 INFLIGHT_LOCK = threading.Lock()
+FLEX_SEEN = {}   # calls per message that asked Flex (FLEX503 sheds the first two)
 PROVIDER_LOG = []   # requests to the hosted APIs: path, headers (keys left out) and body
 
 # the hosted APIs: the models each one knows, and what Anthropic's model endpoint says of them
@@ -702,6 +703,7 @@ class H(BaseHTTPRequestHandler):
         if prov == "anthropic":
             if rest != "/messages": return self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": "Not found"}})
             return self._messages(model, req)
+        if prov == "google" and self._google_tier(req): return
         if req.get("stream") is True: return self._cc_stream(prov, model, req)   # the model doing the work: a streamed turn
         if "tools" in req: return self._cc_turn(prov, model, req)   # a worker's turn (the tool calls of /goal)
         if rest != "/chat/completions": return self._json(404, {"error": {"message": "Unknown request URL"}})
@@ -719,6 +721,23 @@ class H(BaseHTTPRequestHandler):
                                 "choices": [{"index": 0, "message": msg, "finish_reason": why}],
                                 "usage": dict({"prompt_tokens": 2000, "completion_tokens": 150, "total_tokens": 2150},
                                               **({"prompt_tokens_details": {"cached_tokens": 1500}} if "CACHE" in brief else {}))})
+    def _google_tier(self, req):
+        """Gemini's service_tier (flex | priority | standard): an unknown value is a 400. In the last user message FLEX400 is a model
+        that is not on the Flex list (a 400 that names the field), FLEX503 a Flex queue that sheds the first two calls of that
+        message (a 503), FLEX503ALL one that sheds every call. Returns True when the error is sent."""
+        tier = req.get("service_tier")
+        if tier is None: return False
+        if tier not in ("flex", "priority", "standard", "default"):
+            return self._json(400, {"error": {"message": f"Invalid value: service_tier '{tier}'", "status": "INVALID_ARGUMENT"}}) or True
+        msgs = req.get("messages") or []
+        typed = next((m.get("content") for m in reversed(msgs) if m.get("role") == "user" and isinstance(m.get("content"), str)), "")
+        if tier == "flex" and "FLEX400" in typed:
+            return self._json(400, {"error": {"message": "service_tier flex is not supported for this model", "status": "INVALID_ARGUMENT"}}) or True
+        if tier == "flex" and ("FLEX503" in typed):
+            FLEX_SEEN[typed] = FLEX_SEEN.get(typed, 0) + 1
+            if "FLEX503ALL" in typed or FLEX_SEEN[typed] <= 2:
+                return self._json(503, {"error": {"code": 503, "message": "Flex capacity is not available now.", "status": "UNAVAILABLE"}}) or True
+        return False
     def _cc_turn(self, prov, model, req):
         """A worker's Chat Completions turn: TOOL_SCORE writes the score file (the score is the model's own, see SCORES), then reports."""
         msgs = req.get("messages") or []

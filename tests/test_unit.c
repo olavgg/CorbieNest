@@ -2324,6 +2324,82 @@ static void test_gzip_setting(void) {
     CHECK(count == 1);   /* one entry per provider */
 }
 
+/* Gemini's service tier: Flex is the default of google, standard turns it off, the others never get the field; a refused model drops it */
+static void test_service_tier(void) {
+    const provider_def *gp = provider_find("google:gemini-4-neon", NULL), *op = provider_find("openai:gpt-5.2", NULL);
+    CHECK(service_tier_ok("flex") && service_tier_ok("standard") && service_tier_ok("priority"));
+    CHECK(!service_tier_ok("default") && !service_tier_ok("Flex") && !service_tier_ok("") && !service_tier_ok(NULL));
+    CHECK(service_tier_saved("google") == NULL);
+    CHECK_STR(provider_service_tier(gp, "gemini-4-neon"), "flex");   /* nothing saved: the default */
+    CHECK(provider_service_tier(op, "gpt-5.2") == NULL && provider_service_tier(NULL, "x") == NULL);
+
+    model_info mi; provider_parse_model("google:gemini-4-neon", NULL, &mi);
+    provider_request in = { .system = "s", .user = "u", .max_tokens = 100 };
+    char *body = provider_request_body("google:gemini-4-neon", &mi, &in);
+    cJSON *j = cJSON_Parse(body);
+    CHECK_STR(cJSON_GetObjectItemCaseSensitive(j, "service_tier")->valuestring, "flex");
+    CHECK(provider_body_flex(body));
+    char *plain = provider_without_tier(body);
+    CHECK(plain && !provider_body_flex(plain) && !strstr(plain, "service_tier") && strstr(plain, "\"model\":\"gemini-4-neon\""));
+    free(plain); cJSON_Delete(j); free(body);
+    body = provider_request_body("openai:gpt-5.2", &mi, &in);
+    CHECK(!strstr(body, "service_tier")); free(body);
+    body = provider_request_body("anthropic:claude-opus-5", &mi, &in);
+    CHECK(!strstr(body, "service_tier")); free(body);
+
+    cJSON *msgs = cJSON_Parse("[{\"role\":\"user\",\"content\":\"hi\"}]");   /* a turn of the working model carries it too */
+    body = provider_turn_body("google:gemini-4-neon", &mi, msgs, NULL, 64000, NULL, false, -1, true);
+    CHECK(provider_body_flex(body)); free(body);
+
+    service_tier_set("google", "standard");   /* the config says standard: the field is left out */
+    CHECK_STR(service_tier_saved("google"), "standard");
+    CHECK(provider_service_tier(gp, "gemini-4-neon") == NULL);
+    body = provider_request_body("google:gemini-4-neon", &mi, &in);
+    CHECK(!strstr(body, "service_tier")); free(body);
+    body = provider_turn_body("google:gemini-4-neon", &mi, msgs, NULL, 64000, NULL, false, -1, true);
+    CHECK(!strstr(body, "service_tier")); free(body);
+    service_tier_set("google", "priority");
+    CHECK_STR(provider_service_tier(gp, "gemini-4-neon"), "priority");
+    body = provider_request_body("google:gemini-4-neon", &mi, &in);
+    CHECK(strstr(body, "\"service_tier\":\"priority\"") && !provider_body_flex(body)); free(body);
+    service_tier_set("google", "bogus");      /* not a tier: kept as it was */
+    CHECK_STR(service_tier_saved("google"), "priority");
+    service_tier_set("google", NULL);         /* forgotten: the default again */
+    CHECK(service_tier_saved("google") == NULL && g_cfg.n_tiers == 0);
+    CHECK_STR(provider_service_tier(gp, "gemini-4-neon"), "flex");
+
+    CHECK(provider_flex_refuse(gp, "gemini-zz-flexless", true));   /* a model that answered 400 about the tier: standard, this session */
+    CHECK(!provider_flex_refuse(gp, "gemini-zz-flexless", true));  /* said once, and not a second time */
+    CHECK(provider_service_tier(gp, "gemini-zz-flexless") == NULL);
+    CHECK_STR(provider_service_tier(gp, "gemini-4-neon"), "flex");   /* the others are not touched */
+    CHECK(!provider_flex_refuse(op, "gpt-5.2", true));
+    for (int i = 0; i < 40; i++) {   /* more refusals than the table holds: each is remembered when it is made, so a resend is not refused again */
+        char m[40]; snprintf(m, sizeof m, "gemini-zz-many-%d", i);
+        CHECK(provider_flex_refuse(gp, m, true) && provider_service_tier(gp, m) == NULL && !provider_flex_refuse(gp, m, true));
+    }
+    cJSON_Delete(msgs);
+
+    /* the price: Flex is half of the list price; a price the user set is not halved */
+    int k = 0;
+    CHECK(usage_cost_usd("google:gemini-4-neon", 1000000, 0, 0, 0, &k) == 1.5 && k == 1);
+    CHECK(provider_cost_factor("openai:gpt-5.2") == 1 && provider_cost_factor("gemma3:27b") == 1 && provider_cost_factor(NULL) == 1);
+    service_tier_set("google", "standard");
+    CHECK(usage_cost_usd("google:gemini-4-neon", 1000000, 0, 0, 0, &k) == 3);
+    service_tier_set("google", NULL);
+    price_set("google:gemini-4-neon", 3, 15);
+    CHECK(usage_cost_usd("google:gemini-4-neon", 1000000, 0, 0, 0, &k) == 3 && k == 2);
+    price_set("google:gemini-4-neon", -1, 0);
+
+    /* Flex is sheddable: 503 and 429 are capacity, waited out for FLEX_TRIES calls at most, 5, 10, 20 s apart */
+    CHECK(flex_retry_status(503) && flex_retry_status(429) && !flex_retry_status(500) && !flex_retry_status(400) && !flex_retry_status(200));
+    CHECK(retry_delay_s(0) == 0 && retry_delay_s(1) == 5 && retry_delay_s(2) == 10 && retry_delay_s(3) == 20);
+    CHECK(retry_delay_s(FLEX_TRIES) == 0 && retry_delay_s(FLEX_TRIES + 3) == 0 && retry_delay_s(-1) == 0);
+    CHECK(flex_refused(400, "{\"error\":{\"message\":\"service_tier flex is not supported for this model\"}}"));
+    CHECK(flex_refused(400, "Unsupported value: Flex tier"));
+    CHECK(!flex_refused(400, "Unsupported value: Flex"));       /* "flex" alone could be the request echoed back */
+    CHECK(!flex_refused(400, "max tokens are not taken here") && !flex_refused(503, "service_tier") && !flex_refused(400, NULL));
+}
+
 /* the hosts a user adds (/model add): the rules, the lookup by prefix, replacing and removing */
 static void test_hosts(void) {
     char err[200] = "";
@@ -3515,7 +3591,7 @@ int main(void) {
         { "text_tool_calls", test_text_tool_calls }, { "tools", test_tools }, { "write preview", test_write_preview }, { "fold head", test_fold_head }, { "scrollback spill", test_sb_spill }, { "modes", test_modes },
         { "close button", test_close_x }, { "queue", test_queue }, { "skills", test_skills }, { "files", test_files }, { "http", test_http },
         { "web", test_web }, { "model_info", test_model_info }, { "transcript", test_transcript },
-        { "config merge", test_config_merge }, { "effort", test_effort }, { "suggest", test_suggest }, { "advisor", test_advisor }, { "provider", test_provider }, { "cc stream", test_cc_stream }, { "hosts", test_hosts }, { "base64", test_base64 }, { "gzip round trip", test_gzip_round_trip }, { "gzip verdicts", test_gzip_judge }, { "gzip setting", test_gzip_setting }, { "orchestrate", test_orchestrate }, { "workflow", test_workflow }, { "goal", test_goal }, { "agent log", test_agent_log }, { "strip", test_strip }, { "paste", test_paste }, { "paste more", test_paste_more }, { "wellformed", test_wellformed }, { "copy key", test_copy_key }, { "notcurses pure", test_nc_pure }, { "word wrap", test_wrap }, { "menu rows", test_menu_rows }, { "themes", test_theme }, { "title", test_title }, { "worktree", test_worktree },
+        { "config merge", test_config_merge }, { "effort", test_effort }, { "suggest", test_suggest }, { "advisor", test_advisor }, { "provider", test_provider }, { "cc stream", test_cc_stream }, { "hosts", test_hosts }, { "base64", test_base64 }, { "gzip round trip", test_gzip_round_trip }, { "gzip verdicts", test_gzip_judge }, { "gzip setting", test_gzip_setting }, { "service tier", test_service_tier }, { "orchestrate", test_orchestrate }, { "workflow", test_workflow }, { "goal", test_goal }, { "agent log", test_agent_log }, { "strip", test_strip }, { "paste", test_paste }, { "paste more", test_paste_more }, { "wellformed", test_wellformed }, { "copy key", test_copy_key }, { "notcurses pure", test_nc_pure }, { "word wrap", test_wrap }, { "menu rows", test_menu_rows }, { "themes", test_theme }, { "title", test_title }, { "worktree", test_worktree },
     };
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
         int before = g_fail;

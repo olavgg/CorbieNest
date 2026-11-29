@@ -268,6 +268,7 @@ struct http_job {
     atomic_bool cancel, done;
     CURLcode cc;
     ratelimit_info rl;                /* the answer's rate-limit headers (written by its thread, read after the join) */
+    bool retry;                       /* the thread calls again after a 503/429 (a Flex call: capacity is shed) */
 };
 static size_t job_header(char *p, size_t size, size_t n, void *ud) {
     ratelimit_header(&((http_job *)ud)->rl, p, size * n);
@@ -288,9 +289,23 @@ static int job_progress(void *ud, curl_off_t dt, curl_off_t dn, curl_off_t ut, c
     (void)dt; (void)dn; (void)ut; (void)un;
     return atomic_load(&((http_job *)ud)->cancel) ? 1 : 0;   /* nonzero: libcurl gives the transfer up */
 }
+/* One call, and with `retry` set more of them while the answer is a 503 or 429, after retry_delay_s(): the thread sleeps in
+ * steps of 100 ms so a cancel is seen at once. The handle, its body and its headers are as they were; the answer and the
+ * rate-limit headers of the failed call are dropped before the next. It prints nothing (the thread touches no screen). */
 static void *job_run(void *ud) {
     http_job *j = ud;
-    j->cc = curl_easy_perform(j->h);
+    for (int n = 1;; n++) {
+        j->cc = curl_easy_perform(j->h);
+        long code = 0;
+        if (j->cc == CURLE_OK) curl_easy_getinfo(j->h, CURLINFO_RESPONSE_CODE, &code);
+        int wait = j->retry && j->cc == CURLE_OK && !atomic_load(&j->cancel) && flex_retry_status((int)code) ? retry_delay_s(n) : 0;
+        if (wait <= 0) break;
+        for (int i = 0; i < wait * 10 && !atomic_load(&j->cancel); i++) { struct timespec ts = { 0, 100 * 1000 * 1000 }; nanosleep(&ts, NULL); }
+        if (atomic_load(&j->cancel)) break;
+        free(j->data); j->data = NULL; j->len = j->cap = 0;
+        memset(&j->rl, 0, sizeof j->rl);
+        j->errbuf[0] = 0;
+    }
     atomic_store(&j->done, true);
     return NULL;
 }
@@ -300,12 +315,17 @@ http_job *http_job_start(const char *base_url, const char *path, const char *bod
 }
 
 http_job *http_job_start_bytes(const char *base_url, const char *path, const char *body, size_t body_len, bool gzipped, const char *const *headers) {
+    return http_job_start_retry(base_url, path, body, body_len, gzipped, headers, false);
+}
+
+http_job *http_job_start_retry(const char *base_url, const char *path, const char *body, size_t body_len, bool gzipped, const char *const *headers, bool retry) {
     if (!curl_ready()) return NULL;
     http_job *j = calloc(1, sizeof *j);
     if (!j) return NULL;
     j->h = curl_easy_init();
     if (!j->h) { free(j); return NULL; }
     j->url = http_url(base_url, path);
+    j->retry = retry;
     j->body_len = body ? body_len : 0;
     j->body = malloc(j->body_len + 1);   /* a copy: a gzipped body has NULs, so it is not a string */
     if (!j->body) { curl_easy_cleanup(j->h); free(j->url); free(j); return NULL; }

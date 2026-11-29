@@ -447,6 +447,7 @@ void config_load(void) {
         else if (!strcmp(k, "think_level")) { free(legacy_level); legacy_level = *v ? xstrdup(v) : NULL; }
         else if (!strncmp(k, "effort.", 7)) { if (k[7] && effort_name_ok(v)) effort_set(k + 7, v); }
         else if (!strncmp(k, "gzip.", 5)) { if (k[5] && (!strcmp(v, "0") || !strcmp(v, "1"))) gzip_set(k + 5, !strcmp(v, "1")); }
+        else if (!strncmp(k, "service_tier.", 13)) { if (k[13] && service_tier_ok(v)) service_tier_set(k + 13, v); }
         else if (!strncmp(k, "price.", 6)) { double pi, po; if (k[6] && sscanf(v, "%lf/%lf", &pi, &po) == 2 && pi >= 0 && po >= 0) price_set(k + 6, pi, po); }
         else if (!strncmp(k, "host.", 5)) {   /* host.NAME=URL|KEY_ENV (/model add); a host that no longer passes the rules is said and skipped */
             char buf[1024]; snprintf(buf, sizeof buf, "%s", v);
@@ -538,6 +539,7 @@ static void config_text(sbuf *bp) {
     for (int i = 0; i < g_cfg.n_efforts; i++) sb_printf(&b, "effort.%s=%s\n", g_cfg.efforts[i].model, g_cfg.efforts[i].level);
     for (int i = 0; i < g_cfg.n_prices; i++) sb_printf(&b, "price.%s=%g/%g\n", g_cfg.prices[i].model, g_cfg.prices[i].in, g_cfg.prices[i].out);
     for (int i = 0; i < g_cfg.n_gzips; i++) sb_printf(&b, "gzip.%s=%d\n", g_cfg.gzips[i].name, g_cfg.gzips[i].on ? 1 : 0);
+    for (int i = 0; i < g_cfg.n_tiers; i++) sb_printf(&b, "service_tier.%s=%s\n", g_cfg.tiers[i].name, g_cfg.tiers[i].tier);
     for (int i = 0; provider_at(i); i++) if (provider_at(i)->host) sb_printf(&b, "host.%s=%s|%s\n", provider_at(i)->name, provider_at(i)->url, provider_at(i)->key_env);
     if (g_cfg.advisor) sb_printf(&b, "advisor=%s\n", g_cfg.advisor);
     if (g_cfg.advisor_ctx > 0) sb_printf(&b, "advisor_ctx=%d\n", g_cfg.advisor_ctx);
@@ -1053,8 +1055,9 @@ double usage_cost_usd(const char *model, long in, long out, long cache_read, lon
     *known = model_price(model, &pi, &po);
     if (!*known) return 0;
     long plain = in - cache_read - cache_write; if (plain < 0) plain = 0;
-    return ((double)plain * pi + (double)cache_read * pi * model_cache_read_ratio(model)
-            + (double)cache_write * pi * model_cache_write_ratio(model) + (double)out * po) / 1e6;
+    double cost = ((double)plain * pi + (double)cache_read * pi * model_cache_read_ratio(model)
+                   + (double)cache_write * pi * model_cache_write_ratio(model) + (double)out * po) / 1e6;
+    return *known == 1 ? cost * provider_cost_factor(model) : cost;   /* a price the user set is theirs: the list price is what Flex halves */
 }
 
 void price_set(const char *model, double in, double out) {
@@ -1159,6 +1162,49 @@ void gzip_set(const char *name, bool on) {
     if (e) { e->on = on; return; }
     g_cfg.gzips = xrealloc(g_cfg.gzips, sizeof *g_cfg.gzips * (size_t)(g_cfg.n_gzips + 1));
     g_cfg.gzips[g_cfg.n_gzips++] = (gzip_entry){ xstrdup(name), on };
+}
+
+bool service_tier_ok(const char *tier) {
+    return tier && (!strcmp(tier, "flex") || !strcmp(tier, "standard") || !strcmp(tier, "priority"));
+}
+
+static tier_entry *tier_find(const char *name) {
+    for (int i = 0; name && i < g_cfg.n_tiers; i++) if (!strcasecmp(g_cfg.tiers[i].name, name)) return &g_cfg.tiers[i];
+    return NULL;
+}
+
+const char *service_tier_saved(const char *name) {
+    tier_entry *e = tier_find(name);
+    return e ? e->tier : NULL;
+}
+
+void service_tier_set(const char *name, const char *tier) {
+    if (!name || !*name || strchr(name, '\n')) return;
+    tier_entry *e = tier_find(name);
+    if (!tier) {   /* forget it */
+        if (!e) return;
+        free(e->name); free(e->tier);
+        *e = g_cfg.tiers[--g_cfg.n_tiers];
+        return;
+    }
+    if (!service_tier_ok(tier)) return;
+    if (e) { free(e->tier); e->tier = xstrdup(tier); return; }
+    g_cfg.tiers = xrealloc(g_cfg.tiers, sizeof *g_cfg.tiers * (size_t)(g_cfg.n_tiers + 1));
+    g_cfg.tiers[g_cfg.n_tiers++] = (tier_entry){ xstrdup(name), xstrdup(tier) };
+}
+
+bool flex_retry_status(int status) { return status == 503 || status == 429; }
+
+/* 5, 10, 20 s: aistudio.google.com/docs/flex-inference asks for client retries with exponential backoff (its example: base 5 s) */
+int retry_delay_s(int failed_calls) {
+    if (failed_calls < 1 || failed_calls >= FLEX_TRIES) return 0;
+    return 5 << (failed_calls - 1);
+}
+
+/* a model that is not on the Flex list is refused with a 400 that names the field */
+bool flex_refused(int status, const char *answer) {
+    return status == 400 && answer && (strcasestr(answer, "service_tier") || strcasestr(answer, "service tier")
+                                       || (strcasestr(answer, "flex") && strcasestr(answer, "tier")));   /* not "flex" alone: a 400 may echo the request */
 }
 
 const char *effort_get(const char *model) {

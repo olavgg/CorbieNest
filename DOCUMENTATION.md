@@ -1374,6 +1374,32 @@ takes it. Nothing is gzipped until the provider has been checked:
 - Probed so far: Anthropic (accepted, 2026-10-17). xAI, OpenAI, DeepSeek, Kimi and added hosts
   are not probed: each needs its key in the environment, then `/gzip probe NAME MODEL`.
 
+### Gemini's service tier (Flex)
+
+Calls to Google go out with `"service_tier": "flex"` unless the config says otherwise. Flex is billed at half of
+the Standard price, in return for a queue: a call may wait minutes, and when Google has no spare capacity it answers
+503 or 429 (aistudio.google.com/docs/flex-inference, and /docs/openai for the field on the compatible endpoint).
+It is on for every Gemini call: the model doing the work, the advisor, sub-agents, `/orchestrate` and `/goal`
+workers, and the memory update. Interactive turns therefore queue too; to leave the queue, put one line in
+`~/.config/corbienest/config`:
+
+```
+service_tier.google=standard     # flex (the default) | standard | priority
+```
+
+- `standard` leaves the field out. `priority` sends `"priority"` (faster, dearer: 75–100% over Standard).
+- A 503 or 429 is called again after 5, 10 and 20 s, four calls in all; the line says so, and Esc stops the wait. A
+  worker or sub-agent does the same on its own thread, without a line. Nothing falls back to Standard by itself (Google
+  does not either, so that a call is not billed at a rate you did not choose): when the four calls fail, the error
+  names the setting.
+- A model that is not on Google's Flex list answers 400 about `service_tier`: that call is sent again at Standard, once,
+  and that model stays at Standard for the rest of the session (the config is not changed).
+- A Flex call may be silent for a long time, so its idle timeout is 15 minutes.
+- `/usage` and the cost beside an advisor's advice price a Flex call at half of the list price. A price you set with
+  `/usage price` is used as it is. The estimate follows the setting as it is now, not as it was for earlier calls.
+- Flex with a streamed turn is not described in Google's pages; the fake endpoint of the tests accepts it, a real one
+  has not been tried.
+
 ## Goals
 
 `/goal "METRIC" [min|max] [-n ROUNDS] [-k CANDIDATES] [-m MODEL,…] GOAL` races candidates at a
