@@ -118,8 +118,8 @@ canned response; an advisor call is recognised by its system prompt and reads `S
 first change) with a finding unless the request says `APPROVE`. Its models differ in what they can do: `fake-thinker` is on/off,
 `fake-levels` is gpt-oss-like, `fake-declared` lists its levels in `/api/show`, `fake-stale` is
 under-reported by `/api/tags`, `fake-remote:cloud` exists for `/api/show` only and answers 401. It also
-stands in for the hosted APIs — `/xai/v1` and `/openai/v1` (Chat Completions), `/anthropic/v1` (Messages),
-key `test-key`, the requests logged at `/_provider_requests` without the key; `grok-fake`, `gpt-fake`,
+stands in for the hosted APIs — `/xai/v1`, `/openai/v1` and `/google/v1beta/openai` (Chat Completions; a request with `stream: true` is a streamed turn of the model doing the work, scripted by `TOOL_BASH` and `TOOL_PAR` (two calls). `google` behaves as Gemini does: its model list says `models/ID`, every call arrives at index 0, the first call carries a thought signature the next request is refused without (the dummy `skip_thought_signature_validator` is taken), a tool result needs its function `name`, no reply cap is accepted, `GEMBAD` is an error body that is an array over several lines), `/anthropic/v1` (Messages),
+key `test-key`, the requests logged at `/_provider_requests` without the key; `grok-fake`, `gpt-fake`, `gemini-4-neon`,
 `claude-fake-opus`, `claude-opus-5` (refusal fallbacks) and `claude-fake-haiku` (a thinking budget), which
 read `SLOWADVICE`, `CUTADVICE`, `REFUSEADVICE`. A Messages request that is the model doing the work
 (`tools` present, or messages that are not one user string) is scripted the same way — `TOOL_BASH`,

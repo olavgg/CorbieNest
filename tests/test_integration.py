@@ -93,7 +93,7 @@ ENV.pop("CORBIENEST_MODEL", None)
 ENV["CORBIENEST_NO_MIGRATE"] = "1"   # the start-up offer to move .corbienest's skills and agents into .agents would wait for an answer in every session below that has such a folder; its own test lifts this
 # A hosted key in the shell is the user's, not the test's: the tests that need one set it themselves (KEYS, TENV),
 # and the rest must not reach a hosted API (that costs money) because the shell happens to export one.
-for _k in ("XAI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"): ENV.pop(_k, None)
+for _k in ("XAI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"): ENV.pop(_k, None)
 # memory extraction adds a background model call after every request; keep it off for the
 # general tests (they assert on requests()[-1]) and exercise it explicitly at the end.
 # memory_idle=0 too, so a pending extraction never fires from a slow expect() mid-test.
@@ -227,7 +227,7 @@ class Session:
             os.chdir(cwd or WORK)
             signal.signal(signal.SIGINT, signal.SIG_DFL)   # a suite started in the background (nohup, &) has it ignored, and so would the program
             # the child inherits the shell's environment: a hosted key the shell exports must not reach it unless the test gives one
-            for k in ("XAI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
+            for k in ("XAI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"):
                 if k not in (env or ENV): os.environ.pop(k, None)
             for k, v in (env or ENV).items(): os.environ[k] = v
             os.execv(BIN, ["corbie"] + list(args))
@@ -485,8 +485,9 @@ REPLAY = [sys.executable, os.path.join(HERE, "..", "tools", "trace_replay.py"), 
 CFG2 = tempfile.mkdtemp(prefix="crowcfg2_")
 ENV2 = dict(ENV, XDG_CONFIG_HOME=CFG2)
 CFG2_FILE = os.path.join(CFG2, "corbienest", "config")
-KEYS = dict(XAI_API_KEY="test-key", OPENAI_API_KEY="test-key", ANTHROPIC_API_KEY="test-key",
-            XAI_BASE_URL=f"{HOST}/xai/v1", OPENAI_BASE_URL=f"{HOST}/openai/v1", ANTHROPIC_BASE_URL=f"{HOST}/anthropic")
+KEYS = dict(XAI_API_KEY="test-key", OPENAI_API_KEY="test-key", ANTHROPIC_API_KEY="test-key", GEMINI_API_KEY="test-key",
+            XAI_BASE_URL=f"{HOST}/xai/v1", OPENAI_BASE_URL=f"{HOST}/openai/v1", ANTHROPIC_BASE_URL=f"{HOST}/anthropic",
+            GEMINI_BASE_URL=f"{HOST}/google/v1beta/openai")
 ENVK = dict(ENV2, **KEYS)
 MADE = os.path.join(WORK, "made.txt")
 GOALENV = dict(ENVK, DEEPSEEK_API_KEY="test-key", DEEPSEEK_BASE_URL=f"{HOST}/deepseek", MOONSHOT_API_KEY="test-key", MOONSHOT_BASE_URL=f"{HOST}/kimi/v1")
@@ -511,6 +512,8 @@ print("test oneshot: no model and no provider key says so and exits 1; a failed 
 NOMODEL_CFG = tempfile.mkdtemp(prefix="crownomodel_")   # an empty config: no model= in it, nothing on the Ollama server
 out, rc = run(["-p", "hi"], env=dict(ENV, XDG_CONFIG_HOME=NOMODEL_CFG, OLLAMA_HOST="http://127.0.0.1:1"))
 check(rc == 1 and "no model yet" in run.err, f"no model, no key: exit 1 with the notice: rc={rc} err={run.err!r}")
+out, rc = run(["-p", "hi"], env=dict(ENV, XDG_CONFIG_HOME=NOMODEL_CFG, OLLAMA_HOST="http://127.0.0.1:1", GEMINI_API_KEY="test-key", GEMINI_BASE_URL=f"{HOST}/google/v1beta/openai"))
+check(rc == 0 and "Echo: hi" in out, f"no model on the server and only a Gemini key: Gemini does the work for the run: rc={rc} out={out[-200:]!r} err={run.err!r}")
 out, rc = run(["-m", "anthropic:claude-opus-5", "-p", "hi", "--output-format", "json"],
               env=dict(ENV, XDG_CONFIG_HOME=NOMODEL_CFG, ANTHROPIC_API_KEY="test-key", ANTHROPIC_BASE_URL="http://127.0.0.1:1/anthropic"))
 check(rc == 1, f"an unreachable provider: exit 1, not 0: rc={rc}")
@@ -2421,6 +2424,77 @@ if work:
     check(any(has_tool_result(r) for r in work[1:]), "the next call carries the tool_result")
 check(not consult_posts(posts), "this request never consulted the advisor")
 
+print("test the model that does the work on OpenAI: a streamed Chat Completions turn with tools")
+def cc_since(n0, prov): return [r for r in preqs()[n0:] if r["provider"] == prov and r["path"].endswith("/chat/completions")]
+def has_cc_result(r): return any(m.get("role") == "tool" for m in r["body"].get("messages") or [])
+n0 = len(preqs())
+out, rc = run(["-m", "openai:gpt-fake", "--advisor", "fake-coder:latest", "--yolo", "-p", "TOOL_BASH please"], env=ENVK)
+check(rc == 0 and "Running it." in out and "hello-from-tool" in out and "Tool said: hello-from-tool" in out, f"the tool ran, and the model read its result: {out[-400:]!r}")
+posts = cc_since(n0, "openai")
+check(len(posts) >= 2 and all(r["body"].get("stream") is True and r["body"].get("stream_options") == {"include_usage": True} for r in posts), f"streamed, with the usage asked for: {[(r['path'], r['body'].get('stream')) for r in posts]!r}")
+if posts:
+    b0 = posts[0]["body"]
+    check(b0["model"] == "gpt-fake" and any(t["function"]["name"] == "bash" for t in b0.get("tools") or []) and b0.get("tool_choice") == "auto" and b0.get("max_completion_tokens") and "max_tokens" not in b0,
+          f"the model without its prefix, the tools, and the cap under the name OpenAI takes: {sorted(b0)!r}")
+    check(b0["messages"][0]["role"] == "system" and "reasoning_effort" not in b0, "the system prompt first, and no effort unless one is set")
+    check(any(has_cc_result(r) for r in posts[1:]), "the next call carries the tool result")
+    later = posts[-1]["body"]["messages"]
+    calls = [m for m in later if m.get("role") == "assistant" and m.get("tool_calls")]
+    check(calls and isinstance(calls[0]["tool_calls"][0]["function"]["arguments"], str) and "extra_content" not in calls[0]["tool_calls"][0] and not any("name" in m for m in later if m.get("role") == "tool"),
+          f"the arguments as a string, and nothing Gemini-only for OpenAI: {calls[:1]!r}")
+check("120 in · 12 out" in out, f"the usage of the stream's last chunk is booked: {out[-200:]!r}")
+open(CFG2_FILE, "w").write("memory=0\nmemory_idle=0\neffort.openai:gpt-fake=high\n")
+n0 = len(preqs())
+out, rc = run(["-m", "openai:gpt-fake", "--yolo", "-p", "plain hello"], env=ENVK)
+posts = cc_since(n0, "openai")
+check(rc == 0 and "Echo: plain hello" in out and posts and posts[0]["body"].get("reasoning_effort") == "high", f"the saved effort goes out as reasoning_effort: {posts[:1] and posts[0]['body'].get('reasoning_effort')!r}")
+check("weighing it" not in out, "thinking that is not asked to be shown is not shown")
+open(CFG2_FILE, "w").write("memory=0\nmemory_idle=0\neffort.openai:gpt-fake=off\n")
+n0 = len(preqs())
+out, rc = run(["-m", "openai:gpt-fake", "--yolo", "-p", "plain hello"], env=ENVK)
+posts = cc_since(n0, "openai")
+check(posts and posts[0]["body"].get("reasoning_effort") == "none", f"off goes out as none: {posts[:1] and posts[0]['body'].get('reasoning_effort')!r}")
+open(CFG2_FILE, "w").write("memory=0\nmemory_idle=0\n")
+out, rc = run(["-m", "openai:gpt-nosuch", "--yolo", "-p", "hi"], env=ENVK)
+check(rc == 1 and "does not know a model 'gpt-nosuch'" in (out + run.err), f"an unknown model is refused at the start: rc={rc} {out[-200:]!r} {run.err!r}")
+out, rc = run(["-m", "deepseek:deepseek-flash", "--yolo", "-p", "hi"], env=dict(ENVK, DEEPSEEK_API_KEY="test-key", DEEPSEEK_BASE_URL=f"{HOST}/deepseek"))
+check(rc == 1 and "advisor, not the model that does the work" in (out + run.err), f"DeepSeek still only advises: rc={rc} {out[-200:]!r} {run.err!r}")
+
+print("test the model that does the work on Gemini: calls at index 0, thought signatures sent back, errors that are an array")
+n0 = len(preqs())
+out, rc = run(["-m", "google:gemini-4-neon", "--yolo", "-p", "TOOL_BASH please"], env=ENVK)
+check(rc == 0 and "hello-from-tool" in out and "Tool said: hello-from-tool" in out, f"the tool ran, and the model read its result: {out[-400:]!r}")
+posts = cc_since(n0, "google")
+check(len(posts) >= 2 and all(r["path"] == "/google/v1beta/openai/chat/completions" for r in posts), f"to Gemini's OpenAI-compatible endpoint: {[r['path'] for r in posts]!r}")
+if len(posts) >= 2:
+    b0, b1 = posts[0]["body"], posts[-1]["body"]
+    check(b0["model"] == "gemini-4-neon" and "max_tokens" not in b0 and "max_completion_tokens" not in b0, f"no reply cap sent: {sorted(b0)!r}")
+    ac = [m for m in b1["messages"] if m.get("role") == "assistant" and m.get("tool_calls")]
+    sig = ac and ac[0]["tool_calls"][0].get("extra_content", {}).get("google", {}).get("thought_signature")
+    check(sig and sig.startswith("SIG-"), f"the signature Gemini gave comes back on the call, as it came: {sig!r}")
+    tm = [m for m in b1["messages"] if m.get("role") == "tool"]
+    check(tm and tm[0].get("name") == "bash" and tm[0].get("tool_call_id") == ac[0]["tool_calls"][0]["id"], f"the result names its function and answers its call: {tm[:1]!r}")
+n0 = len(preqs())
+out, rc = run(["-m", "google:gemini-4-neon", "--yolo", "-p", "TOOL_PAR please"], env=ENVK)
+posts = cc_since(n0, "google")
+check(rc == 0 and "first-call" in out and "second-call" in out and "Tool said:" in out, f"two calls that arrive at the same index are both run: {out[-500:]!r}")
+if len(posts) >= 2:
+    ac = [m for m in posts[-1]["body"]["messages"] if m.get("role") == "assistant" and m.get("tool_calls")]
+    ids = [c["id"] for c in ac[0]["tool_calls"]] if ac else []
+    tm = [m["tool_call_id"] for m in posts[-1]["body"]["messages"] if m.get("role") == "tool"]
+    check(len(ids) == 2 and ids[0] != ids[1] and tm == ids and "extra_content" in ac[0]["tool_calls"][0] and "extra_content" not in ac[0]["tool_calls"][1],
+          f"two calls, two results in order, the signature on the first only: ids={ids!r} results={tm!r}")
+out, rc = run(["-m", "google:gemini-4-neon", "--yolo", "-p", "GEMBAD please"], env=ENVK)
+check(rc == 1 and "Google answered 400: the fake says no" in (out + run.err), f"an error body that is an array over several lines is read whole: rc={rc} {out[-300:]!r}")
+open(CFG2_FILE, "w").write("memory=0\nmemory_idle=0\neffort.google:gemini-4-neon=xhigh\n")
+n0 = len(preqs())
+out, rc = run(["-m", "google:gemini-4-neon", "--yolo", "-p", "plain hello"], env=ENVK)
+posts = cc_since(n0, "google")
+check(rc == 0 and posts and posts[0]["body"].get("reasoning_effort") == "xhigh", f"Gemini's own top level is sent as it is: {posts[:1] and posts[0]['body'].get('reasoning_effort')!r}")
+out, rc = run(["-m", "google:gemini-4-neon", "--effort", "off", "--yolo", "-p", "plain hello"], env=ENVK)
+check(rc == 2 and "offers" in run.err, f"Gemini cannot stop thinking, so off is not a level it has: rc={rc} {run.err!r}")
+open(CFG2_FILE, "w").write("memory=0\nmemory_idle=0\n")
+
 print("test loop guard: the model is asked to review and the work goes on; one that ignores it is stopped, leaving no call unanswered")
 LOOP_WORK = os.path.realpath(tempfile.mkdtemp(prefix="crowloop_"))   # its own folder: --continue resumes the newest session here, not another section's
 cfg_before = open(CFG2_FILE).read()
@@ -2615,9 +2689,9 @@ check("deepseek:" not in since_send(s), f"an advisor-only provider is not offere
 s.send("\x15"); s.expect("(no such text)", 0.5)
 s.send("/model fake-co"); s.send("\t\r"); check(s.expect("model set to fake-coder:latest"), "Enter sets it")
 s.send("/model "); view = listed()
-check("anthropic:" in view and "openai:" in view and "xai:" in view and "google:" in view and "fake-coder:latest" in view and "the model that does the work" in view
+check("anthropic:" in view and "openai:" in view and "xai:" in view and "google:" in view and "the model that does the work" in view
       and "deepseek:" not in view and "kimi:" not in view,
-      f"a bare argument offers the providers that can do the work (not DeepSeek or Kimi) and the installed models: {view!r}")
+      f"a bare argument offers the providers that can do the work (not DeepSeek or Kimi): {view!r}")   # (their models follow, and the installed ones below those: past the first rows)
 s.send("anthropic"); s.send(":"); view = listed()
 check("anthropic:claude-fake-opus" in view and "Claude Fake Haiku" in view and "grok-fake" not in view,
       f"behind anthropic: its own models are listed: {view!r}")
@@ -2629,6 +2703,13 @@ s.send("\x03"); s.send("/model deepseek"); s.send(":"); view = listed()
 check("deepseek-flash" not in view and "deepseek:deepseek" not in view, f"deepseek: is not completed on /model: {view!r}")   # (the typed "deepseek:" is on the field's line)
 s.send("\x03"); s.send("/model xai"); s.send(":"); view = listed()
 check("xai:grok-fake" in view, f"xai: is completed on /model, as it can do the work: {view!r}")
+s.send("\x03"); s.send("/model google"); s.send(":"); view = listed()
+check("google:gemini-4-neon" in view and "google:gemini-4-hydrogen" in view and "models/" not in view and "embedding" not in view,
+      f"google: lists its chat models, without the models/ prefix of Gemini's list and without the embedding model: {view!r}")
+s.send("\x03"); s.send("/model gemini"); s.send(":"); s.send("g"); view = listed()
+check("gemini:gemini-4-neon" in view, f"gemini: is the same list under the name that was typed: {view!r}")
+s.send("\x03"); s.send("/model openai"); s.send(":"); view = listed()
+check("openai:gpt-fake" in view and "text-embedding-fake" not in view, f"openai: lists its chat models only: {view!r}")
 s.send("\x03"); s.send("/model\r"); check(s.expect("Select model"), "Enter with no name still opens the local picker")
 s.send("think"); time.sleep(0.2); s.send("\r"); check(s.expect("model set to fake-thinker:latest"), "and typing in it still filters")
 s.send("\x04"); s.close()
