@@ -271,11 +271,13 @@ char *provider_request_body(const char *advisor, const model_info *mi, const pro
 /* what a failed request says about itself, on one line */
 static void error_detail(const char *json, char *out, size_t n) {
     cJSON *j = cJSON_Parse(json ? json : "");
-    cJSON *e = j ? cJSON_GetObjectItemCaseSensitive(j, "error") : NULL;
+    cJSON *top = j;
+    if (cJSON_IsArray(j)) top = cJSON_GetArrayItem(j, 0);   /* Gemini answers an error as [{"error": {…}}] */
+    cJSON *e = top ? cJSON_GetObjectItemCaseSensitive(top, "error") : NULL;
     cJSON *m = cJSON_IsObject(e) ? cJSON_GetObjectItemCaseSensitive(e, "message") : NULL;
     if (cJSON_IsString(m)) snprintf(out, n, "%s", m->valuestring);
     else if (cJSON_IsString(e)) snprintf(out, n, "%s", e->valuestring);   /* xAI: {"code": …, "error": "…"} */
-    else if (j && cJSON_IsString(m = cJSON_GetObjectItemCaseSensitive(j, "message"))) snprintf(out, n, "%s", m->valuestring);
+    else if (top && cJSON_IsString(m = cJSON_GetObjectItemCaseSensitive(top, "message"))) snprintf(out, n, "%s", m->valuestring);
     else snprintf(out, n, "%.200s", json && *json ? json : "no details");
     for (char *c = out; *c; c++) if (*c == '\n' || *c == '\r') *c = ' ';
     /* "Incorrect API key provided: sk-proj-********abcd." — even masked, a piece of the key has no
@@ -1189,6 +1191,11 @@ typedef struct {
     char error[512];
     char stop_reason[32];
     char refusal[160];
+    /* a Chat Completions stream */
+    cJSON *calls;                 /* the calls being put together: {id, name, args (text so far), extra} */
+    int cc_map[TURN_CALLS];       /* a delta's "index" → its slot in calls, plus 1 (0 = none yet) */
+    sbuf text, raw;               /* the reply's text; the lines of a body that is no event stream (an error) */
+    char finish[32];
     bool got_content, thinking_header, spinner_shown;
     int think_tokens, out_chunks, spin_i, index;
     struct timeval t0, t_think;
@@ -1250,6 +1257,17 @@ static void turn_text(turn_ctx *c, const char *s) {
         if (*s) md_feed(&c->md, s, strlen(s));
     } else md_feed(&c->md, s, strlen(s));
 }
+/* a piece of the model's thinking: counted, and shown when /think show is on */
+static void turn_think(turn_ctx *c, const char *th) {
+    if (c->think_tokens == 0) { term_busy(turn_busy("thinking")); gettimeofday(&c->t_think, NULL); }
+    c->think_tokens++;
+    term_status_live(++c->out_chunks); term_busy_tick();
+    if (g_cfg.show_thinking && !ollama_quiet) {
+        turn_spin_clear(c);
+        if (!c->thinking_header) { printf(C_MAGENTA "✻ Thinking…" C_RESET "\n" C_GRAY); c->thinking_header = true; }
+        fputs(th, stdout); fflush(stdout);
+    } else if (!c->thinking_header) c->thinking_header = true;
+}
 static void turn_event(turn_ctx *c, cJSON *j, const char *type) {
     if (!strcmp(type, "error")) {
         cJSON *e = cJSON_GetObjectItemCaseSensitive(j, "error");
@@ -1309,15 +1327,8 @@ static void turn_event(turn_ctx *c, cJSON *j, const char *type) {
         } else if (!strcmp(k, "thinking_delta")) {
             cJSON *th = cJSON_GetObjectItemCaseSensitive(d, "thinking");
             if (!cJSON_IsString(th) || !th->valuestring[0]) return;
-            if (c->think_tokens == 0) { term_busy(turn_busy("thinking")); gettimeofday(&c->t_think, NULL); }
-            c->think_tokens++;
-            term_status_live(++c->out_chunks); term_busy_tick();
             jstr_append(blk, "thinking", th->valuestring);
-            if (g_cfg.show_thinking && !ollama_quiet) {
-                turn_spin_clear(c);
-                if (!c->thinking_header) { printf(C_MAGENTA "✻ Thinking…" C_RESET "\n" C_GRAY); c->thinking_header = true; }
-                fputs(th->valuestring, stdout); fflush(stdout);
-            } else if (!c->thinking_header) c->thinking_header = true;
+            turn_think(c, th->valuestring);
         } else if (!strcmp(k, "signature_delta")) {
             cJSON *sg = cJSON_GetObjectItemCaseSensitive(d, "signature");
             if (cJSON_IsString(sg)) jstr_append(blk, "signature", sg->valuestring);
@@ -1363,15 +1374,176 @@ static int turn_line(const char *line, size_t len, void *ud) {
     return 0;
 }
 
+/* ---------- a streamed Chat Completions turn ----------
+ * "data: {chunk}" lines and a final "data: [DONE]". A chunk's choices[0].delta carries text (content), thinking
+ * (reasoning_content, where a provider sends it) and pieces of tool calls: the first of a call has its id and name,
+ * the rest its arguments in parts. The calls are told apart by their id when there is one and by the delta's index
+ * otherwise — Gemini has been seen to give every call index 0, and a name arriving where the slot already has one
+ * is a new call. With stream_options.include_usage the token counts come in a chunk of their own after the last
+ * choice, with no choices in it. */
+static cJSON *cc_slot(turn_ctx *c, int index, const char *id, bool has_name) {
+    bool have_id = id && *id, mapped = index >= 0 && index < TURN_CALLS && c->cc_map[index] > 0;
+    int slot = -1, n = cJSON_GetArraySize(c->calls);
+    if (have_id) for (int k = 0; k < n; k++) {
+        cJSON *sid = cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(c->calls, k), "id");
+        if (cJSON_IsString(sid) && !strcmp(sid->valuestring, id)) slot = k;
+    }
+    if (slot < 0 && mapped) {   /* the slot this index named last, unless this delta starts another call */
+        int k = c->cc_map[index] - 1;
+        cJSON *it = cJSON_GetArrayItem(c->calls, k);
+        cJSON *sid = cJSON_GetObjectItemCaseSensitive(it, "id"), *snm = cJSON_GetObjectItemCaseSensitive(it, "name");
+        bool its_id = cJSON_IsString(sid) && sid->valuestring[0], its_name = cJSON_IsString(snm) && snm->valuestring[0];
+        if (!((have_id && its_id) || (!have_id && has_name && its_name))) slot = k;
+    }
+    if (slot < 0) {
+        if (n >= TURN_CALLS) return NULL;
+        cJSON *it = cJSON_CreateObject();
+        cJSON_AddStringToObject(it, "id", ""); cJSON_AddStringToObject(it, "name", ""); cJSON_AddStringToObject(it, "args", "");
+        cJSON_AddItemToArray(c->calls, it);
+        slot = n;
+    }
+    if (index >= 0 && index < TURN_CALLS) c->cc_map[index] = slot + 1;
+    return cJSON_GetArrayItem(c->calls, slot);
+}
+
+static void cc_usage(turn_ctx *c, cJSON *u) {
+    if (!cJSON_IsObject(u) || !c->stats) return;
+    cJSON *v, *pd = cJSON_GetObjectItemCaseSensitive(u, "prompt_tokens_details");
+    if (cJSON_IsNumber(v = cJSON_GetObjectItemCaseSensitive(u, "prompt_tokens"))) c->stats->prompt_tokens = (int)v->valuedouble;
+    if (cJSON_IsNumber(v = cJSON_GetObjectItemCaseSensitive(u, "completion_tokens"))) c->stats->eval_tokens = (int)v->valuedouble;
+    if (pd && cJSON_IsNumber(v = cJSON_GetObjectItemCaseSensitive(pd, "cached_tokens"))) c->stats->cache_read = (int)v->valuedouble;   /* a part of prompt_tokens */
+    if (pd && cJSON_IsNumber(v = cJSON_GetObjectItemCaseSensitive(pd, "cache_write_tokens"))) c->stats->cache_write = (int)v->valuedouble;
+}
+
+static void cc_event(turn_ctx *c, cJSON *j) {
+    if (cJSON_IsArray(j)) j = cJSON_GetArrayItem(j, 0);   /* an error can come as [{"error": …}] */
+    if (!cJSON_IsObject(j)) return;
+    cJSON *e = cJSON_GetObjectItemCaseSensitive(j, "error");
+    if (e) {
+        cJSON *m = cJSON_IsObject(e) ? cJSON_GetObjectItemCaseSensitive(e, "message") : e;
+        snprintf(c->error, sizeof c->error, "%s", cJSON_IsString(m) ? m->valuestring : "the API refused the call");
+        return;
+    }
+    cc_usage(c, cJSON_GetObjectItemCaseSensitive(j, "usage"));
+    cJSON *ch = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(j, "choices"), 0);
+    if (!ch) return;
+    cJSON *fr = cJSON_GetObjectItemCaseSensitive(ch, "finish_reason");
+    if (cJSON_IsString(fr) && fr->valuestring[0]) snprintf(c->finish, sizeof c->finish, "%s", fr->valuestring);
+    cJSON *d = cJSON_GetObjectItemCaseSensitive(ch, "delta"), *v;
+    if (!cJSON_IsObject(d)) return;
+    v = cJSON_GetObjectItemCaseSensitive(d, "reasoning_content");
+    if (!cJSON_IsString(v) || !v->valuestring[0]) v = cJSON_GetObjectItemCaseSensitive(d, "reasoning");
+    if (cJSON_IsString(v) && v->valuestring[0]) turn_think(c, v->valuestring);
+    v = cJSON_GetObjectItemCaseSensitive(d, "content");
+    if (!cJSON_IsString(v) || !v->valuestring[0]) v = cJSON_GetObjectItemCaseSensitive(d, "refusal");   /* a refusal is said to the user, as text */
+    if (cJSON_IsString(v) && v->valuestring[0]) {
+        term_status_live(++c->out_chunks); term_busy_tick();
+        sb_puts(&c->text, v->valuestring);
+        turn_text(c, v->valuestring);
+    }
+    cJSON *tcs = cJSON_GetObjectItemCaseSensitive(d, "tool_calls"), *t;
+    cJSON_ArrayForEach(t, tcs) {
+        cJSON *ix = cJSON_GetObjectItemCaseSensitive(t, "index"), *id = cJSON_GetObjectItemCaseSensitive(t, "id");
+        cJSON *fn = cJSON_GetObjectItemCaseSensitive(t, "function");
+        cJSON *nm = fn ? cJSON_GetObjectItemCaseSensitive(fn, "name") : NULL, *ar = fn ? cJSON_GetObjectItemCaseSensitive(fn, "arguments") : NULL;
+        bool has_name = cJSON_IsString(nm) && nm->valuestring[0];
+        cJSON *slot = cc_slot(c, cJSON_IsNumber(ix) ? (int)ix->valuedouble : 0, cJSON_IsString(id) ? id->valuestring : NULL, has_name);
+        if (!slot) continue;
+        turn_close_thinking(c);
+        term_busy(turn_busy("calling tools"));
+        cJSON *sid = cJSON_GetObjectItemCaseSensitive(slot, "id"), *snm = cJSON_GetObjectItemCaseSensitive(slot, "name");
+        if (cJSON_IsString(id) && id->valuestring[0] && !sid->valuestring[0]) cJSON_ReplaceItemInObject(slot, "id", cJSON_CreateString(id->valuestring));
+        if (has_name && !snm->valuestring[0]) cJSON_ReplaceItemInObject(slot, "name", cJSON_CreateString(nm->valuestring));
+        if (cJSON_IsString(ar)) jstr_append(slot, "args", ar->valuestring);
+        cJSON *x = cJSON_GetObjectItemCaseSensitive(t, "extra_content");   /* Gemini's thought signature, on its call */
+        if (cJSON_IsObject(x)) {
+            if (cJSON_GetObjectItemCaseSensitive(slot, "extra")) cJSON_ReplaceItemInObject(slot, "extra", cJSON_Duplicate(x, 1));
+            else cJSON_AddItemToObject(slot, "extra", cJSON_Duplicate(x, 1));
+        }
+    }
+}
+
+static int cc_line(const char *line, size_t len, void *ud) {
+    turn_ctx *c = ud;
+    while (len && (*line == ' ' || *line == '\r')) { line++; len--; }
+    while (len && (line[len - 1] == '\r' || line[len - 1] == ' ')) len--;
+    if (len == 0 || line[0] == ':' || (len >= 6 && !strncmp(line, "event:", 6)) || (len >= 3 && !strncmp(line, "id:", 3))) return 0;
+    if (len >= 5 && !strncmp(line, "data:", 5)) {
+        const char *v = line + 5; size_t vl = len - 5; while (vl && *v == ' ') { v++; vl--; }
+        if (vl == 6 && !strncmp(v, "[DONE]", 6)) return 0;
+        cJSON *j = cJSON_ParseWithLength(v, vl);
+        if (j) { cc_event(c, j); cJSON_Delete(j); }
+        return 0;
+    }
+    sb_append(&c->raw, line, len); sb_putc(&c->raw, '\n');   /* not an event: the body of an error answer, which may span lines */
+    return 0;
+}
+
+/* the assistant message of a finished stream, in the shape ollama_chat() returns: text, and calls with their arguments as an object */
+static cJSON *cc_finish(turn_ctx *c, chat_stats *st) {
+    cJSON *msg = cJSON_CreateObject();
+    cJSON_AddStringToObject(msg, "role", "assistant");
+    cJSON_AddStringToObject(msg, "content", c->text.data ? c->text.data : "");
+    cJSON *out = cJSON_CreateArray(), *it;
+    int seq = 0;
+    cJSON_ArrayForEach(it, c->calls) {
+        cJSON *id = cJSON_GetObjectItemCaseSensitive(it, "id"), *nm = cJSON_GetObjectItemCaseSensitive(it, "name"), *ar = cJSON_GetObjectItemCaseSensitive(it, "args");
+        seq++;
+        if (!cJSON_IsString(nm) || !nm->valuestring[0]) continue;   /* arguments with no function to call */
+        cJSON *call = cJSON_CreateObject(), *fn = cJSON_AddObjectToObject(call, "function");
+        char idbuf[48];
+        if (cJSON_IsString(id) && id->valuestring[0]) snprintf(idbuf, sizeof idbuf, "%s", id->valuestring); else snprintf(idbuf, sizeof idbuf, "call_%d", seq);
+        cJSON_AddStringToObject(call, "id", idbuf);
+        cJSON *x = cJSON_GetObjectItemCaseSensitive(it, "extra");
+        if (x) cJSON_AddItemToObject(call, "extra_content", cJSON_Duplicate(x, 1));
+        cJSON_AddStringToObject(fn, "name", nm->valuestring);
+        const char *as = cJSON_IsString(ar) && ar->valuestring[0] ? ar->valuestring : "{}";
+        cJSON *parsed = cJSON_Parse(as);
+        if (parsed) cJSON_AddItemToObject(fn, "arguments", parsed); else cJSON_AddStringToObject(fn, "arguments", as);
+        cJSON_AddItemToArray(out, call);
+    }
+    if (cJSON_GetArraySize(out) > 0) cJSON_AddItemToObject(msg, "tool_calls", out); else cJSON_Delete(out);
+    if (st) snprintf(st->done_reason, sizeof st->done_reason, "%s", !strcmp(c->finish, "length") ? "length" : "stop");
+    return msg;
+}
+
+static void cc_ctx_init(turn_ctx *c) {
+    md_init(&c->md); sb_init(&c->data); sb_init(&c->text); sb_init(&c->raw);
+    c->blocks = cJSON_CreateArray(); c->calls = cJSON_CreateArray(); c->index = -1;
+}
+static void cc_ctx_free(turn_ctx *c) {
+    cJSON_Delete(c->blocks); cJSON_Delete(c->calls); sb_free(&c->data); sb_free(&c->text); sb_free(&c->raw);
+}
+
+/* a whole stream of lines at once, nothing shown: the pure half, for the tests */
+cJSON *provider_stream_parse(const char *stream, chat_stats *st, char *err, size_t n) {
+    turn_ctx c; memset(&c, 0, sizeof c);
+    cc_ctx_init(&c); c.stats = st;
+    if (st) memset(st, 0, sizeof *st);
+    bool quiet = ollama_quiet; ollama_quiet = true;
+    for (const char *p = stream; p && *p; ) {
+        const char *nl = strchr(p, '\n'); size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        cc_line(p, len, &c);
+        p += len + (nl ? 1 : 0);
+    }
+    ollama_quiet = quiet;
+    cJSON *msg = NULL;
+    if (c.error[0]) snprintf(err, n, "%s", c.error);
+    else if (c.raw.len) snprintf(err, n, "%.200s", c.raw.data);
+    else { err[0] = 0; msg = cc_finish(&c, st); }
+    cc_ctx_free(&c);
+    return msg;
+}
+
 /* A streamed turn the server refused as a gzipped body, before anything was shown: it starts again from nothing.
  * The stats and the start time stay; the rest of the context is as a new turn's. */
 static void turn_restart(turn_ctx *c) {
     turn_spin_clear(c);
-    cJSON_Delete(c->blocks); sb_free(&c->data);
+    cc_ctx_free(c);
     chat_stats *st = c->stats; struct timeval t0 = c->t0;
     memset(c, 0, sizeof *c);
-    c->stats = st; c->t0 = t0; c->index = -1;
-    md_init(&c->md); sb_init(&c->data); c->blocks = cJSON_CreateArray();
+    c->stats = st; c->t0 = t0;
+    cc_ctx_init(c);
 }
 
 cJSON *provider_turn(cJSON *messages, cJSON *tools, chat_stats *stats, bool *aborted) {
@@ -1380,8 +1552,8 @@ cJSON *provider_turn(cJSON *messages, cJSON *tools, chat_stats *stats, bool *abo
     if (stats) memset(stats, 0, sizeof *stats);
     const char *model = ollama_call.model ? ollama_call.model : g_cfg.model;
     const char *mid = ""; const provider_def *p = provider_find(model, &mid);
-    if (!p || p->style != PROVIDER_MESSAGES) {
-        snprintf(ollama_error, sizeof ollama_error, "'%s' is not an Anthropic model", model ? model : "");
+    if (!p) {
+        snprintf(ollama_error, sizeof ollama_error, "'%s' is not a hosted model", model ? model : "");
         printf(C_RED "✗ %s" C_RESET "\n", ollama_error);
         return NULL;
     }
@@ -1390,6 +1562,9 @@ cJSON *provider_turn(cJSON *messages, cJSON *tools, chat_stats *stats, bool *abo
     int max_tokens; const char *effort; bool thinking; double temperature;
     turn_ask(model, mi, &max_tokens, &effort, &thinking, &temperature);
     char *body = provider_turn_body(model, mi, messages, tools, max_tokens, effort, thinking, temperature, true);
+    bool cc = p->style == PROVIDER_CHAT_COMPLETIONS;
+    const char *path = provider_chat_path(p);
+    http_line_cb on_line = cc ? cc_line : turn_line;
     char err[512]; const char *hdrs[4]; sbuf keep;
     if (!provider_call_headers(model, hdrs, &keep, err, sizeof err)) {
         snprintf(ollama_error, sizeof ollama_error, "%s", err);
@@ -1398,7 +1573,7 @@ cJSON *provider_turn(cJSON *messages, cJSON *tools, chat_stats *stats, bool *abo
         return NULL;
     }
     turn_ctx c; memset(&c, 0, sizeof c);
-    md_init(&c.md); sb_init(&c.data); c.blocks = cJSON_CreateArray(); c.stats = stats; c.index = -1;
+    cc_ctx_init(&c); c.stats = stats;
     gettimeofday(&c.t0, NULL);
     term_raw(true);
     http_interrupt_fd = g_cfg.interactive ? term_interrupt_fd() : -1;
@@ -1411,10 +1586,10 @@ cJSON *provider_turn(cJSON *messages, cJSON *tools, chat_stats *stats, bool *abo
     int idle_was = http_idle_timeout_ms;
     if (ollama_call.idle_ms > 0) http_idle_timeout_ms = ollama_call.idle_ms;
     char *zbody; size_t zlen; bool gz = wire_gzip(p, body, false, &zbody, &zlen);
-    int rc = http_request_bytes(provider_base_url(p), "POST", "/v1/messages", gz ? zbody : body, gz ? zlen : strlen(body), gz, NULL, turn_line, &c, &res);
-    if (gz && rc == 0 && !res.aborted && gzip_refused(res.status, c.error) && !c.got_content && !c.think_tokens && !c.out_chunks) {
+    int rc = http_request_bytes(provider_base_url(p), "POST", path, gz ? zbody : body, gz ? zlen : strlen(body), gz, NULL, on_line, &c, &res);
+    if (gz && rc == 0 && !res.aborted && gzip_refused(res.status, c.error[0] ? c.error : c.raw.data) && !c.got_content && !c.think_tokens && !c.out_chunks) {
         turn_restart(&c);   /* nothing was shown: the same call plain, once */
-        rc = http_request_bytes(provider_base_url(p), "POST", "/v1/messages", body, strlen(body), false, NULL, turn_line, &c, &res);
+        rc = http_request_bytes(provider_base_url(p), "POST", path, body, strlen(body), false, NULL, on_line, &c, &res);
         if (rc == 0 && !res.aborted && res.status >= 200 && res.status <= 299) provider_gzip_refused(p);
     }
     free(zbody);
@@ -1423,7 +1598,7 @@ cJSON *provider_turn(cJSON *messages, cJSON *tools, chat_stats *stats, bool *abo
     term_busy(NULL);
     ratelimit_set(model, &res.rl);
     free(body); sb_free(&keep);
-    if (c.data.len) turn_dispatch(&c);
+    if (c.data.len && !cc) turn_dispatch(&c);
     term_status_live(0);
     turn_spin_clear(&c);
     if (c.got_content) md_finish(&c.md);
@@ -1445,20 +1620,20 @@ cJSON *provider_turn(cJSON *messages, cJSON *tools, chat_stats *stats, bool *abo
         if (strstr(res.err, "connect")) printf(C_DIM "  is %s reachable? (%s)" C_RESET "\n", p->label, provider_base_url(p));
     } else if (c.error[0] || res.status >= 400 || res.status == 0) {
         failed = true;
-        if (!c.error[0]) status_error(p, mid, res.status, "", ollama_error, sizeof ollama_error);
+        if (!c.error[0]) status_error(p, mid, res.status, c.raw.data ? c.raw.data : "", ollama_error, sizeof ollama_error);   /* an error body is no event: its lines were kept */
         else snprintf(ollama_error, sizeof ollama_error, "%s", c.error);
         printf(C_RED "✗ %s" C_RESET "\n", ollama_error);
     }
     if (res.aborted || !failed) {
         if (c.got_content && !ollama_quiet) printf("\n");
-        msg = assistant_from_blocks(c.blocks, c.stop_reason, c.refusal, stats);
+        msg = cc ? cc_finish(&c, stats) : assistant_from_blocks(c.blocks, c.stop_reason, c.refusal, stats);
         if (res.aborted) {
             cJSON *ct = cJSON_GetObjectItemCaseSensitive(msg, "content");
             if (!cJSON_IsString(ct) || !ct->valuestring[0]) { cJSON_Delete(msg); msg = NULL; }
             else { cJSON_DeleteItemFromObject(msg, "tool_calls"); cJSON_DeleteItemFromObject(msg, "provider_content"); }
         }
     }
-    cJSON_Delete(c.blocks); sb_free(&c.data);
+    cc_ctx_free(&c);
     fflush(stdout);
     return msg;
 }

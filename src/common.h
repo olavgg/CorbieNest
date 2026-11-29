@@ -1109,5 +1109,8 @@ char  *provider_turn_body(const char *model, const model_info *mi, cJSON *messag
 cJSON *provider_turn_reply(const char *model, const char *json, int status, chat_stats *st, char *err, size_t n);
 char  *provider_turn_request(cJSON *messages, cJSON *tools);   /* that body for the working model, from ollama_call / g_cfg, not streamed */
 cJSON *provider_turn(cJSON *messages, cJSON *tools, chat_stats *stats, bool *aborted);   /* streamed; same contract as ollama_chat() */
+/* The assistant message of a whole Chat Completions event stream ("data: {chunk}" lines), nothing shown: what provider_turn()
+ * builds from the same lines, for the tests. NULL with err when the stream is an error (an event's, or a body that is no stream). */
+cJSON *provider_stream_parse(const char *stream, chat_stats *st, char *err, size_t n);
 
 #endif

@@ -2766,6 +2766,84 @@ static void test_provider(void) {
     cJSON_Delete(msgs); cJSON_Delete(tools);
 }
 
+/* ---------- a streamed Chat Completions reply: chunks into one assistant message ---------- */
+static void test_cc_stream(void) {
+    chat_stats st; char err[256];
+    /* OpenAI's way: text, one call whose arguments come in parts, a last chunk with the usage and no choices */
+    cJSON *m = provider_stream_parse(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Let me \"}}]}\n\n"
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"look.\"}}]}\n\n"
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"\"}}]}}]}\n\n"
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"comm\"}}]}}]}\n\n"
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"and\\\":\\\"ls\\\"}\"}}]}}]}\n\n"
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":7,\"prompt_tokens_details\":{\"cached_tokens\":40}}}\n\n"
+        "data: [DONE]\n\n", &st, err, sizeof err);
+    CHECK(m != NULL);
+    CHECK_STR(jstr_at(m, "role"), "assistant"); CHECK_STR(jstr_at(m, "content"), "Let me look.");
+    CHECK(cJSON_GetArraySize(jget(m, "tool_calls")) == 1);
+    CHECK_STR(jstr_at(m, "tool_calls.0.id"), "call_1"); CHECK_STR(jstr_at(m, "tool_calls.0.function.name"), "bash");
+    CHECK_STR(jstr_at(m, "tool_calls.0.function.arguments.command"), "ls");   /* the parts are one object */
+    CHECK(!jget(m, "tool_calls.0.extra_content"));
+    CHECK(st.prompt_tokens == 50 && st.eval_tokens == 7 && st.cache_read == 40 && st.cache_write == 0); CHECK_STR(st.done_reason, "stop");
+    cJSON_Delete(m);
+
+    /* Gemini's: every call at index 0, told apart by their id; the signature on the first */
+    m = provider_stream_parse(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"fc_a\",\"extra_content\":{\"google\":{\"thought_signature\":\"SIG-A\"}},"
+        "\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]}}]}\n\n"
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"fc_b\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"x\\\"}\"}}]}}]}\n\n"
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":3}}\n\n", &st, err, sizeof err);
+    CHECK(m && cJSON_GetArraySize(jget(m, "tool_calls")) == 2);
+    CHECK_STR(jstr_at(m, "tool_calls.0.id"), "fc_a"); CHECK_STR(jstr_at(m, "tool_calls.0.extra_content.google.thought_signature"), "SIG-A");
+    CHECK_STR(jstr_at(m, "tool_calls.0.function.arguments.command"), "ls");
+    CHECK_STR(jstr_at(m, "tool_calls.1.id"), "fc_b"); CHECK_STR(jstr_at(m, "tool_calls.1.function.name"), "read_file"); CHECK(!jget(m, "tool_calls.1.extra_content"));
+    CHECK_STR(jstr_at(m, "tool_calls.1.function.arguments.path"), "x");
+    CHECK_STR(jstr_at(m, "content"), ""); CHECK(st.prompt_tokens == 9);
+    cJSON_Delete(m);
+
+    /* … or with no id at all: a name where the slot has one is the next call, and they are numbered */
+    m = provider_stream_parse(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"a\\\"}\"}}]}}]}\n"
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"b\\\"}\"}}]}}]}\n"
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"\",\"arguments\":\"\"}}]},\"finish_reason\":\"tool_calls\"}]}\n", &st, err, sizeof err);
+    CHECK(m && cJSON_GetArraySize(jget(m, "tool_calls")) == 2);
+    CHECK_STR(jstr_at(m, "tool_calls.0.id"), "call_1"); CHECK_STR(jstr_at(m, "tool_calls.1.id"), "call_2");
+    CHECK_STR(jstr_at(m, "tool_calls.0.function.arguments.command"), "a"); CHECK_STR(jstr_at(m, "tool_calls.1.function.arguments.command"), "b");
+    cJSON_Delete(m);
+
+    /* two calls with their own indexes, their pieces interleaved */
+    m = provider_stream_parse(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"x\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\"\"}},"
+        "{\"index\":1,\"id\":\"y\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\"\"}}]}}]}\n"
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\":\\\"two\\\"}\"}},{\"index\":0,\"function\":{\"arguments\":\":\\\"one\\\"}\"}}]}}]}\n", &st, err, sizeof err);
+    CHECK(m && cJSON_GetArraySize(jget(m, "tool_calls")) == 2);
+    CHECK_STR(jstr_at(m, "tool_calls.0.function.arguments.command"), "one"); CHECK_STR(jstr_at(m, "tool_calls.1.function.arguments.command"), "two");
+    cJSON_Delete(m);
+
+    /* arguments that never became JSON stay text; a call with no name is not a call; thinking is not part of the reply; a cap is "length" */
+    m = provider_stream_parse(
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm\"}}]}\n"
+        "data: {\"choices\":[{\"delta\":{\"content\":\"cut\"}}]}\n"
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"z\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"comm\"}}]},\"finish_reason\":\"length\"}]}\n"
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"w\",\"function\":{\"arguments\":\"{}\"}}]}}]}\n", &st, err, sizeof err);
+    CHECK(m && cJSON_GetArraySize(jget(m, "tool_calls")) == 1);
+    CHECK_STR(jstr_at(m, "content"), "cut"); CHECK_STR(jstr_at(m, "tool_calls.0.function.arguments"), "{\"comm"); CHECK_STR(st.done_reason, "length");
+    cJSON_Delete(m);
+
+    /* errors: an event's, and a body that is no event stream at all (Gemini's is an array over several lines) */
+    m = provider_stream_parse("data: {\"error\":{\"message\":\"overloaded\",\"type\":\"server_error\"}}\n", &st, err, sizeof err);
+    CHECK(!m && !strcmp(err, "overloaded"));
+    m = provider_stream_parse("[{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Function call is missing a thought_signature\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}]\n", &st, err, sizeof err);
+    CHECK(!m && strstr(err, "thought_signature"));   /* the lines are kept, so that status_error can read them whole */
+    m = provider_stream_parse("", &st, err, sizeof err);
+    CHECK(m && !strcmp(jstr_at(m, "content"), "") && !jget(m, "tool_calls")); cJSON_Delete(m);
+    /* …and status_error() reads that body whole, array and all */
+    char said[512];
+    free(provider_parse_reply("google:gemini-4-neon", "[{\n  \"error\": {\"code\": 400, \"message\": \"bad thing\"}\n}]", 400, &st, said, sizeof said));
+    CHECK(strstr(said, "Google answered 400: bad thing"));
+}
+
 /* ---------- what a request body must satisfy: valid UTF-8, every call answered ---------- */
 static void test_wellformed(void) {
     /* tail_incomplete: a chunk that ends inside an escape sequence or a UTF-8 character */
@@ -3394,7 +3472,7 @@ int main(void) {
         { "text_tool_calls", test_text_tool_calls }, { "tools", test_tools }, { "write preview", test_write_preview }, { "fold head", test_fold_head }, { "scrollback spill", test_sb_spill }, { "modes", test_modes },
         { "close button", test_close_x }, { "queue", test_queue }, { "skills", test_skills }, { "files", test_files }, { "http", test_http },
         { "web", test_web }, { "model_info", test_model_info }, { "transcript", test_transcript },
-        { "config merge", test_config_merge }, { "effort", test_effort }, { "suggest", test_suggest }, { "advisor", test_advisor }, { "provider", test_provider }, { "hosts", test_hosts }, { "base64", test_base64 }, { "gzip round trip", test_gzip_round_trip }, { "gzip verdicts", test_gzip_judge }, { "gzip setting", test_gzip_setting }, { "orchestrate", test_orchestrate }, { "workflow", test_workflow }, { "goal", test_goal }, { "agent log", test_agent_log }, { "strip", test_strip }, { "paste", test_paste }, { "paste more", test_paste_more }, { "wellformed", test_wellformed }, { "copy key", test_copy_key }, { "notcurses pure", test_nc_pure }, { "word wrap", test_wrap }, { "menu rows", test_menu_rows }, { "themes", test_theme }, { "title", test_title }, { "worktree", test_worktree },
+        { "config merge", test_config_merge }, { "effort", test_effort }, { "suggest", test_suggest }, { "advisor", test_advisor }, { "provider", test_provider }, { "cc stream", test_cc_stream }, { "hosts", test_hosts }, { "base64", test_base64 }, { "gzip round trip", test_gzip_round_trip }, { "gzip verdicts", test_gzip_judge }, { "gzip setting", test_gzip_setting }, { "orchestrate", test_orchestrate }, { "workflow", test_workflow }, { "goal", test_goal }, { "agent log", test_agent_log }, { "strip", test_strip }, { "paste", test_paste }, { "paste more", test_paste_more }, { "wellformed", test_wellformed }, { "copy key", test_copy_key }, { "notcurses pure", test_nc_pure }, { "word wrap", test_wrap }, { "menu rows", test_menu_rows }, { "themes", test_theme }, { "title", test_title }, { "worktree", test_worktree },
     };
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
         int before = g_fail;
