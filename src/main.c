@@ -47,7 +47,7 @@ static int    g_fail_rounds = 0;                 /* rounds of tool calls in a ro
 /* The commands, each with the line the suggestions under the input field show for it. */
 static const struct { const char *name, *desc; } SLASH_CMDS[] = {
     { "/help", "commands, keys and input tricks" },
-    { "/model", "pick a model from a menu, anthropic:NAME, or add HOST URL [KEY_ENV] / remove HOST" },
+    { "/model", "pick a model from a menu, anthropic:NAME, tier flex|standard|priority, or add HOST URL [KEY_ENV] / remove HOST" },
     { "/models", "list the models ollama has" },
     { "/clear", "start a new conversation" },
     { "/compact", "summarise the conversation to free context" },
@@ -141,6 +141,7 @@ static const struct { const char *after, *opts; } SLASH_ARGS[] = {
     { "/system", "clear:remove the extra instructions" },
     { "/keepalive", "default:the server's own|30m:half an hour|-1:forever|0:unload right away" },
     { "/ctx", "max:the largest the model takes|default:back to the default size" },
+    { "/model tier", "flex:half price, may queue under load (Google's default)|standard:regular price and latency|priority:fastest, costs more" },
     { "/resume", "all:sessions of every directory, not only this one" },
 };
 
@@ -5882,7 +5883,8 @@ static void cmd_help(void) {
     printf(C_BOLD "Commands\n" C_RESET
            "  /help                 this help\n"
            "  /model [name]         the model that does the work: a local one, or anthropic:MODEL / claude:MODEL (ANTHROPIC_API_KEY);\n"
-           "                        the name completes as you type; no argument opens the local-model menu (saved as the default)\n"
+           "                        the name completes as you type; no argument opens the local-model menu (saved as the default);\n"
+           "                        /model tier [flex|standard|priority] sets Google's service tier (saved as service_tier.google)\n"
            "  /models               list models available in ollama\n"
            "  /clear                start a new conversation\n"
            "  /compact              summarise the conversation to free context\n"
@@ -6056,9 +6058,63 @@ static void cmd_gzip(const char *arg) {
     printf(C_DIM "  /gzip — the list · /gzip probe NAME [MODEL] · /gzip NAME on|off" C_RESET "\n");
 }
 
-/* `/model add ...` and `/model remove ...`: a word, so a model named "add" would still be `/model add:tag` */
+/* `/model add ...`, `/model remove ...`, and `/model tier ...`: a word, so a model named "add" or "tier" would still be `/model tier:tag` */
 static bool host_command(const char *arg) {
     return (!strncmp(arg, "add", 3) && (!arg[3] || arg[3] == ' ')) || (!strncmp(arg, "remove", 6) && (!arg[6] || arg[6] == ' '));
+}
+static bool tier_command(const char *arg) {
+    return !strncmp(arg, "tier", 4) && (!arg[4] || arg[4] == ' ');
+}
+
+static void tier_apply(const char *tier) {
+    service_tier_set("google", tier);
+    provider_tier_reset();
+    config_save();
+    printf(C_GREEN "✓ service tier: %s" C_RESET C_DIM " (google)" C_RESET "\n", tier);
+    const provider_def *pv = g_cfg.model && *g_cfg.model ? provider_find(g_cfg.model, NULL) : NULL;
+    if (!pv || strcmp(pv->name, "google"))
+        printf(C_DIM "  applies to google: models; the model in use is %s" C_RESET "\n",
+               g_cfg.model && *g_cfg.model ? g_cfg.model : "(none)");
+}
+
+static void cmd_model_tier(const char *v) {
+    while (*v == ' ') v++;
+    char buf[64];
+    snprintf(buf, sizeof buf, "%s", v);
+    size_t len = strlen(buf);
+    while (len && buf[len - 1] == ' ') buf[--len] = 0;
+    static const struct { const char *name, *desc; } TIERS[] = {
+        { "flex",     "half price, may queue under load (Google's default)" },
+        { "standard", "regular price and latency" },
+        { "priority", "fastest, costs more" },
+    };
+    enum { N_TIERS = sizeof TIERS / sizeof TIERS[0] };
+    const char *saved = service_tier_saved("google");
+    const char *cur = saved ? saved : "flex";
+    if (buf[0]) {
+        if (!service_tier_ok(buf)) { printf("usage: /model tier [flex|standard|priority]\n"); return; }
+        tier_apply(buf);
+        return;
+    }
+    if (!g_cfg.interactive || g_while_busy) {
+        printf("service tier (google): " C_BOLD "%s" C_RESET "%s\n", cur, saved ? "" : C_DIM " (default)" C_RESET);
+        for (int i = 0; i < N_TIERS; i++)
+            printf(C_DIM "  %-8s %s" C_RESET "\n", TIERS[i].name, TIERS[i].desc);
+        return;
+    }
+    const char *items[N_TIERS], *descs[N_TIERS];
+    char dbuf[N_TIERS][160];
+    int cur_idx = 0;
+    for (int i = 0; i < N_TIERS; i++) {
+        items[i] = TIERS[i].name;
+        bool is_cur = !strcmp(TIERS[i].name, cur);
+        if (is_cur) cur_idx = i;
+        snprintf(dbuf[i], sizeof dbuf[i], "%s%s", TIERS[i].desc, is_cur ? " · current" : "");
+        descs[i] = dbuf[i];
+    }
+    int r = term_select("Google service tier", items, descs, N_TIERS, cur_idx);
+    if (r < 0) printf(C_DIM "service tier unchanged: %s" C_RESET "\n", cur);
+    else tier_apply(items[r]);
 }
 
 /* /model add HOST URL [KEY_ENV] and /model remove HOST. A host is an OpenAI-compatible API (Chat Completions at
@@ -6344,8 +6400,13 @@ static void cmd_subagent(const char *arg) {
 static void cmd_status(void) {
     printf(C_BOLD "model      " C_RESET "%s%s\n", g_cfg.model, g_model_tools ? "" : C_DIM " (no tool support)" C_RESET);
     if (model_hosted()) {
-        const provider_def *pv = provider_find(g_cfg.model, NULL);
+        const char *mid = NULL;
+        const provider_def *pv = provider_find(g_cfg.model, &mid);
         printf(C_BOLD "api        " C_RESET "%s\n", pv ? provider_base_url(pv) : "");
+        if (pv && !strcmp(pv->name, "google")) {
+            const char *t = provider_service_tier(pv, mid);
+            printf(C_BOLD "tier       " C_RESET "%s\n", t ? t : "standard");
+        }
     } else printf(C_BOLD "host       " C_RESET "%s\n", g_cfg.host);
     printf(C_BOLD "cwd        " C_RESET "%s\n", g_cwd);
     printf(C_BOLD "messages   " C_RESET "%d\n", cJSON_GetArraySize(g_messages));
@@ -6600,6 +6661,7 @@ static int handle_slash(char *line) {
     else if (!strcmp(cmd, "/model")) {
         if (!arg) cmd_model_picker();
         else if (host_command(arg)) cmd_model_host(arg);
+        else if (tier_command(arg)) cmd_model_tier(arg + 4);
         else {
             char *prev = g_cfg.model;
             g_cfg.model = xstrdup(arg);
@@ -6814,6 +6876,7 @@ static bool slash_runs_while_busy(const char *cmd, const char *arg) {
     /* the bare forms report; with an argument /think, /effort and /advisor window wait (slash_waits_for_next) */
     if (!strcmp(cmd, "/think")) return !arg || !strcmp(arg, "show") || !strcmp(arg, "hide");
     if (!strcmp(cmd, "/effort")) return !arg || effort_is_parallel(arg);
+    if (!strcmp(cmd, "/model") && arg && tier_command(arg)) return true;
     if (!strcmp(cmd, "/subagent")) return !arg;   /* with a model: asked of its server, so it waits for the turn to end (like /model) */
     /* /ui theme NAME only sets the palette and repaints, which a resize does mid-turn too; the bare form opens a
      * picker, and /ui ansi|notcurses restart the program: none of those while busy */
@@ -7419,7 +7482,11 @@ static int suggest(const char *buf, size_t cur, size_t *from, term_sug **items) 
         break;
     }
     if (!strcmp(before, "/advisor")) suggest_advisor(word, items, &n, false);
-    else if (!strcmp(before, "/model") || !strcmp(before, "/subagent")) suggest_advisor(word, items, &n, true);
+    else if (!strcmp(before, "/model")) {
+        if (!strncmp("tier", word, wl)) sug_add(items, &n, "tier", "Google's service tier: flex, standard, priority", false);
+        suggest_advisor(word, items, &n, true);
+    }
+    else if (!strcmp(before, "/subagent")) suggest_advisor(word, items, &n, true);
     free(before); free(word);
     return n;
 }
