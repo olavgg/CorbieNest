@@ -306,7 +306,7 @@ static int g_pending_ctx = -1;
 /* /advisor guidance given while a request is in flight: the guidance is in the system prompt, so the
  * change waits for the next request like the window does (see g_pending_ctx) */
 static int g_pending_guidance = -1;
-/* settings given while busy that change the prompt or the tool list (/think, /effort, /mode, /advisor window):
+/* settings given while busy that change the prompt or the tool list (/think, /effort, /mode, /advisor window, /advisor effort LEVEL before the advisor's levels are read):
  * the lines are run, in the order typed, when the next request starts (run_slash_while_busy) */
 static char **g_pending_lines = NULL;
 static int g_pending_n = 0;
@@ -3948,7 +3948,7 @@ static void cmd_advisor(const char *arg) {
         const char *v = arg + 6; while (*v == ' ') v++;
         if (!g_cfg.advisor) { printf(C_DIM "no advisor is set — /advisor MODEL first" C_RESET "\n"); return; }
         if (g_while_busy && !(g_advisor_info_for && !strcmp(g_advisor_info_for, g_cfg.advisor))) {
-            printf(C_DIM "the advisor's levels are not read while the model works — set them when it is idle" C_RESET "\n"); return;
+            printf(C_DIM "the advisor's levels are not read while the model works — /advisor effort LEVEL is run when the next request starts" C_RESET "\n"); return;
         }
         if (!advisor_info()) {
             if (provider_find(g_cfg.advisor, NULL)) printf(C_RED "✗ %s" C_RESET "\n", g_advisor_err);
@@ -6705,7 +6705,15 @@ static bool slash_waits_for_next(const char *cmd, const char *arg) {
     if (!arg) return false;
     if (!strcmp(cmd, "/think")) return strcmp(arg, "show") && strcmp(arg, "hide");
     if (!strcmp(cmd, "/effort")) return !effort_is_parallel(arg);   /* the toggle only decides the next reply's batch: it runs now */
-    if (!strcmp(cmd, "/advisor")) return !strncmp(arg, "window", 6) && (arg[6] == ' ' || !arg[6]);
+    if (!strcmp(cmd, "/advisor")) {
+        if (!strncmp(arg, "window", 6) && (arg[6] == ' ' || !arg[6])) return true;
+        /* a level is checked against the advisor's own levels, which are asked of its server (advisor_info) and cannot
+         * be while a request streams: given with those not read yet, it is run when the next request starts */
+        if (!strncmp(arg, "effort", 6) && arg[6] == ' ') {
+            const char *v = arg + 6; while (*v == ' ') v++;
+            return *v && g_cfg.advisor && !(g_advisor_info_for && !strcmp(g_advisor_info_for, g_cfg.advisor));
+        }
+    }
     return false;
 }
 
