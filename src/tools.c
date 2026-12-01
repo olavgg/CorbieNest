@@ -555,21 +555,21 @@ cJSON *tools_definitions(void) {
             p, (const char*[]){NULL}));
 
         p = cJSON_CreateObject();
-        prop(p, "query", "string", "Concept, natural-language terms, or symbol name (e.g. \"prompt cache invalidation\" or \"shrink_context\").");
+        prop(p, "query", "string", "Concept, natural-language terms, or symbol name (e.g. \"prompt cache invalidation\"). Skip this if you already know the exact symbol names — call code_symbol directly.");
         prop(p, "kind", "string", "Optional symbol kind filter: func, method, type, enum, macro, section.");
         prop(p, "path", "string", "Optional file or directory prefix to restrict results (e.g. \"src/\").");
         prop(p, "limit", "integer", "Maximum matches to return (default 10, max 30).");
         cJSON_AddItemToArray(arr, mk_tool("code_search",
-            "Search the indexed repository by meaning, identifier parts (camelCase/snake_case), and structure. Returns ranked symbols with file:line ranges, signatures, and callers/callees. Prefer this over broad grep when locating where a feature or concept lives.",
+            "Ranked structural search across indexed symbols, signatures, comments, and bodies; automatically inlines exact line-numbered source for short top hits (<=10 lines).",
             p, (const char*[]){"query", NULL}));
 
         p = cJSON_CreateObject();
-        prop(p, "name", "string", "Symbol name (or Parent.name / Parent::name), or a comma-separated list of up to 6 names to fetch a call chain in one call.");
+        prop(p, "name", "string", "Symbol name (or Parent.name / Parent::name), or a comma-separated list of up to 10 names to fetch an entire call chain in one call.");
         prop(p, "file", "string", "Optional file path substring to disambiguate duplicate symbol names.");
-        prop(p, "include_body", "boolean", "Include the exact line-numbered source slice of each symbol (default true, identical to read_file — do not re-read the same function with read_file).");
-        prop(p, "include_refs", "boolean", "Include deduplicated callers and callees with file:line locations (default true).");
+        prop(p, "include_body", "boolean", "Include exact line-numbered source slice of each symbol (default true, identical to read_file — do not re-read the same function with read_file).");
+        prop(p, "include_refs", "boolean", "Include exact call-site lines for callers and same-language function callees (default true).");
         cJSON_AddItemToArray(arr, mk_tool("code_symbol",
-            "Inspect one or more symbols (comma-separated, up to 6) in one call: returns exact line-numbered source bodies plus callers and callees without reading whole files.",
+            "Inspect one or more symbols (comma-separated, up to 10) in one call: returns exact line-numbered source bodies plus call-site lines and callees without reading whole files.",
             p, (const char*[]){"name", NULL}));
     }
 

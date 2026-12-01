@@ -3813,18 +3813,19 @@ static void test_repo_index(void) {
         CHECK(strstr(out.data, "imports: core.h") && strstr(out.data, "handleRequest") && strstr(out.data, "dispatchTurn"));
         sb_free(&out);
 
-        /* Semantic / identifier-split BM25 search */
+        /* Semantic / identifier-split BM25 search (auto-inlines short <=10-line bodies for top hits) */
         sb_init(&out);
         repo_index_search(idx, "prompt cache thinking signature", NULL, NULL, 5, &out);
         CHECK(strstr(out.data, "1. guardThinkingCache"));
         CHECK(strstr(out.data, "callers:") && strstr(out.data, "handleRequest"));
+        CHECK(strstr(out.data, "     2| int guardThinkingCache(int version) {"));
         sb_free(&out);
 
-        /* Symbol inspection: body slice (read_file format) + callers + references */
+        /* Symbol inspection: body slice (read_file format) + callers with exact call-site lines */
         sb_init(&out);
         repo_index_symbol(idx, "guardThinkingCache", NULL, true, true, &out);
         CHECK(strstr(out.data, "core.c:2-4"));
-        CHECK(strstr(out.data, "callers:") && strstr(out.data, "handleRequest") && strstr(out.data, "dispatchTurn"));
+        CHECK(strstr(out.data, "callers:") && strstr(out.data, "handleRequest (app.c:3)") && strstr(out.data, "dispatchTurn (app.c:6)"));
         CHECK(strstr(out.data, "     2| int guardThinkingCache(int version) {"));
         CHECK(strstr(out.data, "     4| }"));
         sb_free(&out);
@@ -3881,6 +3882,27 @@ static void test_repo_index(void) {
         sb_init(&out);
         CHECK(tools_execute("code_symbol", args, &out) == TOOL_OK && strstr(out.data, "guardThinkingCache [func]") && strstr(out.data, "handleRequest [func]"));
         sb_free(&out); cJSON_Delete(args);
+
+        /* One-line .c definition beats .h prototype, and cross-language .py symbols do not pollute C callees */
+        snprintf(p, sizeof p, "%s/core.h", dir);
+        const char *hdr = "void resetTier(void);\n#define COLOR_RED 1\n";
+        CHECK(write_whole_file(p, hdr, strlen(hdr)) == 0);
+        snprintf(p, sizeof p, "%s/tier.c", dir);
+        const char *tierc =
+            "#include \"core.h\"\n"
+            "void resetTier(void) { int info = COLOR_RED; (void)info; }\n"
+            "void useTier(void) { resetTier(); }\n";
+        CHECK(write_whole_file(p, tierc, strlen(tierc)) == 0);
+        snprintf(p, sizeof p, "%s/helper.py", dir);
+        const char *py = "def info():\n    return 1\n";
+        CHECK(write_whole_file(p, py, strlen(py)) == 0);
+        repo_index_refresh(idx, true);
+        sb_init(&out);
+        repo_index_symbol(idx, "resetTier", NULL, false, true, &out);
+        CHECK(strstr(out.data, "tier.c:2-2") && !strstr(out.data, "core.h:1-1"));
+        CHECK(strstr(out.data, "useTier (tier.c:3)"));
+        CHECK(!strstr(out.data, "helper.py") && !strstr(out.data, "COLOR_RED"));
+        sb_free(&out);
 
         g_cfg.index = false;
         defs = tools_definitions();

@@ -183,27 +183,48 @@ def prepare_workdir(repo_dir, strip_agents_md):
 
 
 def read_session_details(cfg_home, session_id):
-    """Extract cache_read/cache_write and tool-call histogram from the saved session JSON."""
+    """Extract cache_read/cache_write, tool-call histogram, and per-turn tool trace from the saved session JSON."""
     if not session_id:
-        return 0, 0, {}
+        return 0, 0, {}, []
     path = os.path.join(cfg_home, "corbienest", "sessions", f"{session_id}.json")
     if not os.path.isfile(path):
-        return 0, 0, {}
+        return 0, 0, {}, []
     try:
         data = json.load(open(path, encoding="utf-8"))
     except Exception:
-        return 0, 0, {}
+        return 0, 0, {}, []
     cr = sum(int(u.get("cr", 0)) for u in (data.get("usage") or []))
     cw = sum(int(u.get("cw", 0)) for u in (data.get("usage") or []))
     if cr == 0:
         cr = int(data.get("cache_read", 0))
     tools = collections.Counter()
+    trace = []
     for m in data.get("messages") or []:
-        for tc in m.get("tool_calls") or []:
-            fn = (tc.get("function") or {}).get("name")
-            if fn:
-                tools[fn] += 1
-    return cr, cw, dict(tools)
+        tcs = m.get("tool_calls") or []
+        if not tcs:
+            continue
+        turn_calls = []
+        for tc in tcs:
+            f = tc.get("function") or {}
+            fn = f.get("name")
+            if not fn:
+                continue
+            tools[fn] += 1
+            raw_args = f.get("arguments")
+            if isinstance(raw_args, str):
+                try:
+                    raw_args = json.loads(raw_args)
+                except Exception:
+                    raw_args = {}
+            a = raw_args if isinstance(raw_args, dict) else {}
+            brief = a.get("name") or a.get("query") or a.get("pattern") or a.get("path") or a.get("command") or ""
+            brief = str(brief).replace("\n", " ")
+            if len(brief) > 48:
+                brief = brief[:45] + "..."
+            turn_calls.append(f"{fn}({brief})" if brief else f"{fn}()")
+        if turn_calls:
+            trace.append(turn_calls)
+    return cr, cw, dict(tools), trace
 
 
 def run_one(bin_path, workdir, model, effort, prompt, expect, extra_args, timeout_s):
@@ -248,7 +269,7 @@ def run_one(bin_path, workdir, model, effort, prompt, expect, extra_args, timeou
             }
         # Last JSON line on stdout
         j = json.loads(out.splitlines()[-1])
-        cr, cw, tool_hist = read_session_details(cfg, j.get("session_id", ""))
+        cr, cw, tool_hist, trace = read_session_details(cfg, j.get("session_id", ""))
         prompt_tok = int(j.get("prompt_tokens", 0))
         eval_tok = int(j.get("eval_tokens", 0))
         uncached = max(0, prompt_tok - cr - cw)
@@ -267,6 +288,7 @@ def run_one(bin_path, workdir, model, effort, prompt, expect, extra_args, timeou
             "model_calls": int(j.get("model_calls", 0)),
             "tool_calls": int(j.get("tool_calls", 0)),
             "tools": tool_hist,
+            "trace": trace,
             "duration_s": round(dt, 2),
             "hits": hits,
             "expect_n": len(expect),
@@ -309,6 +331,7 @@ def main():
     ap.add_argument("--prompt", action="append", default=[], help="Ad-hoc prompt to benchmark against --repo (repeatable)")
     ap.add_argument("--expect", default="", help="Comma-separated expected symbols for --prompt accuracy check (optional)")
     ap.add_argument("--generic", action="store_true", help="Use repo-agnostic tasks even when targeting CorbieNest")
+    ap.add_argument("--trace", action="store_true", help="Print per-turn tool calls for each arm")
     ap.add_argument("--timeout", type=int, default=300, help="Per-run timeout in seconds (default: 300)")
     ap.add_argument("--json", dest="json_out", default="", help="Optional path to save full JSON results")
     args = ap.parse_args()
@@ -390,6 +413,9 @@ def main():
                     f"out={r['eval_tokens']:>5,} calls={r['model_calls']:>2} tools={r['tool_calls']:>2} "
                     f"acc={fmt_acc(r['hits'], r['expect_n']):>4} {r['duration_s']:>5.1f}s  [{fmt_tools(r['tools'])}]"
                 )
+                if args.trace and r.get("trace"):
+                    for ti, tcalls in enumerate(r["trace"], 1):
+                        print(f"            T{ti}: {', '.join(tcalls)}")
             base = row["arms"].get("no-index", {})
             idxr = row["arms"].get("indexed", {})
             if not base.get("error") and not idxr.get("error"):

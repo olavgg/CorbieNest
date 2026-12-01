@@ -1701,12 +1701,14 @@ static char *build_system_prompt(void) {
             "- Say before you act: when a message needs tool calls, open with one or two sentences in text — the answer if you already know it, "
             "or what you are about to look at or do and why — and only then call the tools. A question is answered in words first; "
             "investigate afterwards only if the answer needs it. Do not go silent between tool calls: a short note when you change direction "
-            "or learn something that matters. Skip the opener for a trivial one-step request where the tool call says it all.\n"
-            "- Explore first: use list_dir / grep / read_file to understand relevant code before changing it.\n");
+            "or learn something that matters. Skip the opener for a trivial one-step request where the tool call says it all.\n");
         if (g_cfg.index) sb_puts(&b,
-            "- Navigate by structure first: use code_search to locate functions/concepts, then fetch up to 6 related symbols in one call with "
-            "code_symbol(name=\"fn1,fn2,fn3\") — it returns exact line-numbered source bodies plus callers/callees, so do NOT follow up with redundant read_file or grep on symbols you already fetched. "
-            "Use code_outline on unfamiliar files before read_file.\n");
+            "- Explore efficiently with the repository index (minimize turns): if you already know symbol names (from project docs or the prompt), "
+            "skip code_search/grep and call code_symbol(name=\"fn1,fn2,...\") directly (up to 10 names in one call) to get exact line-numbered bodies and call-site lines in a single turn. "
+            "For unfamiliar areas, start with code_search (which already inlines short <=10-line bodies), then batch-fetch only the longer functions you need with code_symbol. "
+            "Do NOT re-read or re-grep functions already returned by code_search/code_symbol, and stop exploring once you have the exact lines needed to answer.\n");
+        else sb_puts(&b,
+            "- Explore first: use list_dir / grep / read_file to understand relevant code before changing it.\n");
         sb_puts(&b,
             "- Batch independent calls: when you need several reads, searches or fetches that do not depend on each other's results, request them all in one reply rather than one per turn.\n"
             "- Always read a file before editing it. Use edit_file for targeted changes (old_string must match exactly); "
@@ -1788,11 +1790,18 @@ static char *build_system_prompt(void) {
             "The user has put you in plan mode. Explore the codebase with %sread_file, list_dir, grep and read-only shell commands, "
             "then present a concrete implementation plan or answer as text: which files to change and how, the order of steps, and any risks or open questions. "
             "Do NOT modify files in this mode — write_file and edit_file are unavailable. When the plan is approved the user will switch modes and ask you to implement it.\n",
-            g_cfg.index ? "code_search, code_symbol (batch comma-separated names to get exact source bodies + callers/callees in one turn), code_outline, " : "");
+            g_cfg.index ? "code_symbol (batch up to 10 comma-separated names directly whenever you know symbol names), code_search (for unfamiliar areas; inlines short bodies), code_outline, " : "");
     if (g_model_tools && !g_cfg.no_tools) { char *sk = skills_prompt_section(); if (sk) { sb_puts(&b, sk); free(sk); } char *ag = agents_prompt_section(); if (ag) { sb_puts(&b, ag); free(ag); } }
     if (g_cfg.system_prompt && *g_cfg.system_prompt) sb_printf(&b, "\n# Additional instructions from the user\n%s\n", g_cfg.system_prompt);
     if (g_project_instructions) sb_puts(&b, g_project_instructions);
-    if (g_cfg.index && g_cfg.index_map && g_repo_map) sb_printf(&b, "\n\n# Repository map (auto-indexed)\n%s", g_repo_map);
+    if (g_cfg.index && g_cfg.index_map && g_repo_map) {
+        /* When large project docs (e.g. a comprehensive AGENTS.md >= 16 KB) already describe the layout,
+         * skip repeating the 2 KB auto-generated map every turn to avoid prompt bloat. */
+        if (g_project_instructions && strlen(g_project_instructions) >= 16384)
+            sb_puts(&b, "\n\n# Repository index\nActive: call code_symbol(name=\"fn1,fn2,...\") directly for known symbols (exact bodies + call-site lines), or code_search for unfamiliar areas.\n");
+        else
+            sb_printf(&b, "\n\n# Repository map (auto-indexed)\n%s", g_repo_map);
+    }
     if (g_memory) sb_printf(&b, "\n\n# Project memory (from " MEMORY_PATH ")\n"
         "Facts remembered from earlier sessions. Verify anything that names a file, function or flag before relying on it. "
         "You may edit this file with edit_file when the user asks you to remember or forget something; it is also refreshed automatically after each request.\n\n%s", g_memory);
