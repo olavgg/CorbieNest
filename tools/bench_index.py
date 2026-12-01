@@ -10,7 +10,7 @@ Examples:
     python3 tools/bench_index.py --model qwen3.8:latest --effort medium --trace
 
     # Run with Antigravity CLI (agy) and model hydrogen (toggles the codeindex plugin)
-    python3 tools/bench_index.py --agent agy --model hydrogen --effort medium --trace
+    python3 tools/bench_index.py --agent agy --model hydrogen --trace
 
     # Run against ANY external repository using the same unbiased generic suite
     python3 tools/bench_index.py --repo /path/to/other-repo --model qwen3.8:latest --effort medium
@@ -686,7 +686,7 @@ def main():
     ap.add_argument("--agy-data-dir", default="", help="Optional Antigravity data dir (containing brain/<id>/.../transcript.jsonl) for extra tool traces")
     ap.add_argument("--repo", default=".", help="Target repository directory to benchmark against (default: .)")
     ap.add_argument("--model", default="", help="Model to benchmark (default: anthropic:claude-haiku-5 for corbie, hydrogen for agy)")
-    ap.add_argument("--effort", default="low", help="Reasoning effort level (default: low; pass '' to omit)")
+    ap.add_argument("--effort", default=None, help="Reasoning effort level (default: low for corbie, omitted for agy; pass '' to omit)")
     ap.add_argument("--embed", default="", help="Optional Phase 2 embedding model to add a 3rd hybrid arm (corbie only)")
     ap.add_argument("--no-agents-md", action="store_true", help="Benchmark in a clean copy without AGENTS.md / CLAUDE.md / DOCUMENTATION.md")
     ap.add_argument("--suite", choices=("generic", "corbienest", "all"), default="generic",
@@ -704,6 +704,8 @@ def main():
 
     if not args.model:
         args.model = "hydrogen" if args.agent == "agy" else "anthropic:claude-haiku-5"
+    if args.effort is None:
+        args.effort = "" if args.agent == "agy" else "low"
 
     bin_path = os.path.abspath(args.bin)
     agy_bin = args.agy_bin
