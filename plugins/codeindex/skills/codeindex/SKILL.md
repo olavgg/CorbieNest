@@ -1,0 +1,35 @@
+---
+name: codeindex
+description: >-
+  Use this skill when navigating large or unfamiliar repositories with the codeindex
+  MCP tools or CLI (code_map, code_outline, code_search, code_symbol), tracing cross-file
+  call chains, or inspecting and refreshing the local repository index cache.
+---
+
+# `codeindex` Repository Navigation Workflow
+
+`codeindex` indexes source files (C/C++, Python, JS/TS, Rust, Go, Java/C#/Kotlin/Swift, Shell, Makefile, Markdown), builds a same-language call/reference graph with PageRank centrality, and serves incremental queries over MCP or CLI.
+
+## Choosing the right tool
+
+1. **Orient in an unfamiliar repo or folder**: call `code_map(subpath="...", budget=2000)` once to see the highest-centrality files and symbols.
+2. **Locate a concept or unknown symbol**: call `code_search(query="...", path="src/", limit=10)`. Short bodies (`<= 8` lines) for the top 3 hits are inlined automatically; tests, docs, and `.h` forward declarations are demoted unless requested.
+3. **Trace a call chain or inspect known symbols**: batch up to 10 comma-separated names into one `code_symbol(name="fn1,fn2,fn3")` call.
+   - Output is capped at 14 KB total (100 lines / 6 KB per symbol) so large batches never flood context.
+   - `callers:` reports exact call-site line numbers (`caller (file:line)`); test callers are folded into `(N in tests)`.
+   - `callees:` lists same-language functions/methods only.
+   - Pass `include_body=false` when you only need the call graph.
+4. **Inspect one large file's structure**: call `code_outline(path="path/to/file")` before reading arbitrary line ranges.
+5. **Subdirectory or workspace roots**: `codeindex mcp` is strictly local, offline, read-only, and confined to its configured `--root` (default: current working directory). Pass `root` only for a subdirectory inside that workspace (unless launched with `--allow-any-root`).
+
+## CLI & cache diagnostics
+
+If the MCP server is unavailable or you need index stats/cache maintenance:
+
+```sh
+codeindex stats                 # files, symbols, edges, terms, build time, cache path
+codeindex refresh --force       # force full re-scan of the current repository
+codeindex clear-cache           # delete cached .idx / .emb files for this repo
+codeindex search "query"        # direct CLI search
+codeindex symbol "fn1,fn2"      # direct CLI batched symbol lookup
+```

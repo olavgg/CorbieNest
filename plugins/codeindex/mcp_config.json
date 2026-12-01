@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "codeindex": {
+      "command": "codeindex",
+      "args": ["mcp"]
+    }
+  }
+}

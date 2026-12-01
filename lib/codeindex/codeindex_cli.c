@@ -38,7 +38,7 @@ static void usage(FILE *f) {
         "  stats                                                Print index statistics and cache path\n"
         "  refresh [--force]                                    Refresh index cache on disk\n"
         "  clear-cache                                          Delete cached index files for --root\n"
-        "  mcp                                                  Run JSON-RPC 2.0 MCP server over stdio\n",
+        "  mcp [--allow-any-root]                               Run JSON-RPC 2.0 MCP server over stdio (confined to --root by default)\n",
         CODEINDEX_VERSION);
 }
 
@@ -158,16 +158,33 @@ static void mcp_send_error(const cJSON *id, int code, const char *message) {
 }
 
 typedef struct {
-    const char *default_root;
+    char        base_root[PATH_MAX];
     const char *cache_dir;
+    bool        allow_any_root;
     codeindex  *idx;
     char        open_root[PATH_MAX];
 } mcp_state;
 
-static codeindex *mcp_get_index(mcp_state *st, const char *req_root) {
-    const char *want = (req_root && *req_root) ? req_root : st->default_root;
+static bool path_within_base(const char *path, const char *base) {
+    if (!path || !base || !*base) return false;
+    size_t bl = strlen(base);
+    if (bl == 1 && base[0] == '/') return path[0] == '/';
+    if (strncmp(path, base, bl) != 0) return false;
+    return path[bl] == 0 || path[bl] == '/';
+}
+
+static codeindex *mcp_get_index(mcp_state *st, const char *req_root, char *err, size_t err_n) {
+    const char *want = (req_root && *req_root) ? req_root : st->base_root;
     char *abs = realpath(want && *want ? want : ".", NULL);
-    if (!abs) return NULL;
+    if (!abs) {
+        snprintf(err, err_n, "error: could not resolve repository root");
+        return NULL;
+    }
+    if (!st->allow_any_root && !path_within_base(abs, st->base_root)) {
+        snprintf(err, err_n, "error: requested root is outside the allowed workspace (%s)", st->base_root);
+        free(abs);
+        return NULL;
+    }
     if (st->idx && strcmp(st->open_root, abs) == 0) {
         free(abs);
         codeindex_refresh(st->idx, false);
@@ -177,16 +194,20 @@ static codeindex *mcp_get_index(mcp_state *st, const char *req_root) {
     ci_options opts = { .cache_dir = st->cache_dir };
     st->idx = codeindex_open(abs, &opts);
     if (st->idx) snprintf(st->open_root, sizeof st->open_root, "%s", abs);
-    else st->open_root[0] = 0;
+    else { st->open_root[0] = 0; snprintf(err, err_n, "error: could not open repository root"); }
     free(abs);
     return st->idx;
 }
 
-static int run_mcp(const char *root, const char *cache_dir) {
+static int run_mcp(const char *root, const char *cache_dir, bool allow_any_root) {
     mcp_state st;
     memset(&st, 0, sizeof st);
-    st.default_root = root;
+    char *abs_base = realpath(root && *root ? root : ".", NULL);
+    if (!abs_base) { fprintf(stderr, "codeindex mcp: cannot resolve root '%s'\n", root ? root : "."); return 1; }
+    snprintf(st.base_root, sizeof st.base_root, "%s", abs_base);
+    free(abs_base);
     st.cache_dir = cache_dir;
+    st.allow_any_root = allow_any_root;
 
     char *line = NULL;
     size_t cap = 0;
@@ -232,11 +253,12 @@ static int run_mcp(const char *root, const char *cache_dir) {
         } else if (!strcmp(method, "tools/call")) {
             const char *tname = jstr(params, "name", "");
             const cJSON *args = params ? cJSON_GetObjectItemCaseSensitive(params, "arguments") : NULL;
-            codeindex *idx = mcp_get_index(&st, jstr(args, "root", NULL));
+            char ierr[256] = "error: could not open repository root";
+            codeindex *idx = mcp_get_index(&st, jstr(args, "root", NULL), ierr, sizeof ierr);
             char *text = NULL;
             bool is_err = false;
             if (!idx) {
-                text = strdup("error: could not open repository root");
+                text = strdup(ierr);
                 is_err = true;
             } else if (!strcmp(tname, "code_map")) {
                 int budget = jint(args, "budget", 2000);
@@ -297,16 +319,18 @@ int main(int argc, char **argv) {
     if (i >= argc) { usage(stderr); return 2; }
     const char *cmd = argv[i++];
 
-    /* Allow --root / --cache-dir after the subcommand too (common for MCP configs) */
+    /* Allow --root / --cache-dir / --allow-any-root after the subcommand too (common for MCP configs) */
     if (!strcmp(cmd, "mcp")) {
+        bool allow_any_root = false;
         while (i < argc) {
             if ((!strcmp(argv[i], "-r") || !strcmp(argv[i], "--root")) && i + 1 < argc) { root = argv[++i]; i++; continue; }
             if (!strcmp(argv[i], "--cache-dir") && i + 1 < argc) { cache_dir = argv[++i]; i++; continue; }
+            if (!strcmp(argv[i], "--allow-any-root")) { allow_any_root = true; i++; continue; }
             if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { usage(stdout); return 0; }
             fprintf(stderr, "codeindex mcp: unknown option '%s'\n", argv[i]);
             return 2;
         }
-        return run_mcp(root, cache_dir);
+        return run_mcp(root, cache_dir, allow_any_root);
     }
 
     if (!strcmp(cmd, "clear-cache")) {

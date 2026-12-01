@@ -46,7 +46,7 @@ To share one warm cache across multiple agents (e.g. Corbie Nest, Claude Code, A
 | `code_search` | BM25 + centrality search across symbols/comments/bodies (auto-inlines `<= 10`L bodies) |
 | `code_symbol` | Inspect up to 10 comma-separated symbols in one call (exact bodies + call-site lines + callees) |
 
-The index is opened lazily on the first tool call (so MCP `initialize` responds in <1 ms) and refreshed incrementally before each query. Every tool also accepts an optional `root` argument if you run one global server across multiple projects.
+The index is opened lazily on the first tool call (so MCP `initialize` responds in <1 ms) and refreshed incrementally before each query. By default, `codeindex mcp` is strictly local, offline, read-only, skips symlinks, respects `.gitignore`, and confines all `root` arguments to `--root` (default: cwd) to protect workspace boundaries (pass `--allow-any-root` only if you intentionally run one global server across unrelated directories).
 
 ### Claude Code
 
@@ -71,7 +71,21 @@ Or add it directly to your project's `.mcp.json` (or user Claude Code MCP config
 
 ### Antigravity
 
-Add `codeindex` to your Antigravity MCP configuration (`mcp_config.json`):
+A ready-to-use Antigravity plugin is shipped in [plugins/codeindex/](../plugins/codeindex/) (bundling `plugin.json`, `mcp_config.json`, `rules/AGENTS.md`, and `skills/codeindex/SKILL.md`):
+
+```sh
+# 1. Build and install the codeindex binary onto PATH
+make codeindex
+sudo make install-codeindex
+
+# 2. Install the Antigravity plugin (globally via CLI, or copy into a project's .agents/plugins/)
+agy plugin install ./plugins/codeindex
+# or per-project:
+mkdir -p /path/to/your-project/.agents/plugins
+cp -R plugins/codeindex /path/to/your-project/.agents/plugins/codeindex
+```
+
+Alternatively, if you prefer configuring only the MCP server without the plugin bundle, add `codeindex` to your Antigravity `mcp_config.json`:
 
 ```json
 {
@@ -101,13 +115,16 @@ codeindex outline src/provider.c
 
 Both **Antigravity** and **Claude Code** support **plugins** — installable bundles that package the `codeindex mcp` server **and** the steering rules below into a single directory (so you don't have to configure MCP and copy-paste rules separately):
 
-- **Antigravity plugin** (`plugins/codeindex/` inside your project's `.agents/plugins/` or global Antigravity `plugins/` directory):
+- **Antigravity plugin** (ready-to-use in [plugins/codeindex/](../plugins/codeindex/)):
   ```text
   plugins/codeindex/
-  ├── plugin.json       # {"name": "codeindex"}
-  ├── mcp_config.json   # {"mcpServers": {"codeindex": {"command": "/usr/local/bin/codeindex", "args": ["mcp"]}}}
-  └── rules/
-      └── AGENTS.md     # the steering rule snippet below
+  ├── plugin.json             # plugin manifest
+  ├── mcp_config.json         # launches `codeindex mcp` over stdio
+  ├── rules/
+  │   └── AGENTS.md           # token-efficient steering rules
+  └── skills/
+      └── codeindex/
+          └── SKILL.md        # on-demand navigation & CLI runbook
   ```
 - **Claude Code plugin** (`.claude-plugin/plugin.json` + `.mcp.json` + `skills/codeindex/SKILL.md`):
   - Installable via `claude plugin install`, and Antigravity's `agy plugin install` can also import Claude Code plugin bundles directly.
