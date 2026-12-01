@@ -498,6 +498,7 @@ void config_load(void) {
         else if (!strcmp(k, "web")) g_cfg.web = atoi(v) != 0;
         else if (!strcmp(k, "index")) g_cfg.index = atoi(v) != 0;
         else if (!strcmp(k, "index_map")) g_cfg.index_map = atoi(v) != 0;
+        else if (!strcmp(k, "index_embed")) { free(g_cfg.index_embed); g_cfg.index_embed = *v ? xstrdup(v) : NULL; }
         else if (!strcmp(k, "sandbox")) g_cfg.sandbox = !strcmp(v, "bwrap") || atoi(v) != 0;
         else if (!strcmp(k, "search_url")) { free(g_cfg.search_url); g_cfg.search_url = *v ? xstrdup(v) : NULL; }
         else if (!strcmp(k, "max_iters")) { int n = atoi(v); if (n > 0) g_cfg.max_iters = n; }
@@ -582,6 +583,7 @@ static void config_text(sbuf *bp) {
     sb_printf(&b, "web=%d\n", g_cfg.web ? 1 : 0);
     sb_printf(&b, "index=%d\n", g_cfg.index ? 1 : 0);
     sb_printf(&b, "index_map=%d\n", g_cfg.index_map ? 1 : 0);
+    if (g_cfg.index_embed && *g_cfg.index_embed) sb_printf(&b, "index_embed=%s\n", g_cfg.index_embed);
     sb_printf(&b, "sandbox=%s\n", g_cfg.sandbox ? "bwrap" : "off");
     if (g_cfg.search_url) sb_printf(&b, "search_url=%s\n", g_cfg.search_url);
     sb_printf(&b, "memory_every=%d\n", g_cfg.memory_every);

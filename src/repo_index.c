@@ -19,6 +19,10 @@
 
 #define IDX_MAGIC           "CNIX"
 #define IDX_VERSION         1u
+#define IDX_EMB_MAGIC       "CNEB"
+#define IDX_EMB_VERSION     1u
+#define IDX_EMBED_BATCH     32
+#define IDX_QCACHE_MAX      16
 #define IDX_MAX_FILES       10000
 #define IDX_MAX_SYMS        100000
 #define IDX_MAX_FILE_BYTES  (1024u * 1024u)
@@ -90,9 +94,20 @@ typedef struct {
     int      n_posts, cap_posts;
 } bm25_term;
 
+typedef struct {
+    uint64_t hash;     /* portable content hash of symbol chunk */
+    int      slot;     /* index into embed_vecs (0..n_embed-1), -1 = empty */
+} emb_bucket;
+
+typedef struct {
+    char  *query;
+    float *vec;
+} qcache_entry;
+
 struct repo_index {
     char      *root;        /* realpath of workspace root */
     char       cache_path[1200];
+    char       embed_path[1200];
     idx_file  *files; int n_files, cap_files;
     /* derived structures (rebuilt whenever files change) */
     bool       derived_valid;
@@ -102,6 +117,15 @@ struct repo_index {
     bm25_term *terms; int n_terms, cap_terms; /* open-addressing hash table (cap_terms is power of 2) */
     int        n_edges;
     double     last_build_ms;
+    /* optional dense vector embeddings (Phase 2: content-hash keyed, L2-normalized) */
+    char       embed_model[128];
+    int        embed_dim;
+    float     *embed_vecs;                  /* contiguous n_embed * embed_dim floats */
+    uint64_t  *embed_hashes;                /* parallel chunk hashes for each vector slot */
+    int        n_embed, cap_embed;
+    emb_bucket *embed_map; int embed_map_cap; /* hash -> vector slot (power of 2) */
+    qcache_entry qcache[IDX_QCACHE_MAX];
+    int        qcache_next;
 };
 
 /* ---------- helpers ---------- */
@@ -1737,6 +1761,10 @@ static void cache_path_for(const char *root, char *out, size_t n) {
     uint64_t h = fnv64_str(root);
     snprintf(out, n, "%s/index/%016llx.idx", config_dir(), (unsigned long long)h);
 }
+static void embed_path_for(const char *root, char *out, size_t n) {
+    uint64_t h = fnv64_str(root);
+    snprintf(out, n, "%s/index/%016llx.emb", config_dir(), (unsigned long long)h);
+}
 
 static void w_u32(sbuf *b, uint32_t v) { sb_append(b, (const char *)&v, sizeof v); }
 static void w_i32(sbuf *b, int32_t v)  { sb_append(b, (const char *)&v, sizeof v); }
@@ -2040,6 +2068,321 @@ static void ensure_fresh(repo_index *idx) {
     if (any_dirty) repo_index_refresh(idx, false);
 }
 
+/* ---------- Phase 2: Optional Dense Vector Embeddings & Hybrid RRF ---------- */
+typedef struct { int id; float score; } ranked_item;
+static int cmp_ranked_desc(const void *a, const void *b) {
+    float sa = ((const ranked_item *)a)->score, sb = ((const ranked_item *)b)->score;
+    return sa > sb ? -1 : sa < sb ? 1 : (((const ranked_item *)a)->id - ((const ranked_item *)b)->id);
+}
+
+/* Pure Reciprocal Rank Fusion: merges two ranked id lists with 1 / (k_rrf + rank + 1). */
+int idx_rrf_merge(const int *bm25_ids, int n_bm25, const int *vec_ids, int n_vec, int k_rrf, int *out_ids, float *out_scores, int max_out) {
+    if (k_rrf <= 0) k_rrf = 60;
+    if (max_out <= 0) return 0;
+    int cap = n_bm25 + n_vec;
+    if (cap <= 0) return 0;
+    ranked_item *acc = xmalloc(sizeof(ranked_item) * (size_t)cap);
+    int na = 0;
+    for (int i = 0; i < n_bm25; i++) {
+        int id = bm25_ids[i];
+        float add = 1.0f / (float)(k_rrf + i + 1);
+        int found = -1;
+        for (int j = 0; j < na; j++) if (acc[j].id == id) { found = j; break; }
+        if (found >= 0) acc[found].score += add;
+        else acc[na++] = (ranked_item){ id, add };
+    }
+    for (int i = 0; i < n_vec; i++) {
+        int id = vec_ids[i];
+        float add = 1.0f / (float)(k_rrf + i + 1);
+        int found = -1;
+        for (int j = 0; j < na; j++) if (acc[j].id == id) { found = j; break; }
+        if (found >= 0) acc[found].score += add;
+        else acc[na++] = (ranked_item){ id, add };
+    }
+    qsort(acc, (size_t)na, sizeof(ranked_item), cmp_ranked_desc);
+    int n = na < max_out ? na : max_out;
+    for (int i = 0; i < n; i++) {
+        out_ids[i] = acc[i].id;
+        if (out_scores) out_scores[i] = acc[i].score;
+    }
+    free(acc);
+    return n;
+}
+
+static uint64_t sym_chunk_key(const idx_file *f, const idx_sym *s) {
+    uint64_t h = 14695981039346656037ULL;
+    const char *parts[5] = { f->rel, sym_kind_name(s->kind), s->parent ? s->parent : "", s->sig ? s->sig : "", s->doc ? s->doc : "" };
+    for (int i = 0; i < 5; i++) {
+        for (const unsigned char *p = (const unsigned char *)parts[i]; *p; p++) { h ^= *p; h *= 1099511628211ULL; }
+        h ^= 0xffu; h *= 1099511628211ULL;
+    }
+    h ^= s->body_hash; h *= 1099511628211ULL;
+    return h ? h : 1;
+}
+
+static void qcache_clear(repo_index *idx) {
+    for (int i = 0; i < IDX_QCACHE_MAX; i++) {
+        free(idx->qcache[i].query); idx->qcache[i].query = NULL;
+        free(idx->qcache[i].vec);   idx->qcache[i].vec = NULL;
+    }
+    idx->qcache_next = 0;
+}
+
+void repo_index_embed_clear(repo_index *idx) {
+    if (!idx) return;
+    free(idx->embed_vecs);   idx->embed_vecs = NULL;
+    free(idx->embed_hashes); idx->embed_hashes = NULL;
+    free(idx->embed_map);    idx->embed_map = NULL;
+    idx->n_embed = idx->cap_embed = idx->embed_map_cap = idx->embed_dim = 0;
+    idx->embed_model[0] = 0;
+    qcache_clear(idx);
+}
+
+static void emb_map_rebuild(repo_index *idx) {
+    free(idx->embed_map); idx->embed_map = NULL; idx->embed_map_cap = 0;
+    if (idx->n_embed <= 0) return;
+    int cap = 64;
+    while (cap < idx->n_embed * 2) cap *= 2;
+    idx->embed_map = xmalloc(sizeof(emb_bucket) * (size_t)cap);
+    for (int i = 0; i < cap; i++) { idx->embed_map[i].hash = 0; idx->embed_map[i].slot = -1; }
+    idx->embed_map_cap = cap;
+    size_t mask = (size_t)(cap - 1);
+    for (int i = 0; i < idx->n_embed; i++) {
+        uint64_t h = idx->embed_hashes[i];
+        size_t s = (size_t)(h & mask);
+        while (idx->embed_map[s].slot >= 0) s = (s + 1) & mask;
+        idx->embed_map[s] = (emb_bucket){ h, i };
+    }
+}
+
+static int emb_map_lookup(const repo_index *idx, uint64_t hash) {
+    if (!idx->embed_map || idx->embed_map_cap <= 0 || !hash) return -1;
+    size_t mask = (size_t)(idx->embed_map_cap - 1);
+    size_t s = (size_t)(hash & mask);
+    while (idx->embed_map[s].slot >= 0) {
+        if (idx->embed_map[s].hash == hash) return idx->embed_map[s].slot;
+        s = (s + 1) & mask;
+    }
+    return -1;
+}
+
+static void emb_add_vec(repo_index *idx, uint64_t hash, const float *vec) {
+    if (idx->n_embed == idx->cap_embed) {
+        idx->cap_embed = idx->cap_embed ? idx->cap_embed * 2 : 128;
+        idx->embed_hashes = xrealloc(idx->embed_hashes, sizeof(uint64_t) * (size_t)idx->cap_embed);
+        idx->embed_vecs = xrealloc(idx->embed_vecs, sizeof(float) * (size_t)idx->cap_embed * (size_t)idx->embed_dim);
+    }
+    int slot = idx->n_embed++;
+    idx->embed_hashes[slot] = hash;
+    memcpy(idx->embed_vecs + (size_t)slot * (size_t)idx->embed_dim, vec, sizeof(float) * (size_t)idx->embed_dim);
+}
+
+static bool emb_cache_load(repo_index *idx, const char *want_model) {
+    repo_index_embed_clear(idx);
+    if (!want_model || !*want_model) return false;
+    size_t len = 0;
+    char *d = read_whole_file(idx->embed_path, &len, 128u * 1024u * 1024u);
+    if (!d) return false;
+    size_t pos = 0;
+    uint32_t ver = 0, dim = 0, ne = 0;
+    char *mod = NULL;
+    if (len < 16 || memcmp(d, IDX_EMB_MAGIC, 4) != 0) { free(d); return false; }
+    pos = 4;
+    if (!r_u32(d, len, &pos, &ver) || ver != IDX_EMB_VERSION || !r_str(d, len, &pos, &mod, 256, false) ||
+        !r_u32(d, len, &pos, &dim) || dim == 0 || dim > 8192 || !r_u32(d, len, &pos, &ne) || ne > IDX_MAX_SYMS) {
+        free(mod); free(d); return false;
+    }
+    if (strcmp(mod, want_model) != 0) { free(mod); free(d); return false; }
+    size_t entry_bytes = sizeof(uint64_t) + sizeof(float) * (size_t)dim;
+    if (pos + (size_t)ne * entry_bytes > len) { free(mod); free(d); return false; }
+    snprintf(idx->embed_model, sizeof idx->embed_model, "%s", mod);
+    free(mod);
+    idx->embed_dim = (int)dim;
+    if (ne > 0) {
+        idx->cap_embed = (int)ne;
+        idx->embed_hashes = xmalloc(sizeof(uint64_t) * (size_t)ne);
+        idx->embed_vecs = xmalloc(sizeof(float) * (size_t)ne * (size_t)dim);
+        for (uint32_t i = 0; i < ne; i++) {
+            uint64_t h = 0;
+            if (!r_u64(d, len, &pos, &h) || !r_bytes(d, len, &pos, idx->embed_vecs + (size_t)i * (size_t)dim, sizeof(float) * (size_t)dim)) {
+                repo_index_embed_clear(idx); free(d); return false;
+            }
+            idx->embed_hashes[idx->n_embed++] = h;
+        }
+        emb_map_rebuild(idx);
+    }
+    free(d);
+    return true;
+}
+
+static void emb_cache_save(const repo_index *idx) {
+    if (!idx->embed_model[0] || idx->embed_dim <= 0) return;
+    char dir[1100]; snprintf(dir, sizeof dir, "%s/index", config_dir());
+    mkdir_p(dir);
+    sbuf b; sb_init(&b);
+    sb_append(&b, IDX_EMB_MAGIC, 4);
+    w_u32(&b, IDX_EMB_VERSION);
+    w_str(&b, idx->embed_model);
+    w_u32(&b, (uint32_t)idx->embed_dim);
+    w_u32(&b, (uint32_t)idx->n_embed);
+    for (int i = 0; i < idx->n_embed; i++) {
+        w_u64(&b, idx->embed_hashes[i]);
+        sb_append(&b, (const char *)(idx->embed_vecs + (size_t)i * (size_t)idx->embed_dim), sizeof(float) * (size_t)idx->embed_dim);
+    }
+    write_whole_file_atomic(idx->embed_path, b.data, b.len);
+    sb_free(&b);
+}
+
+static int embed_call(const char *model, const char *const *inputs, int n, float **vecs_out, int *dim_out, char *err, size_t err_n) {
+    if (provider_find(model, NULL)) return provider_embed(model, inputs, n, vecs_out, dim_out, err, err_n);
+    return ollama_embed(model, inputs, n, vecs_out, dim_out, err, err_n);
+}
+
+/* Build compact semantic text for a symbol (<= 700 bytes) for embedding. malloc'd. */
+static char *build_chunk_text(const char *root, const idx_file *f, const idx_sym *s) {
+    sbuf b; sb_init(&b);
+    sb_printf(&b, "%s | %s %s%s%s", f->rel, sym_kind_name(s->kind), s->parent ? s->parent : "", s->parent ? "." : "", s->sig ? s->sig : s->name);
+    if (s->doc) sb_printf(&b, "\n%s", s->doc);
+    char full[PATH_MAX]; snprintf(full, sizeof full, "%s/%s", root, f->rel);
+    size_t flen = 0;
+    char *d = read_whole_file(full, &flen, IDX_MAX_FILE_BYTES);
+    if (d) {
+        sb_putc(&b, '\n');
+        int ln = 0; size_t added = 0;
+        const char *p = d, *end = d + flen;
+        while (p < end && added < 420) {
+            const char *e = memchr(p, '\n', (size_t)(end - p));
+            size_t n = e ? (size_t)(e - p) : (size_t)(end - p);
+            ln++;
+            if (ln >= s->line_start && ln <= s->line_end) {
+                size_t take = n;
+                if (added + take > 420) take = utf8_cut(p, take, 420 - added);
+                sb_append(&b, p, take); sb_putc(&b, '\n');
+                added += take + 1;
+            }
+            if (ln > s->line_end || !e) break;
+            p = e + 1;
+        }
+        free(d);
+    }
+    char *r = sb_detach(&b);
+    if (!utf8_ok(r, strlen(r))) { char *fx = utf8_fix(r); free(r); r = fx; }
+    return r;
+}
+
+int repo_index_embed_sync(repo_index *idx, const char *model, int *embedded_new, int *reused, char *err, size_t err_n) {
+    if (embedded_new) *embedded_new = 0;
+    if (reused) *reused = 0;
+    if (err_n) err[0] = 0;
+    if (!idx || !model || !*model) { snprintf(err, err_n, "missing index or embedding model"); return -1; }
+    ensure_fresh(idx);
+
+    if (strcmp(idx->embed_model, model) != 0) emb_cache_load(idx, model);
+
+    /* Collect unique chunk keys across all live symbols, separating hits from misses */
+    int total = idx->n_globs;
+    if (total <= 0) {
+        repo_index_embed_clear(idx);
+        snprintf(idx->embed_model, sizeof idx->embed_model, "%s", model);
+        return 0;
+    }
+
+    int *miss_gids = xmalloc(sizeof(int) * (size_t)total);
+    uint64_t *miss_keys = xmalloc(sizeof(uint64_t) * (size_t)total);
+    uint64_t *live_keys = xmalloc(sizeof(uint64_t) * (size_t)total);
+    int n_miss = 0, n_hit = 0;
+
+    for (int gid = 0; gid < total; gid++) {
+        const idx_sym *s = sym_at(idx, gid);
+        const idx_file *f = &idx->files[s->file_id];
+        uint64_t k = sym_chunk_key(f, s);
+        live_keys[gid] = k;
+        if (emb_map_lookup(idx, k) >= 0) {
+            n_hit++;
+        } else {
+            /* avoid duplicate work if two identical chunks share a hash */
+            bool queued = false;
+            for (int m = 0; m < n_miss; m++) if (miss_keys[m] == k) { queued = true; break; }
+            if (!queued) { miss_gids[n_miss] = gid; miss_keys[n_miss] = k; n_miss++; }
+        }
+    }
+
+    int newly = 0;
+    for (int off = 0; off < n_miss; off += IDX_EMBED_BATCH) {
+        int batch = n_miss - off;
+        if (batch > IDX_EMBED_BATCH) batch = IDX_EMBED_BATCH;
+        char **texts = xmalloc(sizeof(char *) * (size_t)batch);
+        for (int i = 0; i < batch; i++) {
+            const idx_sym *s = sym_at(idx, miss_gids[off + i]);
+            texts[i] = build_chunk_text(idx->root, &idx->files[s->file_id], s);
+        }
+        float *vecs = NULL; int dim = 0;
+        int rc = embed_call(model, (const char *const *)texts, batch, &vecs, &dim, err, err_n);
+        for (int i = 0; i < batch; i++) free(texts[i]);
+        free(texts);
+        if (rc != 0) {
+            free(miss_gids); free(miss_keys); free(live_keys);
+            return -1;
+        }
+        if (idx->embed_dim == 0) {
+            idx->embed_dim = dim;
+            snprintf(idx->embed_model, sizeof idx->embed_model, "%s", model);
+        } else if (idx->embed_dim != dim) {
+            free(vecs); free(miss_gids); free(miss_keys); free(live_keys);
+            snprintf(err, err_n, "embedding dimension changed (%d -> %d)", idx->embed_dim, dim);
+            return -1;
+        }
+        for (int i = 0; i < batch; i++) {
+            emb_add_vec(idx, miss_keys[off + i], vecs + (size_t)i * (size_t)dim);
+            newly++;
+        }
+        free(vecs);
+    }
+
+    /* Prune stale vectors not present in live_keys so .emb stays tight */
+    if (idx->n_embed > 0 && idx->embed_dim > 0) {
+        int dim = idx->embed_dim;
+        int w = 0;
+        for (int i = 0; i < idx->n_embed; i++) {
+            uint64_t h = idx->embed_hashes[i];
+            bool keep = false;
+            for (int g = 0; g < total; g++) if (live_keys[g] == h) { keep = true; break; }
+            if (keep) {
+                if (w != i) {
+                    idx->embed_hashes[w] = h;
+                    memcpy(idx->embed_vecs + (size_t)w * (size_t)dim, idx->embed_vecs + (size_t)i * (size_t)dim, sizeof(float) * (size_t)dim);
+                }
+                w++;
+            }
+        }
+        idx->n_embed = w;
+        emb_map_rebuild(idx);
+        qcache_clear(idx);
+        emb_cache_save(idx);
+    }
+    free(miss_gids); free(miss_keys); free(live_keys);
+    if (embedded_new) *embedded_new = newly;
+    if (reused) *reused = n_hit;
+    return 0;
+}
+
+static const float *qcache_embed(repo_index *idx, const char *model, const char *query) {
+    for (int i = 0; i < IDX_QCACHE_MAX; i++) {
+        if (idx->qcache[i].query && !strcmp(idx->qcache[i].query, query)) return idx->qcache[i].vec;
+    }
+    float *qvec = NULL; int dim = 0; char err[256];
+    if (embed_call(model, &query, 1, &qvec, &dim, err, sizeof err) != 0 || dim != idx->embed_dim) {
+        free(qvec);
+        return NULL;
+    }
+    int slot = idx->qcache_next;
+    idx->qcache_next = (idx->qcache_next + 1) % IDX_QCACHE_MAX;
+    free(idx->qcache[slot].query); free(idx->qcache[slot].vec);
+    idx->qcache[slot].query = xstrdup(query);
+    idx->qcache[slot].vec = qvec;
+    return qvec;
+}
+
 repo_index *repo_index_open(const char *root) {
     char *abs = realpath(root && *root ? root : ".", NULL);
     if (!abs) return NULL;
@@ -2047,13 +2390,16 @@ repo_index *repo_index_open(const char *root) {
     memset(idx, 0, sizeof *idx);
     idx->root = abs;
     cache_path_for(abs, idx->cache_path, sizeof idx->cache_path);
+    embed_path_for(abs, idx->embed_path, sizeof idx->embed_path);
     cache_load(idx);
     repo_index_refresh(idx, false);
+    if (g_cfg.index_embed && *g_cfg.index_embed) emb_cache_load(idx, g_cfg.index_embed);
     return idx;
 }
 
 void repo_index_free(repo_index *idx) {
     if (!idx) return;
+    repo_index_embed_clear(idx);
     bm25_free(idx);
     free(idx->globs);
     files_free_all(idx);
@@ -2076,8 +2422,8 @@ void repo_index_clear_cache(const char *root) {
     char *abs = realpath(root && *root ? root : ".", NULL);
     if (!abs) return;
     char p[1200];
-    cache_path_for(abs, p, sizeof p);
-    unlink(p);
+    cache_path_for(abs, p, sizeof p); unlink(p);
+    embed_path_for(abs, p, sizeof p); unlink(p);
     free(abs);
 }
 
@@ -2092,6 +2438,10 @@ void repo_index_stats(const repo_index *idx, idx_stats *st) {
     snprintf(st->cache_path, sizeof st->cache_path, "%s", idx->cache_path);
     struct stat sb;
     if (stat(idx->cache_path, &sb) == 0) st->cache_bytes = (long long)sb.st_size;
+    st->embed_count = idx->n_embed;
+    st->embed_dim = idx->embed_dim;
+    snprintf(st->embed_model, sizeof st->embed_model, "%s", idx->embed_model);
+    if (stat(idx->embed_path, &sb) == 0) st->embed_bytes = (long long)sb.st_size;
 }
 
 /* ---------- Query Formatters: Repo Map, Outline, Search, Symbol ---------- */
@@ -2109,12 +2459,6 @@ static bool path_under_prefix(const char *rel, const char *pref) {
     size_t pl = strlen(pref);
     if (strncmp(rel, pref, pl) != 0) return false;
     return rel[pl] == 0 || rel[pl] == '/';
-}
-
-typedef struct { int id; float score; } ranked_item;
-static int cmp_ranked_desc(const void *a, const void *b) {
-    float sa = ((const ranked_item *)a)->score, sb = ((const ranked_item *)b)->score;
-    return sa > sb ? -1 : sa < sb ? 1 : (((const ranked_item *)a)->id - ((const ranked_item *)b)->id);
 }
 
 char *repo_index_map(repo_index *idx, const char *subpath, size_t byte_budget) {
@@ -2238,7 +2582,8 @@ void repo_index_search(repo_index *idx, const char *query, const char *kind_str,
             }
         }
     }
-    if (nq == 0) { sb_printf(out, "No searchable terms in query \"%s\".", query); return; }
+    bool have_emb = g_cfg.index_embed && *g_cfg.index_embed && idx->embed_dim > 0 && idx->n_embed > 0 && !strcmp(idx->embed_model, g_cfg.index_embed);
+    if (nq == 0 && !have_emb) { sb_printf(out, "No searchable terms in query \"%s\".", query); return; }
 
     /* Deduplicate query tokens */
     for (int i = 0; i < nq; i++) {
@@ -2283,15 +2628,57 @@ void repo_index_search(repo_index *idx, const char *query, const char *kind_str,
     free(scores);
     for (int i = 0; i < nq; i++) free(qtoks[i]);
 
+    if (nh > 1) qsort(hits, (size_t)nh, sizeof(ranked_item), cmp_ranked_desc);
+
+    /* Hybrid dense vector search + Reciprocal Rank Fusion when embeddings are loaded */
+    bool hybrid = false;
+    if (g_cfg.index_embed && *g_cfg.index_embed && idx->embed_dim > 0 && idx->n_embed > 0 &&
+        !strcmp(idx->embed_model, g_cfg.index_embed)) {
+        const float *qvec = qcache_embed(idx, g_cfg.index_embed, query);
+        if (qvec) {
+            ranked_item *vhits = xmalloc(sizeof(ranked_item) * (size_t)idx->n_globs);
+            int nv = 0;
+            int dim = idx->embed_dim;
+            for (int gid = 0; gid < idx->n_globs; gid++) {
+                const idx_sym *s = sym_at(idx, gid);
+                if (want_kind >= 0 && (int)s->kind != want_kind) continue;
+                if (*pref && !path_under_prefix(idx->files[s->file_id].rel, pref)) continue;
+                uint64_t key = sym_chunk_key(&idx->files[s->file_id], s);
+                int slot = emb_map_lookup(idx, key);
+                if (slot < 0) continue;
+                const float *v = idx->embed_vecs + (size_t)slot * (size_t)dim;
+                float dot = 0.0f;
+                for (int k = 0; k < dim; k++) dot += qvec[k] * v[k];
+                if (dot > 0.15f) vhits[nv++] = (ranked_item){ gid, dot };
+            }
+            if (nv > 0) {
+                if (nv > 1) qsort(vhits, (size_t)nv, sizeof(ranked_item), cmp_ranked_desc);
+                int top_b = nh < 60 ? nh : 60;
+                int top_v = nv < 60 ? nv : 60;
+                int b_ids[60], v_ids[60], f_ids[120];
+                float f_sc[120];
+                for (int i = 0; i < top_b; i++) b_ids[i] = hits[i].id;
+                for (int i = 0; i < top_v; i++) v_ids[i] = vhits[i].id;
+                int nf = idx_rrf_merge(b_ids, top_b, v_ids, top_v, 60, f_ids, f_sc, 120);
+                if (nf > 0) {
+                    nh = nf;
+                    for (int i = 0; i < nf; i++) hits[i] = (ranked_item){ f_ids[i], f_sc[i] };
+                    hybrid = true;
+                }
+            }
+            free(vhits);
+        }
+    }
+
     if (nh == 0) {
         free(hits);
         sb_printf(out, "No indexed symbols matched \"%s\" (%d symbols indexed).", query, idx->n_globs);
         return;
     }
-    qsort(hits, (size_t)nh, sizeof(ranked_item), cmp_ranked_desc);
 
     int show = nh < limit ? nh : limit;
-    sb_printf(out, "Top %d of %d matches for \"%s\" (%d symbols indexed):\n", show, nh, query, idx->n_globs);
+    sb_printf(out, "Top %d of %d matches for \"%s\" (%s%d symbols indexed):\n",
+              show, nh, query, hybrid ? "hybrid BM25 + embeddings, " : "", idx->n_globs);
     for (int i = 0; i < show && out->len < IDX_SEARCH_CAP; i++) {
         const idx_sym *s = sym_at(idx, hits[i].id);
         const idx_file *f = &idx->files[s->file_id];

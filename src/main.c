@@ -69,7 +69,7 @@ static const struct { const char *name, *desc; } SLASH_CMDS[] = {
     { "/yolo", "auto mode on or off: every tool call approved" },
     { "/tools", "tool calling on or off" },
     { "/web", "web_search and web_fetch: on, off, engine URL" },
-    { "/index", "semantic repository index: status, rebuild, on, off, map on|off, clear" },
+    { "/index", "semantic repository index: status, rebuild, on, off, map on|off, embed MODEL|off, clear" },
     { "/max_iters", "tool rounds before the loop guard asks the model to review" },
     { "/ui", "the screen: ansi, or notcurses (restarts into this session); theme: the colours" },
     { "/ctx", "context window: a size, max, default — or a picker" },
@@ -115,8 +115,9 @@ static const struct { const char *after, *opts; } SLASH_ARGS[] = {
     { "/tools", "on:the model may call tools|off:chat only" },
     { "/web", "on:the model may search and read the web|off:no web access|engine:the search engine: a URL with %s for the query, or default" },
     { "/web engine", "default:back to the built-in engine" },
-    { "/index", "status:show indexed files, symbols, edges and cache size|rebuild:force a full re-index and refresh the repo map|on:enable code_outline, code_search and code_symbol|off:disable repository indexing|map:toggle the compact repo map in the system prompt|clear:remove the persisted index cache for this project" },
+    { "/index", "status:show indexed files, symbols, edges and cache size|rebuild:force a full re-index and refresh the repo map|on:enable code_outline, code_search and code_symbol|off:disable repository indexing|map:toggle the compact repo map in the system prompt|embed:set an embedding model for hybrid BM25 + vector search (or off)|clear:remove the persisted index cache for this project" },
     { "/index map", "on:include the session-stable repo map in the system prompt (default)|off:omit the repo map from the system prompt (tools still work)" },
+    { "/index embed", "off:disable dense vector embeddings (keep offline BM25)" },
     { "/memory", "on:keep the project memory up to date|off:stop updating it|update:run the pending update now|clear:remove the memory file|every:update every N requests|idle:update after N seconds idle at the prompt" },
     { "/suggest", "on:propose the next message after each reply|off:no proposed message at the prompt" },
     { "/memory idle", "off:wait for the next update or the exit instead" },
@@ -5963,7 +5964,7 @@ static void cmd_help(void) {
            "  /mode [name]          permission mode: manual · accept-edits · plan · auto (or press shift+tab to cycle)\n"
            "  /permissions [...]    list the project's saved \"always allow\" rules (kept in the config directory, not in the project); add/remove/clear\n"
            "  /web [on|off|engine URL]  let the model look documentation up with web_search/web_fetch (on by default); set the search engine\n"
-           "  /index [status|rebuild|on|off|map on|off|clear]  semantic repository index (code_outline, code_search, code_symbol, frozen repo map)\n"
+           "  /index [status|rebuild|on|off|map on|off|embed MODEL|off|clear]  semantic repository index (code_outline, code_search, code_symbol, frozen repo map)\n"
            "  /yolo [on|off]        shortcut for /mode auto / /mode manual (dangerous!)\n"
            "  /tools on|off         enable/disable tool calling\n"
            "  /max_iters [N]        tool rounds before the loop guard asks the model to review its progress and carry on (default 100; it stops a request only after three such questions); takes effect at once, even mid-turn\n"
@@ -6474,7 +6475,9 @@ static void cmd_status(void) {
     if (g_project_instructions) printf(C_BOLD "project    " C_RESET "instructions file loaded\n");
     if (g_cfg.index && g_repo_index) {
         idx_stats st; repo_index_stats(g_repo_index, &st);
-        printf(C_BOLD "index      " C_RESET "on · %d files · %d symbols · %d refs · repo map %s\n", st.files, st.symbols, st.edges, g_cfg.index_map ? "on" : "off");
+        printf(C_BOLD "index      " C_RESET "on · %d files · %d symbols · %d refs · repo map %s", st.files, st.symbols, st.edges, g_cfg.index_map ? "on" : "off");
+        if (g_cfg.index_embed && *g_cfg.index_embed) printf(" · embed %s (%d vecs)", g_cfg.index_embed, st.embed_count);
+        printf("\n");
     } else printf(C_BOLD "index      " C_RESET "%s\n", g_cfg.index ? "on (empty)" : "off");
     printf(C_BOLD "memory     " C_RESET "%s%s\n", g_cfg.memory ? "on" : "off", g_memory ? " · " MEMORY_PATH " loaded" : "");
     if (g_session_id[0]) printf(C_BOLD "session    " C_RESET "%s · resume later with: corbienest --resume %s\n", g_session_id, g_session_id);
@@ -6701,9 +6704,15 @@ static void cmd_index(const char *arg) {
         idx_stats st; repo_index_stats(g_repo_index, &st);
         printf(C_BOLD "repository index" C_RESET "  %d files · %d symbols · %d reference edges · %d search terms\n",
                st.files, st.symbols, st.edges, st.terms);
-        printf(C_DIM "  repo map in system prompt: %s (%zu bytes) · last build: %.1f ms\n  cache: %s (%lld KB)\n  /index rebuild | on | off | map on|off | clear" C_RESET "\n",
+        printf(C_DIM "  repo map in system prompt: %s (%zu bytes) · last build: %.1f ms\n  cache: %s (%lld KB)\n" C_RESET,
                g_cfg.index_map ? "on" : "off", g_repo_map ? strlen(g_repo_map) : 0, st.build_ms,
                st.cache_path, (st.cache_bytes + 512) / 1024);
+        if (g_cfg.index_embed && *g_cfg.index_embed)
+            printf(C_DIM "  embeddings: %s · %d/%d symbols cached (dim %d, %lld KB)\n" C_RESET,
+                   g_cfg.index_embed, st.embed_count, st.symbols, st.embed_dim, (st.embed_bytes + 512) / 1024);
+        else
+            printf(C_DIM "  embeddings: off (offline BM25) · /index embed MODEL to enable hybrid vector search\n" C_RESET);
+        printf(C_DIM "  /index rebuild | on | off | map on|off | embed MODEL|off | clear" C_RESET "\n");
         return;
     }
     if (!strcmp(arg, "rebuild")) {
@@ -6711,6 +6720,15 @@ static void cmd_index(const char *arg) {
         load_repo_index(false, true);
         idx_stats st; repo_index_stats(g_repo_index, &st);
         printf(C_GREEN "✓ rebuilt index: %d files, %d symbols, %d refs (%.1f ms)" C_RESET "\n", st.files, st.symbols, st.edges, st.build_ms);
+        if (g_cfg.index_embed && *g_cfg.index_embed) {
+            int added = 0, reused = 0; char err[512];
+            if (repo_index_embed_sync(g_repo_index, g_cfg.index_embed, &added, &reused, err, sizeof err) == 0) {
+                repo_index_stats(g_repo_index, &st);
+                printf(C_GREEN "✓ synced embeddings (%s): %d new, %d cached (dim %d)" C_RESET "\n", g_cfg.index_embed, added, reused, st.embed_dim);
+            } else {
+                printf(C_YELLOW "⚠ embedding sync failed (%s): %s (falling back to BM25)" C_RESET "\n", g_cfg.index_embed, err);
+            }
+        }
         return;
     }
     if (!strcmp(arg, "on") || !strcmp(arg, "off")) {
@@ -6735,12 +6753,47 @@ static void cmd_index(const char *arg) {
         printf(C_GREEN "✓ system prompt repo map %s" C_RESET "\n", g_cfg.index_map ? "on" : "off");
         return;
     }
+    if (!strncmp(arg, "embed", 5) && (arg[5] == 0 || arg[5] == ' ')) {
+        const char *v = arg + 5; while (*v == ' ') v++;
+        if (!*v) {
+            if (g_cfg.index_embed && *g_cfg.index_embed) {
+                idx_stats st; repo_index_stats(g_repo_index, &st);
+                printf("embeddings: " C_BOLD "%s" C_RESET " (%d/%d symbols, dim %d)\n", g_cfg.index_embed, st.embed_count, st.symbols, st.embed_dim);
+            } else {
+                printf("embeddings: off" C_DIM " — /index embed MODEL (e.g. nomic-embed-text, openai:text-embedding-3-small, google:gemini-embedding-001)" C_RESET "\n");
+            }
+            return;
+        }
+        if (!strcmp(v, "off") || !strcmp(v, "none")) {
+            free(g_cfg.index_embed); g_cfg.index_embed = NULL;
+            if (g_repo_index) repo_index_embed_clear(g_repo_index);
+            config_save();
+            printf(C_GREEN "✓ embeddings off" C_RESET C_DIM " — code_search uses offline BM25" C_RESET "\n");
+            return;
+        }
+        if (!g_cfg.index) { printf(C_YELLOW "index is off — run /index on first" C_RESET "\n"); return; }
+        if (!g_repo_index) load_repo_index(false, false);
+        int added = 0, reused = 0; char err[512];
+        printf(C_DIM "embedding repository symbols with %s…" C_RESET "\n", v);
+        fflush(stdout);
+        if (repo_index_embed_sync(g_repo_index, v, &added, &reused, err, sizeof err) != 0) {
+            printf(C_RED "✗ embedding failed (%s): %s" C_RESET "\n", v, err);
+            return;
+        }
+        free(g_cfg.index_embed); g_cfg.index_embed = xstrdup(v);
+        config_save();
+        idx_stats st; repo_index_stats(g_repo_index, &st);
+        printf(C_GREEN "✓ embeddings active (%s): %d embedded, %d cached (dim %d, %lld KB)" C_RESET "\n",
+               v, added, reused, st.embed_dim, (st.embed_bytes + 512) / 1024);
+        return;
+    }
     if (!strcmp(arg, "clear")) {
+        if (g_repo_index) repo_index_embed_clear(g_repo_index);
         repo_index_clear_cache(".");
         printf(C_GREEN "✓ removed index cache for %s" C_RESET "\n", g_cwd);
         return;
     }
-    printf("usage: /index [status|rebuild|on|off|map on|off|clear]\n");
+    printf("usage: /index [status|rebuild|on|off|map on|off|embed MODEL|off|clear]\n");
 }
 
 static int handle_slash(char *line) {
@@ -7909,6 +7962,7 @@ static void usage(void) {
            "      --no-memory      don't update " MEMORY_PATH " after requests\n"
            "      --no-web         don't offer web_search/web_fetch (the model cannot look documentation up)\n"
            "      --no-index       disable semantic repository indexing (code_outline, code_search, code_symbol, repo map)\n"
+           "      --embed MODEL    embedding model for hybrid vector + BM25 search (e.g. nomic-embed-text, openai:text-embedding-3-small; off = none)\n"
            "      --think          think on every model call (default: only the first call of a request); --no-think to disable; --show-thinking to display\n"
            "      --effort LEVEL   how hard the model thinks, one of the levels it has (see /effort): off, on, low, medium, high, …; default = the model's own\n"
            "      --advisor MODEL  a stronger model the agent may consult through the advisor tool (see /advisor); off = none;\n"
@@ -8019,7 +8073,7 @@ int main(int argc, char **argv) {
     const char *env_model = getenv("CORBIENEST_MODEL");
     if (env_model && *env_model) { free(g_cfg.model); g_cfg.model = xstrdup(env_model); }
 
-    const char *oneshot = NULL, *resume_id = NULL, *cli_effort = NULL, *ui_arg = NULL; bool stream_out = false, stream_in = false; bool resume_latest = false, json_out = false, ctx_given = false; int bench_runs = 0;
+    const char *oneshot = NULL, *resume_id = NULL, *cli_effort = NULL, *ui_arg = NULL; bool stream_out = false, stream_in = false; bool resume_latest = false, json_out = false, ctx_given = false, cli_embed = false; int bench_runs = 0;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         #define NEEDARG() (i + 1 < argc ? argv[++i] : (usage(), exit(2), (char*)NULL))
@@ -8034,6 +8088,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--no-memory")) g_cfg.memory = false;
         else if (!strcmp(a, "--no-web")) g_cfg.web = false;
         else if (!strcmp(a, "--no-index")) g_cfg.index = false;
+        else if (!strcmp(a, "--embed")) { const char *ev = NEEDARG(); free(g_cfg.index_embed); g_cfg.index_embed = strcmp(ev, "off") && strcmp(ev, "none") ? xstrdup(ev) : NULL; cli_embed = (g_cfg.index_embed != NULL); }
         else if (!strcmp(a, "--continue")) resume_latest = true;
         else if (!strcmp(a, "--output-format")) { const char *f = NEEDARG(); if (!strcmp(f, "json")) json_out = true; else if (!strcmp(f, "stream-json")) stream_out = true; else if (strcmp(f, "text")) { fprintf(stderr, "unknown output format %s (text|json|stream-json)\n", f); return 2; } }
         else if (!strcmp(a, "--input-format")) { const char *f = NEEDARG(); if (!strcmp(f, "stream-json")) stream_in = true; else if (strcmp(f, "text")) { fprintf(stderr, "unknown input format %s (text|stream-json)\n", f); return 2; } }
@@ -8070,7 +8125,13 @@ int main(int argc, char **argv) {
     tools_advisor = run_advisor;
     term_run_while_busy = run_slash_while_busy;
     load_project_instructions();
-    if (!bench_runs) load_repo_index(false, false);
+    if (!bench_runs) {
+        load_repo_index(false, false);
+        if (cli_embed && g_repo_index && g_cfg.index_embed) {
+            char eerr[256];
+            repo_index_embed_sync(g_repo_index, g_cfg.index_embed, NULL, NULL, eerr, sizeof eerr);
+        }
+    }
     load_memory();
     tools_permissions_load();
     tools_hooks_load();

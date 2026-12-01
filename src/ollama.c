@@ -1,6 +1,7 @@
 /* Ollama /api/chat streaming client. */
 #define _GNU_SOURCE
 #include "common.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -585,4 +586,81 @@ int ollama_model_placement(const char *model, double *size, double *size_vram) {
     }
     sb_free(&out);
     return found;
+}
+
+/* ---------- embeddings (POST /api/embed) ---------- */
+int ollama_embed_parse(const char *json, int expected, float **vecs_out, int *dim_out, char *err, size_t err_n) {
+    *vecs_out = NULL; *dim_out = 0; if (err_n) err[0] = 0;
+    if (expected <= 0) { snprintf(err, err_n, "no inputs to embed"); return -1; }
+    cJSON *j = cJSON_Parse(json ? json : "");
+    if (!j) { snprintf(err, err_n, "invalid JSON from /api/embed"); return -1; }
+    cJSON *e = cJSON_GetObjectItemCaseSensitive(j, "error");
+    if (cJSON_IsString(e)) { snprintf(err, err_n, "%s", e->valuestring); cJSON_Delete(j); return -1; }
+    cJSON *embs = cJSON_GetObjectItemCaseSensitive(j, "embeddings");
+    if (!cJSON_IsArray(embs) || cJSON_GetArraySize(embs) != expected) {
+        snprintf(err, err_n, "expected %d embeddings, got %d", expected, cJSON_IsArray(embs) ? cJSON_GetArraySize(embs) : 0);
+        cJSON_Delete(j); return -1;
+    }
+    cJSON *first = cJSON_GetArrayItem(embs, 0);
+    int dim = cJSON_IsArray(first) ? cJSON_GetArraySize(first) : 0;
+    if (dim <= 0 || dim > 8192) {
+        snprintf(err, err_n, "invalid embedding dimension %d", dim);
+        cJSON_Delete(j); return -1;
+    }
+    float *buf = xmalloc(sizeof(float) * (size_t)expected * (size_t)dim);
+    for (int i = 0; i < expected; i++) {
+        cJSON *row = cJSON_GetArrayItem(embs, i);
+        if (!cJSON_IsArray(row) || cJSON_GetArraySize(row) != dim) {
+            snprintf(err, err_n, "embedding %d has mismatched dimension", i);
+            free(buf); cJSON_Delete(j); return -1;
+        }
+        float *dst = buf + (size_t)i * (size_t)dim;
+        double norm2 = 0.0;
+        int k = 0;
+        cJSON *v;
+        cJSON_ArrayForEach(v, row) {
+            float fv = cJSON_IsNumber(v) && isfinite(v->valuedouble) ? (float)v->valuedouble : 0.0f;
+            dst[k++] = fv;
+            norm2 += (double)fv * (double)fv;
+        }
+        if (norm2 > 1e-12) {
+            float inv = (float)(1.0 / sqrt(norm2));
+            for (k = 0; k < dim; k++) dst[k] *= inv;
+        }
+    }
+    cJSON_Delete(j);
+    *vecs_out = buf;
+    *dim_out = dim;
+    return 0;
+}
+
+int ollama_embed(const char *model, const char *const *inputs, int n, float **vecs_out, int *dim_out, char *err, size_t err_n) {
+    *vecs_out = NULL; *dim_out = 0; if (err_n) err[0] = 0;
+    if (!model || !*model || !inputs || n <= 0) { snprintf(err, err_n, "missing model or inputs"); return -1; }
+    if (http_busy()) { snprintf(err, err_n, "HTTP client is busy"); return -1; }
+    cJSON *req = cJSON_CreateObject();
+    cJSON_AddStringToObject(req, "model", model);
+    cJSON *arr = cJSON_AddArrayToObject(req, "input");
+    for (int i = 0; i < n; i++) cJSON_AddItemToArray(arr, cJSON_CreateString(inputs[i] ? inputs[i] : ""));
+    char *body = cJSON_PrintUnformatted(req);
+    cJSON_Delete(req);
+
+    sbuf out; sb_init(&out); http_result res;
+    int idle_was = http_idle_timeout_ms;
+    http_idle_timeout_ms = 60000;
+    int rc = http_request(g_cfg.host, "POST", "/api/embed", body, &out, NULL, NULL, &res);
+    http_idle_timeout_ms = idle_was;
+    free(body);
+
+    if (rc != 0) { snprintf(err, err_n, "%s", res.err[0] ? res.err : "request failed"); sb_free(&out); return -1; }
+    if (res.aborted) { snprintf(err, err_n, "interrupted"); sb_free(&out); return -1; }
+    if (res.status >= 400 || res.status == 0) {
+        cJSON *j = cJSON_Parse(out.data ? out.data : "");
+        cJSON *e = j ? cJSON_GetObjectItemCaseSensitive(j, "error") : NULL;
+        snprintf(err, err_n, "ollama /api/embed (%d): %s", res.status, cJSON_IsString(e) ? e->valuestring : "request failed");
+        cJSON_Delete(j); sb_free(&out); return -1;
+    }
+    int pr = ollama_embed_parse(out.data, n, vecs_out, dim_out, err, err_n);
+    sb_free(&out);
+    return pr;
 }

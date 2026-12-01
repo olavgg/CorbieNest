@@ -3676,6 +3676,15 @@ check(reqs2 and "# Repository map (auto-indexed)" not in str((reqs2[-1].get("mes
 tn2 = [t.get("function", {}).get("name") for t in (reqs2[-1].get("tools") or [])] if reqs2 else []
 check("code_search" not in tn2 and "code_symbol" not in tn2 and "code_outline" not in tn2,
       f"--no-index omits code_* tools: {tn2!r}")
+# Phase 2: opt-in dense embeddings + Hybrid RRF retrieves zero-lexical-overlap semantic synonym
+with open(os.path.join(proj, "auth.c"), "w") as f:
+    f.write("int verifyBearerJwt(const char *hdr) {\n    return hdr != 0;\n}\n")
+out3, err3, rc3 = in_proj(proj, ["--embed", "fake-embed", "-p", "TOOL_EMBED"], env)
+check(rc3 == 0 and "Tool said:" in out3, f"TOOL_EMBED hybrid search runs end-to-end: {rc3} {out3[-200:]!r}")
+reqs3 = [r for r in fake_requests() if any("TOOL_EMBED" in str(m.get("content") or "") for m in (r.get("messages") or []))]
+tres3 = "\n".join(str(m.get("content") or "") for m in (reqs3[-1].get("messages") or []) if m.get("role") == "tool") if reqs3 else ""
+check("hybrid BM25 + embeddings" in tres3 and "1. verifyBearerJwt" in tres3,
+      f"hybrid vector search matched zero-overlap concept ('user login authentication' -> verifyBearerJwt): {tres3[:300]!r}")
 shutil.rmtree(proj, ignore_errors=True); shutil.rmtree(cfg, ignore_errors=True)
 
 shutil.rmtree(WORK, ignore_errors=True); shutil.rmtree(CFG, ignore_errors=True)

@@ -3889,6 +3889,36 @@ static void test_repo_index(void) {
         char cmd[600]; snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
         CHECK(system(cmd) == 0);
     }
+
+    /* 5. Phase 2: Reciprocal Rank Fusion (idx_rrf_merge) and embedding parsers */
+    {
+        int bm25[] = { 10, 20, 30 };
+        int vec[]  = { 30, 40, 10, 50 };
+        int out_ids[8]; float out_sc[8];
+        int n = idx_rrf_merge(bm25, 3, vec, 4, 60, out_ids, out_sc, 8);
+        CHECK(n == 5);
+        /* 10 (rank 0 + rank 2) and 30 (rank 2 + rank 0) both beat single-list items 20/40 (rank 1) which beat 50 (rank 3) */
+        CHECK((out_ids[0] == 10 && out_ids[1] == 30) || (out_ids[0] == 30 && out_ids[1] == 10));
+        CHECK(out_sc[0] > out_sc[2] && out_sc[2] >= out_sc[3] && out_sc[3] > out_sc[4] && out_ids[4] == 50);
+        CHECK(idx_rrf_merge(NULL, 0, vec, 2, 60, out_ids, NULL, 1) == 1 && out_ids[0] == 30);
+
+        float *vecs = NULL; int dim = 0; char err[256];
+        CHECK(ollama_embed_parse("{\"embeddings\":[[3,4],[0,5]]}", 2, &vecs, &dim, err, sizeof err) == 0);
+        CHECK(dim == 2 && vecs != NULL);
+        CHECK(vecs[0] > 0.59f && vecs[0] < 0.61f && vecs[1] > 0.79f && vecs[1] < 0.81f);   /* L2 normalized [0.6, 0.8] */
+        CHECK(vecs[2] == 0.0f && vecs[3] > 0.99f && vecs[3] < 1.01f);                      /* L2 normalized [0.0, 1.0] */
+        free(vecs);
+        CHECK(ollama_embed_parse("{\"error\":\"model not found\"}", 1, &vecs, &dim, err, sizeof err) != 0 && strstr(err, "model not found"));
+        CHECK(ollama_embed_parse("{\"embeddings\":[[1,2]]}", 2, &vecs, &dim, err, sizeof err) != 0);
+
+        /* OpenAI /embeddings parser respects out-of-order "index" */
+        CHECK(provider_embed_parse("{\"data\":[{\"index\":1,\"embedding\":[0,2]},{\"index\":0,\"embedding\":[3,4]}]}", 2, &vecs, &dim, err, sizeof err) == 0);
+        CHECK(dim == 2 && vecs[0] > 0.59f && vecs[0] < 0.61f && vecs[2] == 0.0f && vecs[3] > 0.99f);
+        free(vecs);
+        CHECK(provider_embed_parse("{\"data\":[{\"index\":0,\"embedding\":[1]},{\"index\":0,\"embedding\":[2]}]}", 2, &vecs, &dim, err, sizeof err) != 0);
+        const char *one = "hello";
+        CHECK(provider_embed("anthropic:claude-opus-5", &one, 1, &vecs, &dim, err, sizeof err) != 0 && strstr(err, "embeddings"));
+    }
 }
 
 int main(void) {

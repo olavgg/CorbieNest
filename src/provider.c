@@ -13,6 +13,7 @@
  * fake. */
 #define _GNU_SOURCE
 #include "common.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1801,4 +1802,98 @@ cJSON *provider_turn(cJSON *messages, cJSON *tools, chat_stats *stats, bool *abo
     cc_ctx_free(&c);
     fflush(stdout);
     return msg;
+}
+
+/* ---------- embeddings (OpenAI-compatible POST /embeddings) ---------- */
+int provider_embed_parse(const char *json, int expected, float **vecs_out, int *dim_out, char *err, size_t err_n) {
+    *vecs_out = NULL; *dim_out = 0; if (err_n) err[0] = 0;
+    if (expected <= 0) { snprintf(err, err_n, "no inputs to embed"); return -1; }
+    cJSON *j = cJSON_Parse(json ? json : "");
+    if (!j) { snprintf(err, err_n, "invalid JSON from /embeddings"); return -1; }
+    cJSON *data = cJSON_GetObjectItemCaseSensitive(j, "data");
+    if (!cJSON_IsArray(data) || cJSON_GetArraySize(data) != expected) {
+        char d[200]; error_detail(json, d, sizeof d);
+        snprintf(err, err_n, "expected %d embeddings, got %d (%s)", expected, cJSON_IsArray(data) ? cJSON_GetArraySize(data) : 0, d);
+        cJSON_Delete(j); return -1;
+    }
+    cJSON *first = cJSON_GetArrayItem(data, 0);
+    cJSON *femb = first ? cJSON_GetObjectItemCaseSensitive(first, "embedding") : NULL;
+    int dim = cJSON_IsArray(femb) ? cJSON_GetArraySize(femb) : 0;
+    if (dim <= 0 || dim > 8192) {
+        snprintf(err, err_n, "invalid embedding dimension %d", dim);
+        cJSON_Delete(j); return -1;
+    }
+    float *buf = xmalloc(sizeof(float) * (size_t)expected * (size_t)dim);
+    bool *seen = xmalloc(sizeof(bool) * (size_t)expected);
+    memset(seen, 0, sizeof(bool) * (size_t)expected);
+    for (int i = 0; i < expected; i++) {
+        cJSON *item = cJSON_GetArrayItem(data, i);
+        cJSON *idxv = item ? cJSON_GetObjectItemCaseSensitive(item, "index") : NULL;
+        int slot = cJSON_IsNumber(idxv) ? (int)idxv->valuedouble : i;
+        cJSON *emb = item ? cJSON_GetObjectItemCaseSensitive(item, "embedding") : NULL;
+        if (slot < 0 || slot >= expected || seen[slot] || !cJSON_IsArray(emb) || cJSON_GetArraySize(emb) != dim) {
+            snprintf(err, err_n, "malformed embedding entry %d", i);
+            free(seen); free(buf); cJSON_Delete(j); return -1;
+        }
+        seen[slot] = true;
+        float *dst = buf + (size_t)slot * (size_t)dim;
+        double norm2 = 0.0;
+        int k = 0;
+        cJSON *v;
+        cJSON_ArrayForEach(v, emb) {
+            float fv = cJSON_IsNumber(v) && isfinite(v->valuedouble) ? (float)v->valuedouble : 0.0f;
+            dst[k++] = fv;
+            norm2 += (double)fv * (double)fv;
+        }
+        if (norm2 > 1e-12) {
+            float inv = (float)(1.0 / sqrt(norm2));
+            for (k = 0; k < dim; k++) dst[k] *= inv;
+        }
+    }
+    free(seen);
+    cJSON_Delete(j);
+    *vecs_out = buf;
+    *dim_out = dim;
+    return 0;
+}
+
+int provider_embed(const char *model_spec, const char *const *inputs, int n, float **vecs_out, int *dim_out, char *err, size_t err_n) {
+    *vecs_out = NULL; *dim_out = 0; if (err_n) err[0] = 0;
+    const char *mid = "";
+    const provider_def *p = provider_find(model_spec, &mid);
+    if (!p || !*mid) { snprintf(err, err_n, "'%s' is not a hosted model", model_spec ? model_spec : ""); return -1; }
+    if (p->style == PROVIDER_MESSAGES) {
+        snprintf(err, err_n, "%s does not provide an embeddings API — use an Ollama model, openai:, or google:", p->label);
+        return -1;
+    }
+    if (http_busy()) { snprintf(err, err_n, "HTTP client is busy"); return -1; }
+    const char *hdrs[4]; sbuf keep; sb_init(&keep);
+    if (!provider_call_headers(model_spec, hdrs, &keep, err, err_n)) { sb_free(&keep); return -1; }
+
+    cJSON *req = cJSON_CreateObject();
+    cJSON_AddStringToObject(req, "model", mid);
+    cJSON *arr = cJSON_AddArrayToObject(req, "input");
+    for (int i = 0; i < n; i++) cJSON_AddItemToArray(arr, cJSON_CreateString(inputs[i] ? inputs[i] : ""));
+    char *body = cJSON_PrintUnformatted(req);
+    cJSON_Delete(req);
+
+    sbuf out; sb_init(&out); http_result res;
+    const char *const *prev_h = http_headers;
+    int idle_was = http_idle_timeout_ms;
+    http_headers = hdrs;
+    http_idle_timeout_ms = 60000;
+    int rc = http_request(provider_base_url(p), "POST", "/embeddings", body, &out, NULL, NULL, &res);
+    http_headers = prev_h;
+    http_idle_timeout_ms = idle_was;
+    free(body); sb_free(&keep);
+
+    if (rc != 0) { snprintf(err, err_n, "%s", res.err[0] ? res.err : "request failed"); sb_free(&out); return -1; }
+    if (res.aborted) { snprintf(err, err_n, "interrupted"); sb_free(&out); return -1; }
+    if (res.status >= 400 || res.status == 0) {
+        status_error(p, mid, res.status, out.data ? out.data : "", err, err_n);
+        sb_free(&out); return -1;
+    }
+    int pr = provider_embed_parse(out.data, n, vecs_out, dim_out, err, err_n);
+    sb_free(&out);
+    return pr;
 }

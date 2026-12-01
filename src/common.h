@@ -323,6 +323,7 @@ typedef struct {
     bool  web;           /* offer the web_fetch/web_search tools (/web, --no-web) */
     bool  index;         /* semantic repository intelligence: structural symbol index, reference graph and BM25 search (/index, --no-index; default on) */
     bool  index_map;     /* include a compact, session-stable Repo Map in the system prompt (/index map on|off; default on) */
+    char *index_embed;   /* optional embedding model for hybrid BM25 + vector search (e.g. "nomic-embed-text", "openai:text-embedding-3-small"; NULL = off) */
     bool  sandbox;       /* sandbox=bwrap: the model's shell commands run in bubblewrap (tools.c; /sandbox) */
     char *search_url;    /* search engine, %s = the url-encoded query (/web engine) */
     bool  color;
@@ -1062,6 +1063,9 @@ int    ollama_model_draft(const char *model);
 int    ollama_model_placement(const char *model, double *size, double *size_vram);
 /* Recover tool calls that a model emitted as text (exposed for tests). */
 cJSON *parse_text_tool_calls(const char *content);
+/* Embeddings via Ollama POST /api/embed: returns 0 on success with *vecs_out malloc'd (n * *dim_out floats, L2-normalized). */
+int    ollama_embed_parse(const char *json, int expected, float **vecs_out, int *dim_out, char *err, size_t err_n);
+int    ollama_embed(const char *model, const char *const *inputs, int n, float **vecs_out, int *dim_out, char *err, size_t err_n);
 
 /* ---------- provider.c: hosted model APIs ----------
  * A hosted model, named PROVIDER:MODEL — "xai:grok-4.7", "openai:gpt-5.2", "google:gemini-4-neon", "anthropic:claude-opus-5"
@@ -1150,6 +1154,9 @@ cJSON *provider_turn(cJSON *messages, cJSON *tools, chat_stats *stats, bool *abo
 /* The assistant message of a whole Chat Completions event stream ("data: {chunk}" lines), nothing shown: what provider_turn()
  * builds from the same lines, for the tests. NULL with err when the stream is an error (an event's, or a body that is no stream). */
 cJSON *provider_stream_parse(const char *stream, chat_stats *st, char *err, size_t n);
+/* Embeddings via OpenAI-compatible POST /embeddings (openai:, google:, user hosts): returns 0 on success with L2-normalized *vecs_out. */
+int    provider_embed_parse(const char *json, int expected, float **vecs_out, int *dim_out, char *err, size_t err_n);
+int    provider_embed(const char *model_spec, const char *const *inputs, int n, float **vecs_out, int *dim_out, char *err, size_t err_n);
 
 /* ---------- repo_index.c: semantic repository intelligence (Phase 1) ----------
  * Pure-C11 language-aware structural scanners (C/C++, Python, JS/TS, Rust, Go, Java/C#/Kotlin/Swift,
@@ -1169,6 +1176,10 @@ typedef struct {
     double build_ms;
     long long cache_bytes;
     char  cache_path[1200];
+    int   embed_count;     /* symbols with loaded embeddings */
+    int   embed_dim;       /* vector dimension (0 = none) */
+    long long embed_bytes; /* .emb cache size on disk */
+    char  embed_model[128];
 } idx_stats;
 
 repo_index *repo_index_open(const char *root);
@@ -1181,6 +1192,8 @@ void        repo_index_outline(repo_index *idx, const char *path, int max_lines,
 void        repo_index_search(repo_index *idx, const char *query, const char *kind, const char *path_prefix, int limit, sbuf *out);
 void        repo_index_symbol(repo_index *idx, const char *name, const char *file_hint, bool include_body, bool include_refs, sbuf *out);
 void        repo_index_stats(const repo_index *idx, idx_stats *st);
+int         repo_index_embed_sync(repo_index *idx, const char *model, int *embedded_new, int *reused, char *err, size_t err_n);
+void        repo_index_embed_clear(repo_index *idx);   /* drops in-memory vectors */
 void        tools_index_set(repo_index *idx);   /* the live index tools.c queries and marks dirty (NULL = none) */
 
 /* Pure helpers exposed for unit tests (tests/test_unit.c) */
@@ -1189,5 +1202,6 @@ int         sym_kind_parse(const char *s);      /* -1 if unknown */
 int         idx_tokenize_code(const char *text, size_t len, char **out, int max);   /* camelCase/snake_case split lowercase tokens; caller frees each */
 bool        idx_gitignore_match(const char *rules, const char *rel_path, bool is_dir);
 int         idx_scan_summary(const char *rel_path, const char *src, size_t len, sbuf *out);   /* scans one in-memory buffer and writes "kind:name:parent:start-end\n" lines */
+int         idx_rrf_merge(const int *bm25_ids, int n_bm25, const int *vec_ids, int n_vec, int k_rrf, int *out_ids, float *out_scores, int max_out);
 
 #endif
