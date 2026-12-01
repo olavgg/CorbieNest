@@ -6,24 +6,24 @@ NOT part of `make test` or `make test-integration`: this script invokes a real L
 and incurs small API costs) and must be run manually.
 
 Examples:
-    # Default: anthropic:claude-haiku-5, --effort low, Phase 1 (BM25+graph) vs --no-index
-    python3 tools/bench_index.py
+    # Default: unbiased generic suite (perf, build, deps, tests, architecture, security) on any repo
+    python3 tools/bench_index.py --model qwen3.8:latest --effort medium --trace
 
-    # Also test without AGENTS.md (simulates an unfamiliar repo with no hand-written map)
-    python3 tools/bench_index.py --no-agents-md
-
-    # Benchmark against ANY other repository (auto-uses repo-agnostic tasks)
+    # Run against ANY external repository using the same unbiased generic suite
     python3 tools/bench_index.py --repo /path/to/other-repo --model qwen3.8:latest --effort medium
 
-    # Run custom ad-hoc prompt(s) or a JSON task file against another repo
+    # Run CorbieNest-specific symbol-tracing suite (with expected-symbol accuracy checks)
+    python3 tools/bench_index.py --suite corbienest --model anthropic:claude-haiku-5 --effort low
+
+    # Strip AGENTS.md / CLAUDE.md to simulate an unfamiliar repo with no hand-written docs
+    python3 tools/bench_index.py --no-agents-md
+
+    # Run custom ad-hoc prompt(s) or a JSON task file against any repo
     python3 tools/bench_index.py --repo /path/to/other-repo --prompt "Trace authentication from request to DB"
     python3 tools/bench_index.py --repo /path/to/other-repo --tasks-file my_tasks.json
 
     # Include Phase 2 hybrid embeddings as a 3rd arm
     python3 tools/bench_index.py --embed nomic-embed-text
-
-    # Run a single task or use a different model
-    python3 tools/bench_index.py --tasks 1,2 --model anthropic:claude-haiku-5 --effort low
 """
 
 import argparse
@@ -36,7 +36,7 @@ import sys
 import tempfile
 import time
 
-DEFAULT_TASKS = [
+CORBIENEST_TASKS = [
     {
         "id": 1,
         "name": "thinking-cache-guard",
@@ -84,53 +84,70 @@ DEFAULT_TASKS = [
     },
 ]
 
+# Unbiased, repo-agnostic default suite covering broad engineering queries (perf, build, deps, tests,
+# architecture, error/security) so benchmarks work identically on any codebase without overfitting.
 GENERIC_TASKS = [
     {
         "id": 1,
-        "name": "entry-and-dispatch",
+        "name": "performance-analysis",
         "prompt": (
-            "Trace the main entry point and startup sequence of this repository from initialization to "
-            "primary request/command dispatch. Cite exact functions, classes, and file:line locations."
+            "Perform a performance analysis of this repository. Identify the hottest execution paths and "
+            "the biggest potential bottlenecks (repeated I/O, quadratic loops, excessive allocations, blocking calls, "
+            "or contention) and suggest concrete optimizations. Cite exact files, symbols, and line numbers."
         ),
         "expect": [],
     },
     {
         "id": 2,
-        "name": "core-data-flow",
+        "name": "build-analysis",
         "prompt": (
-            "Identify the core abstractions/data structures in this codebase and trace how data flows "
-            "across the primary execution pipeline across files. Cite exact symbols and file:line locations."
+            "Analyze the build, configuration, and packaging setup of this repository: build system, targets, "
+            "compiler/bundler flags, optional features, and any reproducibility or hygiene issues. "
+            "Cite exact build files and line numbers."
         ),
         "expect": [],
     },
     {
         "id": 3,
-        "name": "config-and-options",
+        "name": "dependency-audit",
         "prompt": (
-            "Trace how configuration settings, environment variables, or CLI flags are loaded, validated, "
-            "and applied across the codebase. Cite exact functions/symbols and file:line locations."
+            "Audit every external and vendored dependency in this repository based on repository files (no web search). "
+            "List where each dependency is declared or pinned, whether versions are locked or floating, and flag any "
+            "outdated, unpinned, duplicated, or risky dependencies with exact file:line citations."
         ),
         "expect": [],
     },
     {
         "id": 4,
-        "name": "error-handling",
+        "name": "test-coverage",
         "prompt": (
-            "Trace how errors, failures, or retries are handled and propagated along the main execution "
-            "path. Cite exact functions/methods and file:line locations."
+            "Analyze the test suite and test coverage of this repository: how tests are organized and run, "
+            "which modules and behaviors are well tested, and where the biggest coverage gaps or untested "
+            "error paths are. Cite exact test and source files."
         ),
         "expect": [],
     },
     {
         "id": 5,
-        "name": "central-call-chain",
+        "name": "architecture-flow",
         "prompt": (
-            "Find one of the most central or heavily referenced functions/classes in the repository, "
-            "trace its main callers and callees across files, and explain its role with exact file:line citations."
+            "Trace the main entry point, core abstractions, and primary cross-module execution flow of this "
+            "repository from startup to request/command completion. Cite exact files, symbols, and line numbers."
+        ),
+        "expect": [],
+    },
+    {
+        "id": 6,
+        "name": "error-and-security",
+        "prompt": (
+            "Audit error handling, input validation, and resource/security boundaries along the main execution paths "
+            "of this repository. Explain how failures and retries are handled and flag any gaps with exact file:line citations."
         ),
         "expect": [],
     },
 ]
+
+DEFAULT_TASKS = GENERIC_TASKS
 
 
 def is_corbienest_repo(repo_dir):
@@ -326,11 +343,14 @@ def main():
     ap.add_argument("--effort", default="low", help="Reasoning effort level (default: low; pass '' to omit)")
     ap.add_argument("--embed", default="", help="Optional Phase 2 embedding model to add a 3rd hybrid arm")
     ap.add_argument("--no-agents-md", action="store_true", help="Benchmark in a clean copy without AGENTS.md / CLAUDE.md / DOCUMENTATION.md")
-    ap.add_argument("--tasks", default="", help="Comma-separated task IDs to run (default: all)")
+    ap.add_argument("--suite", choices=("generic", "corbienest", "all"), default="generic",
+                    help="Task suite: generic (default, repo-agnostic: perf/build/deps/tests/arch/security), "
+                         "corbienest (5 CorbieNest symbol-tracing tasks), or all")
+    ap.add_argument("--tasks", default="", help="Comma-separated task IDs to run (default: all in suite)")
     ap.add_argument("--tasks-file", default="", help="JSON file of custom tasks: [{\"name\", \"prompt\", \"expect\": [...]}]")
     ap.add_argument("--prompt", action="append", default=[], help="Ad-hoc prompt to benchmark against --repo (repeatable)")
     ap.add_argument("--expect", default="", help="Comma-separated expected symbols for --prompt accuracy check (optional)")
-    ap.add_argument("--generic", action="store_true", help="Use repo-agnostic tasks even when targeting CorbieNest")
+    ap.add_argument("--generic", action="store_true", help="Alias for --suite generic (the default)")
     ap.add_argument("--trace", action="store_true", help="Print per-turn tool calls for each arm")
     ap.add_argument("--timeout", type=int, default=300, help="Per-run timeout in seconds (default: 300)")
     ap.add_argument("--json", dest="json_out", default="", help="Optional path to save full JSON results")
@@ -364,12 +384,20 @@ def main():
             print(f"error: failed to load --tasks-file {args.tasks_file}: {e}", file=sys.stderr)
             return 2
         task_source = f"file({args.tasks_file})"
-    elif args.generic or not is_corbienest_repo(repo_path):
-        all_tasks = GENERIC_TASKS
-        task_source = "generic"
     else:
-        all_tasks = DEFAULT_TASKS
-        task_source = "corbienest"
+        suite = "generic" if args.generic else args.suite
+        if suite in ("corbienest", "all") and not is_corbienest_repo(repo_path):
+            print(f"error: --suite {suite} requires the CorbieNest repo (use --suite generic for {repo_path})", file=sys.stderr)
+            return 2
+        if suite == "corbienest":
+            all_tasks = CORBIENEST_TASKS
+            task_source = "corbienest"
+        elif suite == "all":
+            all_tasks = [dict(t, id=i) for i, t in enumerate(GENERIC_TASKS + CORBIENEST_TASKS, 1)]
+            task_source = "all(generic+corbienest)"
+        else:
+            all_tasks = GENERIC_TASKS
+            task_source = "generic"
 
     want = None
     if args.tasks:
