@@ -12,6 +12,13 @@ Examples:
     # Also test without AGENTS.md (simulates an unfamiliar repo with no hand-written map)
     python3 tools/bench_index.py --no-agents-md
 
+    # Benchmark against ANY other repository (auto-uses repo-agnostic tasks)
+    python3 tools/bench_index.py --repo /path/to/other-repo --model qwen3.8:latest --effort medium
+
+    # Run custom ad-hoc prompt(s) or a JSON task file against another repo
+    python3 tools/bench_index.py --repo /path/to/other-repo --prompt "Trace authentication from request to DB"
+    python3 tools/bench_index.py --repo /path/to/other-repo --tasks-file my_tasks.json
+
     # Include Phase 2 hybrid embeddings as a 3rd arm
     python3 tools/bench_index.py --embed nomic-embed-text
 
@@ -77,16 +84,92 @@ DEFAULT_TASKS = [
     },
 ]
 
+GENERIC_TASKS = [
+    {
+        "id": 1,
+        "name": "entry-and-dispatch",
+        "prompt": (
+            "Trace the main entry point and startup sequence of this repository from initialization to "
+            "primary request/command dispatch. Cite exact functions, classes, and file:line locations."
+        ),
+        "expect": [],
+    },
+    {
+        "id": 2,
+        "name": "core-data-flow",
+        "prompt": (
+            "Identify the core abstractions/data structures in this codebase and trace how data flows "
+            "across the primary execution pipeline across files. Cite exact symbols and file:line locations."
+        ),
+        "expect": [],
+    },
+    {
+        "id": 3,
+        "name": "config-and-options",
+        "prompt": (
+            "Trace how configuration settings, environment variables, or CLI flags are loaded, validated, "
+            "and applied across the codebase. Cite exact functions/symbols and file:line locations."
+        ),
+        "expect": [],
+    },
+    {
+        "id": 4,
+        "name": "error-handling",
+        "prompt": (
+            "Trace how errors, failures, or retries are handled and propagated along the main execution "
+            "path. Cite exact functions/methods and file:line locations."
+        ),
+        "expect": [],
+    },
+    {
+        "id": 5,
+        "name": "central-call-chain",
+        "prompt": (
+            "Find one of the most central or heavily referenced functions/classes in the repository, "
+            "trace its main callers and callees across files, and explain its role with exact file:line citations."
+        ),
+        "expect": [],
+    },
+]
+
+
+def is_corbienest_repo(repo_dir):
+    return (
+        os.path.isfile(os.path.join(repo_dir, "src", "provider.c"))
+        and os.path.isfile(os.path.join(repo_dir, "src", "repo_index.c"))
+    )
+
+
+def load_tasks_file(path):
+    with open(path, encoding="utf-8") as f:
+        raw = json.load(f)
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("tasks file must contain a non-empty JSON array")
+    tasks = []
+    for i, item in enumerate(raw, 1):
+        if not isinstance(item, dict) or not item.get("prompt"):
+            raise ValueError(f"task #{i} must be an object with a non-empty 'prompt'")
+        tasks.append({
+            "id": int(item.get("id", i)),
+            "name": str(item.get("name") or f"task-{i}"),
+            "prompt": str(item["prompt"]),
+            "expect": [str(x) for x in (item.get("expect") or [])],
+        })
+    return tasks
+
 
 def prepare_workdir(repo_dir, strip_agents_md):
     """Return (workdir, cleanup_dir). When strip_agents_md is set, copies source files without AGENTS.md."""
     if not strip_agents_md:
         return repo_dir, None
     tmp = tempfile.mkdtemp(prefix="corbie_bench_repo_")
-    skip_dirs = {".git", ".corbienest", "build", "vendor", "__pycache__", "node_modules"}
-    skip_files = {"AGENTS.md", "CLAUDE.md", "CORBIENEST.md", "DOCUMENTATION.md"}
+    skip_dirs = {
+        ".git", ".corbienest", "build", "vendor", "__pycache__", "node_modules",
+        ".venv", "venv", "target", "dist", ".next", ".tox", ".pytest_cache", ".mypy_cache",
+    }
+    skip_files = {"AGENTS.md", "CLAUDE.md", "CORBIENEST.md", "DOCUMENTATION.md", "GEMINI.md", ".cursorrules"}
     for root, dirs, files in os.walk(repo_dir):
-        dirs[:] = [d for d in dirs if d not in skip_dirs]
+        dirs[:] = [d for d in dirs if d not in skip_dirs and not os.path.islink(os.path.join(root, d))]
         rel = os.path.relpath(root, repo_dir)
         dst_dir = tmp if rel == "." else os.path.join(tmp, rel)
         os.makedirs(dst_dir, exist_ok=True)
@@ -206,15 +289,26 @@ def fmt_tools(hist):
     return " ".join(f"{k}:{v}" for k, v in sorted(hist.items(), key=lambda kv: (-kv[1], kv[0])))
 
 
+def fmt_acc(hits, expect_n):
+    if expect_n <= 0:
+        return "n/a"
+    return f"{hits}/{expect_n}"
+
+
 def main():
+    default_bin = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "corbie")
     ap = argparse.ArgumentParser(description="Manual A/B token benchmark for CorbieNest Semantic Repository Intelligence.")
-    ap.add_argument("--bin", default="./corbie", help="Path to corbie binary (default: ./corbie)")
-    ap.add_argument("--repo", default=".", help="Repository directory to benchmark against (default: .)")
+    ap.add_argument("--bin", default=default_bin, help="Path to corbie binary (default: <corbienest>/corbie)")
+    ap.add_argument("--repo", default=".", help="Target repository directory to benchmark against (default: .)")
     ap.add_argument("--model", default="anthropic:claude-haiku-5", help="Model to benchmark (default: anthropic:claude-haiku-5)")
     ap.add_argument("--effort", default="low", help="Reasoning effort level (default: low; pass '' to omit)")
     ap.add_argument("--embed", default="", help="Optional Phase 2 embedding model to add a 3rd hybrid arm")
-    ap.add_argument("--no-agents-md", action="store_true", help="Benchmark in a clean copy without AGENTS.md / DOCUMENTATION.md")
-    ap.add_argument("--tasks", default="", help="Comma-separated task IDs to run (default: all 1..5)")
+    ap.add_argument("--no-agents-md", action="store_true", help="Benchmark in a clean copy without AGENTS.md / CLAUDE.md / DOCUMENTATION.md")
+    ap.add_argument("--tasks", default="", help="Comma-separated task IDs to run (default: all)")
+    ap.add_argument("--tasks-file", default="", help="JSON file of custom tasks: [{\"name\", \"prompt\", \"expect\": [...]}]")
+    ap.add_argument("--prompt", action="append", default=[], help="Ad-hoc prompt to benchmark against --repo (repeatable)")
+    ap.add_argument("--expect", default="", help="Comma-separated expected symbols for --prompt accuracy check (optional)")
+    ap.add_argument("--generic", action="store_true", help="Use repo-agnostic tasks even when targeting CorbieNest")
     ap.add_argument("--timeout", type=int, default=300, help="Per-run timeout in seconds (default: 300)")
     ap.add_argument("--json", dest="json_out", default="", help="Optional path to save full JSON results")
     args = ap.parse_args()
@@ -224,14 +318,40 @@ def main():
         print(f"error: binary not found at {bin_path} (run `make` first)", file=sys.stderr)
         return 2
 
+    repo_path = os.path.abspath(args.repo)
+    if not os.path.isdir(repo_path):
+        print(f"error: repo directory not found: {repo_path}", file=sys.stderr)
+        return 2
+
     if args.model.startswith(("anthropic:", "claude:")) and not os.environ.get("ANTHROPIC_API_KEY"):
         print("error: ANTHROPIC_API_KEY is not set in the environment", file=sys.stderr)
         return 2
 
+    if args.prompt:
+        exp = [x.strip() for x in args.expect.split(",") if x.strip()]
+        task_source = "custom(--prompt)"
+        all_tasks = [
+            {"id": i, "name": f"custom-{i}", "prompt": p, "expect": exp}
+            for i, p in enumerate(args.prompt, 1)
+        ]
+    elif args.tasks_file:
+        try:
+            all_tasks = load_tasks_file(args.tasks_file)
+        except Exception as e:
+            print(f"error: failed to load --tasks-file {args.tasks_file}: {e}", file=sys.stderr)
+            return 2
+        task_source = f"file({args.tasks_file})"
+    elif args.generic or not is_corbienest_repo(repo_path):
+        all_tasks = GENERIC_TASKS
+        task_source = "generic"
+    else:
+        all_tasks = DEFAULT_TASKS
+        task_source = "corbienest"
+
     want = None
     if args.tasks:
         want = {int(x.strip()) for x in args.tasks.split(",") if x.strip()}
-    tasks = [t for t in DEFAULT_TASKS if want is None or t["id"] in want]
+    tasks = [t for t in all_tasks if want is None or t["id"] in want]
     if not tasks:
         print("error: no matching tasks selected", file=sys.stderr)
         return 2
@@ -243,11 +363,11 @@ def main():
     if args.embed:
         arms.append(("hybrid", ["--embed", args.embed]))
 
-    workdir, cleanup = prepare_workdir(os.path.abspath(args.repo), args.no_agents_md)
+    workdir, cleanup = prepare_workdir(repo_path, args.no_agents_md)
     try:
         print(f"Benchmark: model={args.model} effort={args.effort or 'default'} "
-              f"repo={workdir} agents_md={'stripped' if args.no_agents_md else 'kept'}")
-        print(f"Arms: {', '.join(a[0] for a in arms)} | Tasks: {len(tasks)}\n")
+              f"repo={repo_path} agents_md={'stripped' if args.no_agents_md else 'kept'}")
+        print(f"Arms: {', '.join(a[0] for a in arms)} | Tasks: {len(tasks)} ({task_source})\n")
 
         results = []
         totals = {name: collections.Counter() for name, _ in arms}
@@ -263,11 +383,12 @@ def main():
                     continue
                 for k in ("prompt_tokens", "eff_input_tokens", "eval_tokens", "total_tokens", "model_calls", "tool_calls", "hits", "expect_n"):
                     totals[arm_name][k] += r[k]
+                totals[arm_name]["ok"] += 1
                 totals[arm_name]["duration_ms"] += int(r["duration_s"] * 1000)
                 print(
                     f"  {arm_name:<9} prompt={r['prompt_tokens']:>7,} (eff={r['eff_input_tokens']:>6,}) "
                     f"out={r['eval_tokens']:>5,} calls={r['model_calls']:>2} tools={r['tool_calls']:>2} "
-                    f"acc={r['hits']}/{r['expect_n']} {r['duration_s']:>5.1f}s  [{fmt_tools(r['tools'])}]"
+                    f"acc={fmt_acc(r['hits'], r['expect_n']):>4} {r['duration_s']:>5.1f}s  [{fmt_tools(r['tools'])}]"
                 )
             base = row["arms"].get("no-index", {})
             idxr = row["arms"].get("indexed", {})
@@ -283,31 +404,50 @@ def main():
             results.append(row)
 
         print("=== Summary (Aggregate Across Completed Tasks) ===")
-        hdr = f"{'arm':<10} {'prompt_tok':>11} {'eff_in_tok':>11} {'eval_tok':>9} {'total_tok':>11} {'calls':>6} {'tools':>6} {'acc':>7} {'time':>7}"
+        hdr = f"{'arm':<10} {'ok':>5} {'prompt_tok':>11} {'eff_in_tok':>11} {'eval_tok':>9} {'total_tok':>11} {'calls':>6} {'tools':>6} {'acc':>7} {'time':>7}"
         print(hdr)
         print("-" * len(hdr))
         for arm_name, _ in arms:
             c = totals[arm_name]
+            ok_str = f"{c['ok']}/{len(tasks)}"
+            acc_str = fmt_acc(c["hits"], c["expect_n"])
             print(
-                f"{arm_name:<10} {c['prompt_tokens']:>11,} {c['eff_input_tokens']:>11,} {c['eval_tokens']:>9,} "
+                f"{arm_name:<10} {ok_str:>5} {c['prompt_tokens']:>11,} {c['eff_input_tokens']:>11,} {c['eval_tokens']:>9,} "
                 f"{c['total_tokens']:>11,} {c['model_calls']:>6} {c['tool_calls']:>6} "
-                f"{c['hits']:>3}/{c['expect_n']:<3} {c['duration_ms']/1000.0:>6.1f}s"
+                f"{acc_str:>7} {c['duration_ms']/1000.0:>6.1f}s"
             )
-        b = totals["no-index"]
         for arm_name, _ in arms[1:]:
-            c = totals[arm_name]
+            pb = collections.Counter()
+            pc = collections.Counter()
+            paired = 0
+            for row in results:
+                rb = row["arms"].get("no-index", {})
+                rc = row["arms"].get(arm_name, {})
+                if not rb.get("error") and not rc.get("error"):
+                    paired += 1
+                    for k in ("prompt_tokens", "eff_input_tokens", "eval_tokens", "total_tokens", "model_calls", "tool_calls"):
+                        pb[k] += rb[k]
+                        pc[k] += rc[k]
+            pair_str = f"{paired}/{len(tasks)}"
             print(
-                f"vs base    {fmt_pct(b['prompt_tokens'], c['prompt_tokens']):>11} "
-                f"{fmt_pct(b['eff_input_tokens'], c['eff_input_tokens']):>11} "
-                f"{fmt_pct(b['eval_tokens'], c['eval_tokens']):>9} "
-                f"{fmt_pct(b['total_tokens'], c['total_tokens']):>11} "
-                f"{fmt_pct(b['model_calls'], c['model_calls']):>6} "
-                f"{fmt_pct(b['tool_calls'], c['tool_calls']):>6}   ({arm_name})"
+                f"vs base    {pair_str:>5} {fmt_pct(pb['prompt_tokens'], pc['prompt_tokens']):>11} "
+                f"{fmt_pct(pb['eff_input_tokens'], pc['eff_input_tokens']):>11} "
+                f"{fmt_pct(pb['eval_tokens'], pc['eval_tokens']):>9} "
+                f"{fmt_pct(pb['total_tokens'], pc['total_tokens']):>11} "
+                f"{fmt_pct(pb['model_calls'], pc['model_calls']):>6} "
+                f"{fmt_pct(pb['tool_calls'], pc['tool_calls']):>6}   ({arm_name}, paired)"
             )
 
         if args.json_out:
             with open(args.json_out, "w", encoding="utf-8") as f:
-                json.dump({"model": args.model, "effort": args.effort, "no_agents_md": args.no_agents_md, "results": results}, f, indent=2)
+                json.dump({
+                    "model": args.model,
+                    "effort": args.effort,
+                    "repo": repo_path,
+                    "task_source": task_source,
+                    "no_agents_md": args.no_agents_md,
+                    "results": results,
+                }, f, indent=2)
             print(f"\nSaved raw results to {args.json_out}")
         return 0
     finally:
