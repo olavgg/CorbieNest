@@ -2,7 +2,7 @@
   "mcpServers": {
     "codeindex": {
       "command": "codeindex",
-      "args": ["mcp"]
+      "args": ["mcp", "--allow-project-roots"]
     }
   }
 }

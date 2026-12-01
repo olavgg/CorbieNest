@@ -46,7 +46,7 @@ To share one warm cache across multiple agents (e.g. Corbie Nest, Claude Code, A
 | `code_search` | BM25 + centrality search across symbols/comments/bodies (auto-inlines `<= 10`L bodies) |
 | `code_symbol` | Inspect up to 10 comma-separated symbols in one call (exact bodies + call-site lines + callees) |
 
-The index is opened lazily on the first tool call (so MCP `initialize` responds in <1 ms) and refreshed incrementally before each query. By default, `codeindex mcp` is strictly local, offline, read-only, skips symlinks, respects `.gitignore`, and confines all `root` arguments to `--root` (default: cwd) to protect workspace boundaries (pass `--allow-any-root` only if you intentionally run one global server across unrelated directories).
+The index is opened lazily on the first tool call (so MCP `initialize` responds in <1 ms) and refreshed incrementally before each query. By default, `codeindex mcp` is strictly local, offline, read-only, skips symlinks, respects `.gitignore`, and confines all `root` arguments to `--root` (default: cwd). For global plugin installs where the host launches the MCP server in the plugin directory (such as Antigravity's `plugins/codeindex/mcp_config.json`), `--allow-project-roots` permits project directories passed via `root` while still blocking system directories (`/`, `/etc`, `/proc`, `/sys`, `/usr`, `/var`, bare `$HOME`) and sensitive dot-directories (`/.ssh`, `/.gnupg`, `/.aws`, `/.config`, etc.).
 
 ### Claude Code
 

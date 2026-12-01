@@ -1,10 +1,15 @@
 # Code Navigation with `codeindex`
 
-You have the `codeindex` MCP server (`code_map`, `code_outline`, `code_search`, `code_symbol`) backed by a fast local structural symbol and call-graph index. Use it to cut exploration turns and token usage:
+You have the `codeindex_codeindex` MCP server (`code_map`, `code_outline`, `code_search`, `code_symbol`) backed by a fast local structural symbol and call-graph index. Use it via `call_mcp_tool` instead of blind `grep`/`run_command` loops or reading whole files.
 
-- **Known symbol names** (from docs, stack traces, or the user's prompt): skip `code_search`/grep and call `code_symbol(name="fn1,fn2,...")` directly (batch up to 10 comma-separated names in one call) to get exact line-numbered source bodies, exact call-site lines for callers, and same-language callees in a single turn.
-- **Unfamiliar codebase or feature**: start with `code_map` (once per repo or subdirectory) or `code_search` (which automatically inlines short `<= 8`-line bodies for the top 3 hits), then batch-fetch only the longer functions you need with `code_symbol`. Use `code_outline` on unfamiliar large files before reading them.
-- **No double-reading**: do NOT follow up with file reads or grep for functions whose line-numbered bodies were already returned by `code_symbol` or `code_search`.
-- **Build and dependency manifests**: for `Makefile`, `package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod`, or lockfiles, read the file directly instead of calling `code_search`.
-- **Broad reviews** (performance, test coverage, architecture): inspect 3–5 targeted symbols or outlines rather than dumping many large functions into context.
-- **Workspace scope**: `codeindex mcp` is strictly local, offline, read-only, respects `.gitignore`, and stays confined to the active workspace root (or subdirectories inside it).
+**Important:** ALWAYS pass `"root": "<absolute path to the active workspace>"` in `Arguments` (plugin MCP servers start in the plugin directory, not the workspace). You do NOT need to read tool schema files first — use these exact signatures:
+- `call_mcp_tool(ServerName="codeindex_codeindex", ToolName="code_map", Arguments={"root": "<ws>", "budget": 2000})` (optional `"subpath": "src"`)
+- `call_mcp_tool(ServerName="codeindex_codeindex", ToolName="code_outline", Arguments={"root": "<ws>", "path": "src/foo.c", "max_lines": 120})`
+- `call_mcp_tool(ServerName="codeindex_codeindex", ToolName="code_search", Arguments={"root": "<ws>", "query": "...", "path": "src/", "limit": 10})` (auto-inlines short `<= 8`-line bodies for top 3 hits)
+- `call_mcp_tool(ServerName="codeindex_codeindex", ToolName="code_symbol", Arguments={"root": "<ws>", "name": "fn1,fn2,fn3", "include_body": true, "include_refs": true})` (batch up to 10 comma-separated names in one call)
+
+Guidelines:
+- **Known symbol names** (from docs, stack traces, or prompt): skip `code_search`/`grep` and call `code_symbol` directly (batched) to get exact line-numbered source bodies, exact call-site lines for callers, and same-language callees in one turn.
+- **Unfamiliar code or broad reviews** (performance, coverage, architecture): start with `code_map` or `code_search`, then inspect 3–5 targeted symbols via batched `code_symbol` instead of running shell `grep` or reading whole files.
+- **No double-reading**: do NOT follow up with `read_file` or shell `grep` on functions whose line-numbered bodies were already returned by `code_symbol` or `code_search`.
+- **Build & dependency manifests**: for `Makefile`, `package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod`, or lockfiles, use `read_file` directly instead of `code_search`.

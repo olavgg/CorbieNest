@@ -20,7 +20,7 @@ description: >-
    - `callees:` lists same-language functions/methods only.
    - Pass `include_body=false` when you only need the call graph.
 4. **Inspect one large file's structure**: call `code_outline(path="path/to/file")` before reading arbitrary line ranges.
-5. **Subdirectory or workspace roots**: `codeindex mcp` is strictly local, offline, read-only, and confined to its configured `--root` (default: current working directory). Pass `root` only for a subdirectory inside that workspace (unless launched with `--allow-any-root`).
+5. **Always pass `root`**: Antigravity launches plugin MCP servers in the plugin directory, so pass `"root": "<active workspace absolute path>"` on every `code_*` call. `codeindex mcp --allow-project-roots` is strictly local, offline, read-only, skips symlinks, respects `.gitignore`, and blocks system directories (`/`, `/etc`, `/proc`, `/sys`, bare `$HOME`, `/.ssh`, `/.config`, etc.).
 
 ## CLI & cache diagnostics
 

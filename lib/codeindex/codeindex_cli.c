@@ -38,7 +38,7 @@ static void usage(FILE *f) {
         "  stats                                                Print index statistics and cache path\n"
         "  refresh [--force]                                    Refresh index cache on disk\n"
         "  clear-cache                                          Delete cached index files for --root\n"
-        "  mcp [--allow-any-root]                               Run JSON-RPC 2.0 MCP server over stdio (confined to --root by default)\n",
+        "  mcp [--allow-project-roots | --allow-any-root]       Run JSON-RPC 2.0 MCP server over stdio\n",
         CODEINDEX_VERSION);
 }
 
@@ -160,7 +160,9 @@ static void mcp_send_error(const cJSON *id, int code, const char *message) {
 typedef struct {
     char        base_root[PATH_MAX];
     const char *cache_dir;
+    bool        allow_project_roots;
     bool        allow_any_root;
+    bool        base_is_plugin_dir;
     codeindex  *idx;
     char        open_root[PATH_MAX];
 } mcp_state;
@@ -173,7 +175,56 @@ static bool path_within_base(const char *path, const char *base) {
     return path[bl] == 0 || path[bl] == '/';
 }
 
+static bool file_exists_in(const char *dir, const char *name) {
+    char p[PATH_MAX];
+    if (snprintf(p, sizeof p, "%s/%s", dir, name) >= (int)sizeof p) return false;
+    return access(p, F_OK) == 0;
+}
+
+static bool is_safe_project_root(const char *abs) {
+    if (!abs || abs[0] != '/' || abs[1] == 0) return false;
+    static const char *const BLOCKED_PREFIXES[] = {
+        "/etc", "/proc", "/sys", "/dev", "/boot", "/root", "/bin", "/sbin", "/lib", "/lib64", "/usr", "/var", NULL
+    };
+    for (int i = 0; BLOCKED_PREFIXES[i]; i++) {
+        if (path_within_base(abs, BLOCKED_PREFIXES[i])) return false;
+    }
+    const char *home = getenv("HOME");
+    if (home && *home) {
+        char *ah = realpath(home, NULL);
+        if (ah) {
+            bool same = strcmp(abs, ah) == 0;
+            free(ah);
+            if (same) return false;   /* never index bare $HOME */
+        }
+    }
+    /* Reject hidden/sensitive dot-directories like /.ssh, /.gnupg, /.aws, /.config */
+    for (const char *p = abs; *p; p++) {
+        if (p[0] == '/' && p[1] == '.') {
+            if (!strncmp(p, "/.ssh", 5) || !strncmp(p, "/.gnupg", 7) || !strncmp(p, "/.aws", 5) ||
+                !strncmp(p, "/.kube", 6) || !strncmp(p, "/.config", 8) || !strncmp(p, "/.docker", 8) ||
+                !strncmp(p, "/.local", 7) || !strncmp(p, "/.cache", 7))
+                return false;
+        }
+    }
+    return true;
+}
+
+static void maybe_set_root_from_uri(mcp_state *st, const char *uri) {
+    if (!uri || !*uri) return;
+    if (!strncmp(uri, "file://", 7)) uri += 7;
+    char *abs = realpath(uri, NULL);
+    if (!abs) return;
+    snprintf(st->base_root, sizeof st->base_root, "%s", abs);
+    st->base_is_plugin_dir = file_exists_in(st->base_root, "plugin.json") && file_exists_in(st->base_root, "mcp_config.json");
+    free(abs);
+}
+
 static codeindex *mcp_get_index(mcp_state *st, const char *req_root, char *err, size_t err_n) {
+    if ((!req_root || !*req_root) && st->base_is_plugin_dir) {
+        snprintf(err, err_n, "error: pass 'root' (absolute path to your workspace directory) because codeindex mcp started in its plugin directory");
+        return NULL;
+    }
     const char *want = (req_root && *req_root) ? req_root : st->base_root;
     char *abs = realpath(want && *want ? want : ".", NULL);
     if (!abs) {
@@ -181,9 +232,11 @@ static codeindex *mcp_get_index(mcp_state *st, const char *req_root, char *err, 
         return NULL;
     }
     if (!st->allow_any_root && !path_within_base(abs, st->base_root)) {
-        snprintf(err, err_n, "error: requested root is outside the allowed workspace (%s)", st->base_root);
-        free(abs);
-        return NULL;
+        if (!st->allow_project_roots || !is_safe_project_root(abs)) {
+            snprintf(err, err_n, "error: requested root is outside the allowed workspace (%s)", st->base_root);
+            free(abs);
+            return NULL;
+        }
     }
     if (st->idx && strcmp(st->open_root, abs) == 0) {
         free(abs);
@@ -199,7 +252,7 @@ static codeindex *mcp_get_index(mcp_state *st, const char *req_root, char *err, 
     return st->idx;
 }
 
-static int run_mcp(const char *root, const char *cache_dir, bool allow_any_root) {
+static int run_mcp(const char *root, const char *cache_dir, bool allow_project_roots, bool allow_any_root) {
     mcp_state st;
     memset(&st, 0, sizeof st);
     char *abs_base = realpath(root && *root ? root : ".", NULL);
@@ -207,7 +260,9 @@ static int run_mcp(const char *root, const char *cache_dir, bool allow_any_root)
     snprintf(st.base_root, sizeof st.base_root, "%s", abs_base);
     free(abs_base);
     st.cache_dir = cache_dir;
+    st.allow_project_roots = allow_project_roots;
     st.allow_any_root = allow_any_root;
+    st.base_is_plugin_dir = file_exists_in(st.base_root, "plugin.json") && file_exists_in(st.base_root, "mcp_config.json");
 
     char *line = NULL;
     size_t cap = 0;
@@ -233,6 +288,15 @@ static int run_mcp(const char *root, const char *cache_dir, bool allow_any_root)
         }
 
         if (!strcmp(method, "initialize")) {
+            /* Pick up workspace root if the client supplies rootPath / rootUri / workspaceFolders */
+            const char *rp = jstr(params, "rootPath", NULL);
+            if (!rp) rp = jstr(params, "rootUri", NULL);
+            if (!rp && params) {
+                const cJSON *wf = cJSON_GetObjectItemCaseSensitive(params, "workspaceFolders");
+                if (wf && cJSON_IsArray(wf) && cJSON_GetArraySize(wf) > 0)
+                    rp = jstr(cJSON_GetArrayItem(wf, 0), "uri", NULL);
+            }
+            if (rp) maybe_set_root_from_uri(&st, rp);
             const char *pv = jstr(params, "protocolVersion", "2024-11-05");
             cJSON *res = cJSON_CreateObject();
             cJSON_AddStringToObject(res, "protocolVersion", pv);
@@ -319,18 +383,20 @@ int main(int argc, char **argv) {
     if (i >= argc) { usage(stderr); return 2; }
     const char *cmd = argv[i++];
 
-    /* Allow --root / --cache-dir / --allow-any-root after the subcommand too (common for MCP configs) */
+    /* Allow --root / --cache-dir / --allow-project-roots / --allow-any-root after mcp */
     if (!strcmp(cmd, "mcp")) {
+        bool allow_project_roots = false;
         bool allow_any_root = false;
         while (i < argc) {
             if ((!strcmp(argv[i], "-r") || !strcmp(argv[i], "--root")) && i + 1 < argc) { root = argv[++i]; i++; continue; }
             if (!strcmp(argv[i], "--cache-dir") && i + 1 < argc) { cache_dir = argv[++i]; i++; continue; }
+            if (!strcmp(argv[i], "--allow-project-roots")) { allow_project_roots = true; i++; continue; }
             if (!strcmp(argv[i], "--allow-any-root")) { allow_any_root = true; i++; continue; }
             if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { usage(stdout); return 0; }
             fprintf(stderr, "codeindex mcp: unknown option '%s'\n", argv[i]);
             return 2;
         }
-        return run_mcp(root, cache_dir, allow_any_root);
+        return run_mcp(root, cache_dir, allow_project_roots, allow_any_root);
     }
 
     if (!strcmp(cmd, "clear-cache")) {
