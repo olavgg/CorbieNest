@@ -18,7 +18,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#define CODEINDEX_VERSION "1.0.0"
+#define CODEINDEX_VERSION "0.1.0"
 
 static void usage(FILE *f) {
     fprintf(f,

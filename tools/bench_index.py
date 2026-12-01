@@ -9,6 +9,9 @@ Examples:
     # Default: unbiased generic suite (perf, build, deps, tests, architecture, security) on any repo
     python3 tools/bench_index.py --model qwen3.8:latest --effort medium --trace
 
+    # Run with Antigravity CLI (agy) and model hydrogen (toggles the codeindex plugin)
+    python3 tools/bench_index.py --agent agy --model hydrogen --effort medium --trace
+
     # Run against ANY external repository using the same unbiased generic suite
     python3 tools/bench_index.py --repo /path/to/other-repo --model qwen3.8:latest --effort medium
 
@@ -353,6 +356,306 @@ def run_one(bin_path, workdir, model, effort, prompt, expect, extra_args, timeou
         shutil.rmtree(cfg, ignore_errors=True)
 
 
+def _format_agy_tool_call(tc):
+    """Normalize an Antigravity tool call dict into (tool_name, brief_arg)."""
+    name = tc.get("name") or (tc.get("function") or {}).get("name") or ""
+    args = tc.get("args") or tc.get("arguments") or (tc.get("function") or {}).get("arguments") or {}
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except Exception:
+            args = {}
+    if not isinstance(args, dict):
+        args = {}
+    # Unwrap lazy MCP wrapper call_mcp_tool -> actual tool name (e.g. code_symbol)
+    if name == "call_mcp_tool":
+        tname = str(args.get("ToolName") or "").strip('"')
+        inner = args.get("Arguments")
+        if isinstance(inner, str):
+            try:
+                inner = json.loads(inner)
+            except Exception:
+                inner = {}
+        if tname:
+            name = tname
+            if isinstance(inner, dict):
+                args = inner
+    brief = ""
+    for k in ("name", "query", "pattern", "Path", "path", "CommandLine", "command", "subpath"):
+        if args.get(k):
+            brief = str(args[k]).strip('"').replace("\n", " ")
+            break
+    if len(brief) > 48:
+        brief = brief[:45] + "..."
+    return name, brief
+
+
+def _parse_agy_transcript(transcript_path):
+    """Extract exact per-turn tokens, model calls, tool histogram, and trace from an agy transcript.jsonl."""
+    if not transcript_path or not os.path.isfile(transcript_path):
+        return None
+    prompt_tok = 0
+    cache_read = 0
+    eval_tok = 0
+    model_calls = 0
+    tools = collections.Counter()
+    trace = []
+    try:
+        with open(transcript_path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except Exception:
+                    continue
+                if ev.get("type") != "PLANNER_RESPONSE" and ev.get("source") != "MODEL":
+                    continue
+                if "input_tokens" in ev or "output_tokens" in ev:
+                    model_calls += 1
+                    prompt_tok += int(ev.get("input_tokens") or 0)
+                    cache_read += int(ev.get("cache_read_tokens") or 0)
+                    eval_tok += int(ev.get("output_tokens") or 0) + int(ev.get("thinking_tokens") or 0)
+                tcs = ev.get("tool_calls") or []
+                if tcs:
+                    turn = []
+                    for tc in tcs:
+                        fn, brief = _format_agy_tool_call(tc)
+                        if not fn:
+                            continue
+                        tools[fn] += 1
+                        turn.append(f"{fn}({brief})" if brief else f"{fn}()")
+                    if turn:
+                        trace.append(turn)
+    except Exception:
+        return None
+    return {
+        "prompt_tokens": prompt_tok,
+        "cache_read": cache_read,
+        "eval_tokens": eval_tok,
+        "model_calls": model_calls,
+        "tool_calls": sum(tools.values()),
+        "tools": dict(tools),
+        "trace": trace,
+    }
+
+
+def parse_agy_output(raw_stdout):
+    """Parse agy --output-format stream-json (or json) stdout into metrics."""
+    conv_id = ""
+    result_txt = ""
+    is_error = False
+    usage = {}
+    num_turns = 0
+    step_prompt = 0
+    step_cr = 0
+    step_eval = 0
+    step_calls = 0
+    tools = collections.Counter()
+    trace = []
+    seen_step_tools = set()
+
+    for line in (raw_stdout or "").splitlines():
+        line = line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(ev, dict):
+            continue
+
+        # Handle nested event envelopes ({"event": "result", "result": {...}}) and flat objects
+        payload = ev
+        etype = ev.get("event") or ev.get("type") or ""
+        if etype and isinstance(ev.get(etype), dict):
+            payload = ev[etype]
+
+        cid = payload.get("conversation_id") or ev.get("conversation_id") or payload.get("session_id")
+        if cid:
+            conv_id = str(cid)
+
+        # Tool calls in stream events
+        tcs = payload.get("tool_calls") or ev.get("tool_calls") or []
+        if not tcs and isinstance(payload.get("tool_info"), dict):
+            tcs = [payload["tool_info"]]
+        if tcs:
+            sidx = payload.get("step_index", ev.get("step_index", len(trace)))
+            turn = []
+            for idx_tc, tc in enumerate(tcs):
+                key = (sidx, idx_tc, tc.get("id") or tc.get("name"))
+                if key in seen_step_tools:
+                    continue
+                seen_step_tools.add(key)
+                fn, brief = _format_agy_tool_call(tc)
+                if not fn:
+                    continue
+                tools[fn] += 1
+                turn.append(f"{fn}({brief})" if brief else f"{fn}()")
+            if turn:
+                trace.append(turn)
+
+        # Per-step token metrics if present
+        if etype in ("step_update", "PLANNER_RESPONSE") and ("input_tokens" in payload or "output_tokens" in payload):
+            step_calls += 1
+            step_prompt += int(payload.get("input_tokens") or 0)
+            step_cr += int(payload.get("cache_read_tokens") or 0)
+            step_eval += int(payload.get("output_tokens") or 0) + int(payload.get("thinking_tokens") or 0)
+
+        # Final result envelope
+        if etype == "result" or "response" in payload or "usage" in payload or "status" in payload:
+            u = payload.get("usage") or ev.get("usage")
+            if isinstance(u, dict) and u:
+                usage = u
+            nt = payload.get("num_turns") or ev.get("num_turns") or payload.get("model_calls")
+            if nt:
+                num_turns = int(nt)
+            txt = payload.get("response") or payload.get("result") or payload.get("output")
+            if isinstance(txt, str) and txt:
+                result_txt = txt
+            st = str(payload.get("status") or ev.get("status") or "").upper()
+            if st in ("ERROR", "FAILED", "CANCELLED") or payload.get("is_error") or ev.get("error"):
+                is_error = True
+
+    prompt_tok = int(usage.get("input_tokens") or usage.get("prompt_tokens") or step_prompt)
+    cr = int(usage.get("cache_read_tokens") or usage.get("cache_read_input_tokens") or step_cr)
+    cw = int(usage.get("cache_creation_input_tokens") or usage.get("cache_write_tokens") or 0)
+    eval_tok = int(usage.get("output_tokens") or usage.get("eval_tokens") or 0) + int(usage.get("thinking_tokens") or 0)
+    if eval_tok == 0:
+        eval_tok = step_eval
+    model_calls = num_turns or step_calls or len(trace)
+    return {
+        "conversation_id": conv_id,
+        "result": result_txt,
+        "error": is_error,
+        "prompt_tokens": prompt_tok,
+        "cache_read": cr,
+        "cache_write": cw,
+        "eval_tokens": eval_tok,
+        "model_calls": model_calls,
+        "tool_calls": sum(tools.values()),
+        "tools": dict(tools),
+        "trace": trace,
+    }
+
+
+def agy_plugin_state(agy_bin, plugin_name):
+    """Return True/False if plugin is installed, or None if not found."""
+    p = subprocess.run([agy_bin, "plugin", "list", "--json"], capture_output=True, text=True)
+    if p.returncode != 0:
+        return None
+    try:
+        items = json.loads(p.stdout)
+    except Exception:
+        return None
+    for item in items:
+        if isinstance(item, dict) and item.get("name") == plugin_name:
+            return bool(item.get("enabled", True))
+    return None
+
+
+def agy_set_plugin(agy_bin, plugin_name, enabled):
+    sub = "enable" if enabled else "disable"
+    p = subprocess.run([agy_bin, "plugin", sub, plugin_name], capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"{agy_bin} plugin {sub} {plugin_name} failed: {(p.stderr or p.stdout).strip()}")
+
+
+def run_one_agy(agy_bin, plugin_name, workdir, model, effort, prompt, expect, enable_plugin, timeout_s, agy_data_dir):
+    """Run one isolated agy -p invocation in plan mode with the codeindex plugin toggled."""
+    agy_set_plugin(agy_bin, plugin_name, enable_plugin)
+    cmd = [
+        agy_bin,
+        "--model", model,
+        "--mode", "plan",
+        "--dangerously-skip-permissions",
+        "--output-format", "stream-json",
+        "--print-timeout", f"{timeout_s}s",
+    ]
+    if effort:
+        cmd += ["--effort", effort]
+    cmd += ["-p", prompt]
+    t0 = time.monotonic()
+    try:
+        p = subprocess.run(cmd, cwd=workdir, capture_output=True, text=True, timeout=timeout_s + 15)
+    except subprocess.TimeoutExpired as e:
+        dt = time.monotonic() - t0
+        partial = parse_agy_output(e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or ""))
+        res = {
+            "error": True,
+            "rc": 124,
+            "stderr": f"timed out after {timeout_s}s (increase with --timeout)",
+            "duration_s": round(dt, 2),
+        }
+        if partial["model_calls"] or partial["tool_calls"] or partial["prompt_tokens"]:
+            res["stderr"] = (
+                f"timed out after {timeout_s}s "
+                f"(before timeout: prompt={partial['prompt_tokens']:,} calls={partial['model_calls']} "
+                f"tools={partial['tool_calls']} [{fmt_tools(partial['tools'])}])"
+            )
+            res["trace"] = partial["trace"]
+        return res
+
+    dt = time.monotonic() - t0
+    out = p.stdout.strip()
+    if p.returncode != 0 or not out:
+        return {
+            "error": True,
+            "rc": p.returncode,
+            "stderr": (p.stderr or out)[-400:],
+            "duration_s": round(dt, 2),
+        }
+
+    m = parse_agy_output(out)
+    # Optionally enrich from agy's transcript.jsonl if user pointed --agy-data-dir / $AGY_DATA_DIR
+    data_dir = agy_data_dir or os.environ.get("AGY_DATA_DIR", "")
+    if data_dir and m["conversation_id"]:
+        tpath = os.path.join(data_dir, "brain", m["conversation_id"], ".system_generated", "logs", "transcript.jsonl")
+        tr = _parse_agy_transcript(tpath)
+        if tr:
+            if m["prompt_tokens"] == 0:
+                m["prompt_tokens"] = tr["prompt_tokens"]
+            if m["cache_read"] == 0:
+                m["cache_read"] = tr["cache_read"]
+            if m["eval_tokens"] == 0:
+                m["eval_tokens"] = tr["eval_tokens"]
+            if m["model_calls"] == 0:
+                m["model_calls"] = tr["model_calls"]
+            if m["tool_calls"] == 0 and tr["tool_calls"] > 0:
+                m["tool_calls"] = tr["tool_calls"]
+                m["tools"] = tr["tools"]
+                m["trace"] = tr["trace"]
+
+    prompt_tok = m["prompt_tokens"]
+    cr = m["cache_read"]
+    cw = m["cache_write"]
+    eval_tok = m["eval_tokens"]
+    uncached = max(0, prompt_tok - cr - cw)
+    eff_in = int(round(uncached + 0.10 * cr + 1.25 * cw))
+    result_txt = m["result"] or ""
+    hits = sum(1 for kw in expect if kw in result_txt)
+    return {
+        "error": m["error"],
+        "prompt_tokens": prompt_tok,
+        "cache_read": cr,
+        "cache_write": cw,
+        "eff_input_tokens": eff_in,
+        "eval_tokens": eval_tok,
+        "total_tokens": prompt_tok + eval_tok,
+        "model_calls": m["model_calls"],
+        "tool_calls": m["tool_calls"],
+        "tools": m["tools"],
+        "trace": m["trace"],
+        "conversation_id": m["conversation_id"],
+        "duration_s": round(dt, 2),
+        "hits": hits,
+        "expect_n": len(expect),
+        "result_len": len(result_txt),
+    }
+
+
 def fmt_pct(base, cur):
     if base <= 0:
         return "n/a"
@@ -374,12 +677,17 @@ def fmt_acc(hits, expect_n):
 
 def main():
     default_bin = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "corbie")
-    ap = argparse.ArgumentParser(description="Manual A/B token benchmark for CorbieNest Semantic Repository Intelligence.")
+    ap = argparse.ArgumentParser(description="Manual A/B token benchmark for Semantic Repository Intelligence (corbie or agy).")
+    ap.add_argument("--agent", choices=("corbie", "agy"), default="corbie",
+                    help="Coding agent to benchmark: corbie (default) or agy (Antigravity CLI with codeindex plugin)")
     ap.add_argument("--bin", default=default_bin, help="Path to corbie binary (default: <corbienest>/corbie)")
+    ap.add_argument("--agy-bin", default="agy", help="Path or command name for Antigravity CLI when --agent agy (default: agy)")
+    ap.add_argument("--plugin-name", default="codeindex", help="Antigravity plugin name to toggle when --agent agy (default: codeindex)")
+    ap.add_argument("--agy-data-dir", default="", help="Optional Antigravity data dir (containing brain/<id>/.../transcript.jsonl) for extra tool traces")
     ap.add_argument("--repo", default=".", help="Target repository directory to benchmark against (default: .)")
-    ap.add_argument("--model", default="anthropic:claude-haiku-5", help="Model to benchmark (default: anthropic:claude-haiku-5)")
+    ap.add_argument("--model", default="", help="Model to benchmark (default: anthropic:claude-haiku-5 for corbie, hydrogen for agy)")
     ap.add_argument("--effort", default="low", help="Reasoning effort level (default: low; pass '' to omit)")
-    ap.add_argument("--embed", default="", help="Optional Phase 2 embedding model to add a 3rd hybrid arm")
+    ap.add_argument("--embed", default="", help="Optional Phase 2 embedding model to add a 3rd hybrid arm (corbie only)")
     ap.add_argument("--no-agents-md", action="store_true", help="Benchmark in a clean copy without AGENTS.md / CLAUDE.md / DOCUMENTATION.md")
     ap.add_argument("--suite", choices=("generic", "corbienest", "all"), default="generic",
                     help="Task suite: generic (default, repo-agnostic: perf/build/deps/tests/arch/security), "
@@ -394,18 +702,33 @@ def main():
     ap.add_argument("--json", dest="json_out", default="", help="Optional path to save full JSON results")
     args = ap.parse_args()
 
+    if not args.model:
+        args.model = "hydrogen" if args.agent == "agy" else "anthropic:claude-haiku-5"
+
     bin_path = os.path.abspath(args.bin)
-    if not os.path.isfile(bin_path):
-        print(f"error: binary not found at {bin_path} (run `make` first)", file=sys.stderr)
-        return 2
+    agy_bin = args.agy_bin
+    orig_plugin_enabled = None
+    if args.agent == "corbie":
+        if not os.path.isfile(bin_path):
+            print(f"error: binary not found at {bin_path} (run `make` first)", file=sys.stderr)
+            return 2
+        if args.model.startswith(("anthropic:", "claude:")) and not os.environ.get("ANTHROPIC_API_KEY"):
+            print("error: ANTHROPIC_API_KEY is not set in the environment", file=sys.stderr)
+            return 2
+    else:
+        if not (os.path.isfile(agy_bin) or shutil.which(agy_bin)):
+            print(f"error: agy binary not found: {agy_bin}", file=sys.stderr)
+            return 2
+        orig_plugin_enabled = agy_plugin_state(agy_bin, args.plugin_name)
+        if orig_plugin_enabled is None:
+            print(f"error: Antigravity plugin '{args.plugin_name}' is not installed (run `agy plugin install ./plugins/codeindex`)", file=sys.stderr)
+            return 2
+        if args.embed:
+            print("warning: --embed is ignored with --agent agy", file=sys.stderr)
 
     repo_path = os.path.abspath(args.repo)
     if not os.path.isdir(repo_path):
         print(f"error: repo directory not found: {repo_path}", file=sys.stderr)
-        return 2
-
-    if args.model.startswith(("anthropic:", "claude:")) and not os.environ.get("ANTHROPIC_API_KEY"):
-        print("error: ANTHROPIC_API_KEY is not set in the environment", file=sys.stderr)
         return 2
 
     if args.prompt:
@@ -445,16 +768,22 @@ def main():
         print("error: no matching tasks selected", file=sys.stderr)
         return 2
 
-    arms = [
-        ("no-index", ["--no-index"]),
-        ("indexed", []),
-    ]
-    if args.embed:
-        arms.append(("hybrid", ["--embed", args.embed]))
+    if args.agent == "agy":
+        arms = [
+            ("no-index", False),
+            ("indexed", True),
+        ]
+    else:
+        arms = [
+            ("no-index", ["--no-index"]),
+            ("indexed", []),
+        ]
+        if args.embed:
+            arms.append(("hybrid", ["--embed", args.embed]))
 
     workdir, cleanup = prepare_workdir(repo_path, args.no_agents_md)
     try:
-        print(f"Benchmark: model={args.model} effort={args.effort or 'default'} "
+        print(f"Benchmark: agent={args.agent} model={args.model} effort={args.effort or 'default'} "
               f"repo={repo_path} agents_md={'stripped' if args.no_agents_md else 'kept'}")
         print(f"Arms: {', '.join(a[0] for a in arms)} | Tasks: {len(tasks)} ({task_source})\n")
 
@@ -465,7 +794,11 @@ def main():
             print(f"=== Task {t['id']}: {t['name']} ===", flush=True)
             row = {"id": t["id"], "name": t["name"], "arms": {}}
             for arm_name, extra in arms:
-                r = run_one(bin_path, workdir, args.model, args.effort, t["prompt"], t["expect"], extra, args.timeout)
+                if args.agent == "agy":
+                    r = run_one_agy(agy_bin, args.plugin_name, workdir, args.model, args.effort,
+                                    t["prompt"], t["expect"], extra, args.timeout, args.agy_data_dir)
+                else:
+                    r = run_one(bin_path, workdir, args.model, args.effort, t["prompt"], t["expect"], extra, args.timeout)
                 row["arms"][arm_name] = r
                 if r.get("error"):
                     print(f"  {arm_name:<9} ERROR (rc={r.get('rc')}): {r.get('stderr', '')}", flush=True)
@@ -541,6 +874,7 @@ def main():
         if args.json_out:
             with open(args.json_out, "w", encoding="utf-8") as f:
                 json.dump({
+                    "agent": args.agent,
                     "model": args.model,
                     "effort": args.effort,
                     "repo": repo_path,
@@ -551,6 +885,11 @@ def main():
             print(f"\nSaved raw results to {args.json_out}")
         return 0
     finally:
+        if args.agent == "agy" and orig_plugin_enabled is not None:
+            try:
+                agy_set_plugin(agy_bin, args.plugin_name, orig_plugin_enabled)
+            except Exception as e:
+                print(f"warning: failed to restore plugin '{args.plugin_name}': {e}", file=sys.stderr)
         if cleanup:
             shutil.rmtree(cleanup, ignore_errors=True)
 
