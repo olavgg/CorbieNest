@@ -477,10 +477,14 @@ def main():
                     totals[arm_name][k] += r[k]
                 totals[arm_name]["ok"] += 1
                 totals[arm_name]["duration_ms"] += int(r["duration_s"] * 1000)
+                tool_note = fmt_tools(r["tools"])
+                hist_sum = sum(r["tools"].values())
+                if r["tool_calls"] > hist_sum:
+                    tool_note += f" (compacted: +{r['tool_calls'] - hist_sum} earlier)"
                 print(
                     f"  {arm_name:<9} prompt={r['prompt_tokens']:>7,} (eff={r['eff_input_tokens']:>6,}) "
                     f"out={r['eval_tokens']:>5,} calls={r['model_calls']:>2} tools={r['tool_calls']:>2} "
-                    f"acc={fmt_acc(r['hits'], r['expect_n']):>4} {r['duration_s']:>5.1f}s  [{fmt_tools(r['tools'])}]",
+                    f"acc={fmt_acc(r['hits'], r['expect_n']):>4} {r['duration_s']:>5.1f}s  [{tool_note}]",
                     flush=True,
                 )
                 if args.trace and r.get("trace"):

@@ -1707,6 +1707,7 @@ static char *build_system_prompt(void) {
             "skip code_search/grep and call code_symbol(name=\"fn1,fn2,...\") directly (up to 10 names in one call) to get exact line-numbered bodies and call-site lines in a single turn. "
             "For unfamiliar code, start with code_search (which already inlines short <=10-line bodies) or code_outline, then batch-fetch only the longer functions you need with code_symbol; "
             "for build/dependency manifests (Makefile, package.json, Cargo.toml, pyproject.toml, go.mod), use list_dir/read_file directly. "
+            "For broad reviews (performance, coverage, architecture), inspect 3-5 targeted symbols or outlines rather than dumping many large functions. "
             "Do NOT re-read or re-grep functions already returned by code_search/code_symbol, and stop exploring once you have the exact lines needed to answer.\n");
         else sb_puts(&b,
             "- Explore first: use list_dir / grep / read_file to understand relevant code before changing it.\n");
