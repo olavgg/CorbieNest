@@ -3808,25 +3808,32 @@ static void test_repo_index(void) {
         CHECK(map && strstr(map, "core.c") && strstr(map, "app.c") && !strstr(map, "ignored.c") && !strstr(map, "bin.c"));
         free(map);
 
-        /* Outline on file */
+        /* Outline on single file and batched comma-separated files */
         sbuf out; sb_init(&out);
         repo_index_outline(idx, "app.c", 100, &out);
         CHECK(strstr(out.data, "imports: core.h") && strstr(out.data, "handleRequest") && strstr(out.data, "dispatchTurn"));
         sb_free(&out);
 
-        /* Semantic / identifier-split BM25 search (auto-inlines short <=10-line bodies for top hits) */
+        sb_init(&out);
+        repo_index_outline(idx, "core.c, app.c", 100, &out);
+        CHECK(strstr(out.data, "guardThinkingCache") && strstr(out.data, "handleRequest") && strstr(out.data, "dispatchTurn"));
+        sb_free(&out);
+
+        /* Semantic / identifier-split BM25 search (auto-inlines <=8-line bodies without duplicating signature) */
         sb_init(&out);
         repo_index_search(idx, "prompt cache thinking signature", NULL, NULL, 5, &out);
         CHECK(strstr(out.data, "1. guardThinkingCache"));
         CHECK(strstr(out.data, "callers:") && strstr(out.data, "handleRequest"));
         CHECK(strstr(out.data, "     2| int guardThinkingCache(int version) {"));
+        CHECK(!strstr(out.data, "\n   int guardThinkingCache(int version)\n"));
         sb_free(&out);
 
-        /* Symbol inspection: body slice (read_file format) + callers with exact call-site lines */
+        /* Symbol inspection: body slice + exact call-site lines + optional call_context snippets */
         sb_init(&out);
-        repo_index_symbol(idx, "guardThinkingCache", NULL, true, true, &out);
+        repo_index_symbol_ex(idx, "guardThinkingCache", NULL, true, true, 1, &out);
         CHECK(strstr(out.data, "core.c:2-4"));
         CHECK(strstr(out.data, "callers:") && strstr(out.data, "handleRequest (app.c:3)") && strstr(out.data, "dispatchTurn (app.c:6)"));
+        CHECK(strstr(out.data, "call site handleRequest (app.c:3):") && strstr(out.data, "     3|     return guardThinkingCache(v);"));
         CHECK(strstr(out.data, "     2| int guardThinkingCache(int version) {"));
         CHECK(strstr(out.data, "     4| }"));
         sb_free(&out);

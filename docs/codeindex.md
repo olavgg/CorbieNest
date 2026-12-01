@@ -159,9 +159,9 @@ Global options (may appear before the command; `--root` and `--cache-dir` also w
 
 Commands:
 - `codeindex map [SUBPATH] [--budget N]` — compact centrality-ranked repo map (default 2000 bytes)
-- `codeindex outline [PATH] [--max-lines N]` — file symbol outline or directory map (default 120 lines)
-- `codeindex search QUERY [--kind K] [--path P] [--limit N]` — ranked structural/BM25 search
-- `codeindex symbol NAME[,NAME2...] [--file F] [--no-body] [--no-refs]` — batch inspect up to 10 symbols
+- `codeindex outline [PATH[,PATH2...]] [--max-lines N]` — file symbol outline or directory map (comma-separated, up to 6; default 120 lines)
+- `codeindex search QUERY [--kind K] [--path P] [--limit N]` — ranked structural/BM25 search (auto-inlines `<= 8`-line top bodies)
+- `codeindex symbol NAME[,NAME2...] [--file F] [--no-body] [--no-refs] [--call-context N]` — batch inspect up to 10 symbols (with optional `±N`-line call-site snippets)
 - `codeindex stats` — show indexed files, symbols, edges, terms, build time, and cache path/size
 - `codeindex refresh [--force]` — incrementally refresh (or force rebuild) the cache on disk
 - `codeindex clear-cache` — remove cached `.idx` / `.emb` files for `--root`

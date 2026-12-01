@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CODEINDEX_VERSION "0.1.0"
@@ -31,10 +32,10 @@ static void usage(FILE *f) {
         "  -h, --help            Show this help\n\n"
         "Commands:\n"
         "  map [SUBPATH] [--budget N]                           Centrality-ranked compact repo map (default budget 2000)\n"
-        "  outline [PATH] [--max-lines N]                       File symbol outline or directory map (default 120)\n"
-        "  search QUERY [--kind K] [--path P] [--limit N]       Ranked structural + BM25 search (auto-inlines <=10L bodies)\n"
-        "  symbol NAME[,NAME2...] [--file F] [--no-body] [--no-refs]\n"
-        "                                                       Batch-inspect up to 10 symbols (bodies + call-site lines + callees)\n"
+        "  outline [PATH[,PATH2...]] [--max-lines N]            File outline or directory map (comma-separated, up to 6; default 120)\n"
+        "  search QUERY [--kind K] [--path P] [--limit N]       Ranked structural + BM25 search (auto-inlines <=8L bodies)\n"
+        "  symbol NAME[,NAME2...] [--file F] [--no-body] [--no-refs] [--call-context N]\n"
+        "                                                       Batch-inspect up to 10 symbols (bodies + call-site lines/snippets + callees)\n"
         "  stats                                                Print index statistics and cache path\n"
         "  refresh [--force]                                    Refresh index cache on disk\n"
         "  clear-cache                                          Delete cached index files for --root\n"
@@ -79,11 +80,11 @@ static cJSON *mcp_tools_list(void) {
         p, NULL));
 
     p = cJSON_CreateObject();
-    mcp_prop(p, "path", "string", "File or directory to outline (relative to repo root). Defaults to \".\".");
-    mcp_prop(p, "max_lines", "integer", "Maximum symbol lines to return (default 120, max 400).");
+    mcp_prop(p, "path", "string", "File or directory to outline (relative to repo root), or a comma-separated list of up to 6 paths (e.g. \"src/,tests/test_unit.c\"). Defaults to \".\".");
+    mcp_prop(p, "max_lines", "integer", "Maximum symbol lines to return across all paths (default 120, max 400).");
     mcp_prop(p, "root", "string", "Optional workspace root directory.");
     cJSON_AddItemToArray(arr, mcp_tool_def("code_outline",
-        "Show the structure of a file (imports and all symbols with exact line ranges) or a centrality-ranked map of a directory.",
+        "Show the structure of one or more files/directories (comma-separated, up to 6) with imports and exact line ranges.",
         p, NULL));
 
     p = cJSON_CreateObject();
@@ -93,7 +94,7 @@ static cJSON *mcp_tools_list(void) {
     mcp_prop(p, "limit", "integer", "Maximum matches to return (default 10, max 30).");
     mcp_prop(p, "root", "string", "Optional workspace root directory.");
     cJSON_AddItemToArray(arr, mcp_tool_def("code_search",
-        "Ranked structural + BM25 search across indexed symbols, signatures, comments, and bodies; automatically inlines exact line-numbered source for short top hits (<=10 lines).",
+        "Ranked structural + BM25 search across indexed symbols, signatures, comments, and bodies; automatically inlines exact line-numbered source for short top hits (<=8 lines).",
         p, (const char *[]){"query", NULL}));
 
     p = cJSON_CreateObject();
@@ -101,9 +102,10 @@ static cJSON *mcp_tools_list(void) {
     mcp_prop(p, "file", "string", "Optional file path substring to disambiguate duplicate symbol names.");
     mcp_prop(p, "include_body", "boolean", "Include exact line-numbered source slice of each symbol (default true — do not re-read the same function with Read/read_file).");
     mcp_prop(p, "include_refs", "boolean", "Include exact call-site lines for callers and same-language function callees (default true).");
+    mcp_prop(p, "call_context", "integer", "Optional +/- lines of source context around up to 5 top call sites (0-5, default 0). Use 2-3 when tracing callers to avoid follow-up read_file calls.");
     mcp_prop(p, "root", "string", "Optional workspace root directory.");
     cJSON_AddItemToArray(arr, mcp_tool_def("code_symbol",
-        "Inspect one or more symbols (comma-separated, up to 10) in one call: returns exact line-numbered source bodies plus call-site lines and callees without reading whole files.",
+        "Inspect one or more symbols (comma-separated, up to 10) in one call: returns exact line-numbered source bodies (14 KB batch cap), exact call-site lines (plus optional call_context snippets), and callees.",
         p, (const char *[]){"name", NULL}));
 
     return arr;
@@ -165,6 +167,7 @@ typedef struct {
     bool        base_is_plugin_dir;
     codeindex  *idx;
     char        open_root[PATH_MAX];
+    time_t      last_refresh;
 } mcp_state;
 
 static bool path_within_base(const char *path, const char *base) {
@@ -240,13 +243,17 @@ static codeindex *mcp_get_index(mcp_state *st, const char *req_root, char *err, 
     }
     if (st->idx && strcmp(st->open_root, abs) == 0) {
         free(abs);
-        codeindex_refresh(st->idx, false);
+        time_t now = time(NULL);
+        if (now - st->last_refresh >= 2) {
+            codeindex_refresh(st->idx, false);
+            st->last_refresh = now;
+        }
         return st->idx;
     }
     codeindex_free(st->idx);
     ci_options opts = { .cache_dir = st->cache_dir };
     st->idx = codeindex_open(abs, &opts);
-    if (st->idx) snprintf(st->open_root, sizeof st->open_root, "%s", abs);
+    if (st->idx) { snprintf(st->open_root, sizeof st->open_root, "%s", abs); st->last_refresh = time(NULL); }
     else { st->open_root[0] = 0; snprintf(err, err_n, "error: could not open repository root"); }
     free(abs);
     return st->idx;
@@ -339,8 +346,9 @@ static int run_mcp(const char *root, const char *cache_dir, bool allow_project_r
             } else if (!strcmp(tname, "code_symbol")) {
                 const char *nm = jstr(args, "name", NULL);
                 if (!nm || !*nm) { text = strdup("error: missing 'name'"); is_err = true; }
-                else text = codeindex_symbol(idx, nm, jstr(args, "file", NULL),
-                                             jbool(args, "include_body", true), jbool(args, "include_refs", true));
+                else text = codeindex_symbol_ex(idx, nm, jstr(args, "file", NULL),
+                                                jbool(args, "include_body", true), jbool(args, "include_refs", true),
+                                                jint(args, "call_context", 0));
             } else {
                 char msg[160];
                 snprintf(msg, sizeof msg, "Unknown tool: %s", tname);
@@ -455,16 +463,18 @@ int main(int argc, char **argv) {
     } else if (!strcmp(cmd, "symbol")) {
         const char *name = NULL, *file = NULL;
         bool body = true, refs = true;
+        int call_ctx = 0;
         while (i < argc) {
             if (!strcmp(argv[i], "--file") && i + 1 < argc) { file = argv[++i]; i++; }
             else if (!strcmp(argv[i], "--no-body")) { body = false; i++; }
             else if (!strcmp(argv[i], "--no-refs")) { refs = false; i++; }
+            else if (!strcmp(argv[i], "--call-context") && i + 1 < argc) { call_ctx = atoi(argv[++i]); i++; }
             else if (argv[i][0] != '-' && !name) { name = argv[i++]; }
             else { fprintf(stderr, "codeindex symbol: unknown arg '%s'\n", argv[i]); rc = 2; break; }
         }
         if (rc == 0 && !name) { fprintf(stderr, "codeindex symbol: missing NAME\n"); rc = 2; }
         if (rc == 0) {
-            char *s = codeindex_symbol(idx, name, file, body, refs);
+            char *s = codeindex_symbol_ex(idx, name, file, body, refs, call_ctx);
             if (s) { fputs(s, stdout); if (*s && s[strlen(s) - 1] != '\n') fputc('\n', stdout); free(s); }
         }
     } else if (!strcmp(cmd, "stats")) {

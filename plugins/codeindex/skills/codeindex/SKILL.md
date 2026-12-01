@@ -17,9 +17,10 @@ description: >-
 3. **Trace a call chain or inspect known symbols**: batch up to 10 comma-separated names into one `code_symbol(name="fn1,fn2,fn3")` call.
    - Output is capped at 14 KB total (100 lines / 6 KB per symbol) so large batches never flood context.
    - `callers:` reports exact call-site line numbers (`caller (file:line)`); test callers are folded into `(N in tests)`.
+   - Pass `call_context=2` (0–5) to also inline ±N lines of source around up to 5 top call sites so you don't need follow-up `read_file` calls.
    - `callees:` lists same-language functions/methods only.
    - Pass `include_body=false` when you only need the call graph.
-4. **Inspect one large file's structure**: call `code_outline(path="path/to/file")` before reading arbitrary line ranges.
+4. **Inspect files or compare source vs tests**: call `code_outline(path="src/,tests/test_unit.c")` (batch up to 6 comma-separated files/directories in one call) before reading arbitrary line ranges.
 5. **Always pass `root`**: Antigravity launches plugin MCP servers in the plugin directory, so pass `"root": "<active workspace absolute path>"` on every `code_*` call. `codeindex mcp --allow-project-roots` is strictly local, offline, read-only, skips symlinks, respects `.gitignore`, and blocks system directories (`/`, `/etc`, `/proc`, `/sys`, bare `$HOME`, `/.ssh`, `/.config`, etc.).
 
 ## CLI & cache diagnostics

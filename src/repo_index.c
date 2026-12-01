@@ -82,10 +82,14 @@ void repo_index_search(repo_index *idx, const char *query, const char *kind, con
     if (s) { sb_puts(out, s); free(s); }
 }
 
-void repo_index_symbol(repo_index *idx, const char *name, const char *file_hint, bool include_body, bool include_refs, sbuf *out) {
+void repo_index_symbol_ex(repo_index *idx, const char *name, const char *file_hint, bool include_body, bool include_refs, int call_context, sbuf *out) {
     if (!idx) { sb_puts(out, "error: repository index is not initialized"); return; }
-    char *s = codeindex_symbol(idx->ci, name, file_hint, include_body, include_refs);
+    char *s = codeindex_symbol_ex(idx->ci, name, file_hint, include_body, include_refs, call_context);
     if (s) { sb_puts(out, s); free(s); }
+}
+
+void repo_index_symbol(repo_index *idx, const char *name, const char *file_hint, bool include_body, bool include_refs, sbuf *out) {
+    repo_index_symbol_ex(idx, name, file_hint, include_body, include_refs, 0, out);
 }
 
 void repo_index_stats(const repo_index *idx, idx_stats *st) {

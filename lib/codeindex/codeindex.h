@@ -79,6 +79,7 @@ char      *codeindex_map(codeindex *idx, const char *subpath, size_t byte_budget
 char      *codeindex_outline(codeindex *idx, const char *path, int max_lines);
 char      *codeindex_search(codeindex *idx, const char *query, const char *kind, const char *path_prefix, int limit);
 char      *codeindex_symbol(codeindex *idx, const char *name, const char *file_hint, bool include_body, bool include_refs);
+char      *codeindex_symbol_ex(codeindex *idx, const char *name, const char *file_hint, bool include_body, bool include_refs, int call_context);
 void       codeindex_stats(const codeindex *idx, ci_stats *st);
 
 /* Optional Phase 2 dense embeddings */

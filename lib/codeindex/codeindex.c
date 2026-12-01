@@ -2777,12 +2777,7 @@ char *repo_index_map(repo_index *idx, const char *subpath, size_t byte_budget) {
     return sb_detach(&b);
 }
 
-static void outline_to_sb(repo_index *idx, const char *path, int max_lines, sbuf *out) {
-    if (!idx) { sb_puts(out, "error: repository index is not initialized"); return; }
-    ensure_fresh(idx);
-    if (max_lines <= 0) max_lines = 120;
-    if (max_lines > 400) max_lines = 400;
-
+static void outline_one(repo_index *idx, const char *path, int max_lines, sbuf *out) {
     char rel[512]; norm_rel_arg(path, rel, sizeof rel);
     /* Exact file match? */
     int fi = *rel ? file_find(idx, rel) : -1;
@@ -2812,7 +2807,45 @@ static void outline_to_sb(repo_index *idx, const char *path, int max_lines, sbuf
     /* Otherwise treat as directory / subtree */
     char *map = repo_index_map(idx, rel, (size_t)max_lines * 80);
     if (map) { sb_puts(out, map); free(map); }
-    else sb_printf(out, "No indexed source files under '%s'.", *rel ? rel : ".");
+    else sb_printf(out, "No indexed source files under '%s'.\n", *rel ? rel : ".");
+}
+
+static void outline_to_sb(repo_index *idx, const char *path, int max_lines, sbuf *out) {
+    if (!idx) { sb_puts(out, "error: repository index is not initialized"); return; }
+    ensure_fresh(idx);
+    if (max_lines <= 0) max_lines = 120;
+    if (max_lines > 400) max_lines = 400;
+
+    if (!path || !*path || !strchr(path, ',')) {
+        outline_one(idx, path, max_lines, out);
+        return;
+    }
+
+    /* Accept comma-separated list of up to 6 file/directory paths in a single call */
+    char items[6][512];
+    int n_items = 0;
+    const char *p = path;
+    while (*p && n_items < 6) {
+        while (*p == ' ' || *p == ',' || *p == '\t') p++;
+        if (!*p) break;
+        const char *e = strchr(p, ',');
+        size_t len = e ? (size_t)(e - p) : strlen(p);
+        while (len && (p[len - 1] == ' ' || p[len - 1] == '\t')) len--;
+        if (len > 0 && len < sizeof items[0]) {
+            memcpy(items[n_items], p, len);
+            items[n_items][len] = 0;
+            n_items++;
+        }
+        if (!e) break;
+        p = e + 1;
+    }
+    if (n_items == 0) { outline_one(idx, ".", max_lines, out); return; }
+    int per = max_lines / n_items;
+    if (per < 20) per = 20;
+    for (int i = 0; i < n_items; i++) {
+        if (i > 0) sb_putc(out, '\n');
+        outline_one(idx, items[i], per, out);
+    }
 }
 
 static void emit_file_slice(const char *root, const char *rel, int ls, int le, sbuf *out);
@@ -2969,9 +3002,13 @@ static void search_to_sb(repo_index *idx, const char *query, const char *kind_st
         const idx_sym *s = sym_at(idx, filtered[i]);
         const idx_file *f = &idx->files[s->file_id];
         bool s_is_test = is_test_path(f->rel);
-        sb_printf(out, "%d. %s%s%s  [%s]  %s:%d-%d\n   %s\n",
+        int span = s->line_end - s->line_start + 1;
+        bool inline_body = (i < 3 && span >= 1 && span <= 8 && !is_proto_decl(f, s) &&
+                            s->kind != SYM_SECTION && out->len + 1024 < IDX_SEARCH_CAP);
+        sb_printf(out, "%d. %s%s%s  [%s]  %s:%d-%d\n",
                   i + 1, s->parent ? s->parent : "", s->parent ? "." : "", s->name,
-                  sym_kind_name(s->kind), f->rel, s->line_start, s->line_end, s->sig);
+                  sym_kind_name(s->kind), f->rel, s->line_start, s->line_end);
+        if (!inline_body) sb_printf(out, "   %s\n", s->sig);
         if (s->doc) sb_printf(out, "   // %s\n", s->doc);
         if (s->n_callers > 0 || s->n_callees > 0) {
             int c_em = 0, c_tot = 0, k_em = 0, k_tot = 0;
@@ -3018,20 +3055,46 @@ static void search_to_sb(repo_index *idx, const char *query, const char *kind_st
             sb_free(&rline);
         }
         /* Auto-inline compact bodies (<= 8 lines) for top 3 hits to eliminate extra code_symbol round-trips */
-        int span = s->line_end - s->line_start + 1;
-        if (i < 3 && span >= 1 && span <= 8 && !is_proto_decl(f, s) && s->kind != SYM_SECTION && out->len + 1024 < IDX_SEARCH_CAP) {
-            emit_file_slice(idx->root, f->rel, s->line_start, s->line_end, out);
-        }
+        if (inline_body) emit_file_slice(idx->root, f->rel, s->line_start, s->line_end, out);
     }
     free(hits);
 }
 
-static void emit_file_slice(const char *root, const char *rel, int ls, int le, sbuf *out) {
-    char full[PATH_MAX];
-    snprintf(full, sizeof full, "%s/%s", root, rel);
+typedef struct {
+    char   rel[512];
+    char  *data;
+    size_t len;
+} file_buf_cache;
+
+static void fcache_free(file_buf_cache *fc) {
+    if (!fc) return;
+    free(fc->data);
+    fc->data = NULL;
+    fc->len = 0;
+    fc->rel[0] = 0;
+}
+
+static void emit_file_slice_cached(const char *root, const char *rel, int ls, int le, file_buf_cache *fc, sbuf *out) {
+    const char *d = NULL;
     size_t len = 0;
-    char *d = read_whole_file(full, &len, IDX_MAX_FILE_BYTES);
-    if (!d) { sb_printf(out, "(cannot read %s: %s)\n", rel, strerror(errno)); return; }
+    char *owned = NULL;
+    if (fc && fc->data && !strcmp(fc->rel, rel)) {
+        d = fc->data; len = fc->len;
+    } else {
+        char full[PATH_MAX];
+        snprintf(full, sizeof full, "%s/%s", root, rel);
+        owned = read_whole_file(full, &len, IDX_MAX_FILE_BYTES);
+        if (!owned) { sb_printf(out, "(cannot read %s: %s)\n", rel, strerror(errno)); return; }
+        if (fc) {
+            free(fc->data);
+            fc->data = owned; fc->len = len;
+            snprintf(fc->rel, sizeof fc->rel, "%s", rel);
+            d = fc->data;
+            owned = NULL;
+        } else {
+            d = owned;
+        }
+    }
     int lineno = 0, emitted = 0;
     bool capped = false;
     size_t start = out->len;
@@ -3054,10 +3117,15 @@ static void emit_file_slice(const char *root, const char *rel, int ls, int le, s
     }
     if (capped) sb_printf(out, "[showing lines %d-%d of %d-%d; call read_file(%s, offset=%d) for the rest]\n",
                           ls, ls + emitted - 1, ls, le, rel, ls + emitted);
-    free(d);
+    free(owned);
 }
 
-static void emit_callers_uniq(repo_index *idx, const idx_sym *s, bool s_is_test, int max_show, sbuf *out) {
+static void emit_file_slice(const char *root, const char *rel, int ls, int le, sbuf *out) {
+    emit_file_slice_cached(root, rel, ls, le, NULL, out);
+}
+
+static void emit_callers_uniq(repo_index *idx, const idx_sym *s, bool s_is_test, int max_show,
+                              int call_context, size_t budget_end, file_buf_cache *fc, sbuf *out) {
     if (s->n_callers <= 0) return;
     /* Map each unique caller name to its exact call-site line from s->refs (falling back to caller line_start).
      * Keep non-test callers first; fold test callers into (+N in tests) when s is not a test. */
@@ -3090,6 +3158,23 @@ static void emit_callers_uniq(repo_index *idx, const idx_sym *s, bool s_is_test,
     if (np > show) sb_printf(out, " (+%d more)", np - show);
     if (n_tests > 0) sb_printf(out, "%s(%d in tests)", show ? " " : "", n_tests);
     sb_putc(out, '\n');
+
+    /* Optional compact call-site context snippets (±call_context lines around top callers) */
+    if (call_context > 0 && show > 0) {
+        if (call_context > 5) call_context = 5;
+        int ctx_n = show < 5 ? show : 5;
+        for (int k = 0; k < ctx_n && out->len < budget_end; k++) {
+            const idx_sym *cs = sym_at(idx, pick[k].cid);
+            const idx_file *cf = &idx->files[cs->file_id];
+            int ls = pick[k].call_line - call_context;
+            int le = pick[k].call_line + call_context;
+            if (ls < cs->line_start) ls = cs->line_start;
+            if (ls < 1) ls = 1;
+            if (le > cs->line_end) le = cs->line_end;
+            sb_printf(out, "call site %s (%s:%d):\n", cs->name, cf->rel, pick[k].call_line);
+            emit_file_slice_cached(idx->root, cf->rel, ls, le, fc, out);
+        }
+    }
 }
 
 static void emit_sym_list_uniq(repo_index *idx, const char *label, const int *ids, int n, bool s_is_test, int max_show, sbuf *out) {
@@ -3120,7 +3205,8 @@ static void emit_sym_list_uniq(repo_index *idx, const char *label, const int *id
     sb_putc(out, '\n');
 }
 
-static void symbol_one(repo_index *idx, const char *name, const char *file_hint, bool include_body, bool include_refs, bool batched, size_t budget_end, sbuf *out) {
+static void symbol_one(repo_index *idx, const char *name, const char *file_hint, bool include_body, bool include_refs,
+                       int call_context, bool batched, size_t budget_end, file_buf_cache *fc, sbuf *out) {
     /* Support "Parent.name" or "Parent::name" */
     char want_par[128] = "", want_name[128] = "";
     const char *sep = strstr(name, "::");
@@ -3191,7 +3277,7 @@ static void symbol_one(repo_index *idx, const char *name, const char *file_hint,
         if (s->doc) sb_printf(out, "doc: %s\n", s->doc);
 
         if (include_refs) {
-            emit_callers_uniq(idx, s, s_is_test, 8, out);
+            emit_callers_uniq(idx, s, s_is_test, 8, call_context, budget_end, fc, out);
             emit_sym_list_uniq(idx, "callees", s->callees, s->n_callees, s_is_test, 8, out);
             /* Only print top-level/file refs not already represented by a caller function */
             int extra = 0;
@@ -3217,7 +3303,7 @@ static void symbol_one(repo_index *idx, const char *name, const char *file_hint,
         if (include_body) {
             if (out->len < budget_end) {
                 sb_puts(out, "---\n");
-                emit_file_slice(idx->root, f->rel, s->line_start, s->line_end, out);
+                emit_file_slice_cached(idx->root, f->rel, s->line_start, s->line_end, fc, out);
             } else {
                 sb_printf(out, "[body omitted: %d KB batch cap reached; call code_symbol(name=\"%s\") alone if needed]\n",
                           (int)(IDX_SYM_TOTAL_CAP / 1024), s->name);
@@ -3234,7 +3320,7 @@ static void symbol_one(repo_index *idx, const char *name, const char *file_hint,
     }
 }
 
-static void symbol_to_sb(repo_index *idx, const char *name, const char *file_hint, bool include_body, bool include_refs, sbuf *out) {
+static void symbol_to_sb(repo_index *idx, const char *name, const char *file_hint, bool include_body, bool include_refs, int call_context, sbuf *out) {
     if (!idx) { sb_puts(out, "error: repository index is not initialized"); return; }
     ensure_fresh(idx);
     if (!name || !*name) { sb_puts(out, "error: missing 'name'"); return; }
@@ -3243,6 +3329,7 @@ static void symbol_to_sb(repo_index *idx, const char *name, const char *file_hin
      * so a large batch can never flood the context window and trigger auto-compaction. */
     bool batched = strchr(name, ',') != NULL;
     size_t budget_end = out->len + IDX_SYM_TOTAL_CAP;
+    file_buf_cache fc; memset(&fc, 0, sizeof fc);
     int count = 0;
     const char *p = name;
     while (*p && count < 10) {
@@ -3254,12 +3341,13 @@ static void symbol_to_sb(repo_index *idx, const char *name, const char *file_hin
         if (len > 0 && len < 128) {
             char one[128]; memcpy(one, p, len); one[len] = 0;
             if (count > 0) sb_puts(out, "\n");
-            symbol_one(idx, one, file_hint, include_body, include_refs, batched, budget_end, out);
+            symbol_one(idx, one, file_hint, include_body, include_refs, call_context, batched, budget_end, &fc, out);
             count++;
         }
         if (!e) break;
         p = e + 1;
     }
+    fcache_free(&fc);
 }
 
 char *codeindex_outline(codeindex *idx, const char *path, int max_lines) {
@@ -3274,8 +3362,12 @@ char *codeindex_search(codeindex *idx, const char *query, const char *kind, cons
     return sb_detach(&out);
 }
 
-char *codeindex_symbol(codeindex *idx, const char *name, const char *file_hint, bool include_body, bool include_refs) {
+char *codeindex_symbol_ex(codeindex *idx, const char *name, const char *file_hint, bool include_body, bool include_refs, int call_context) {
     sbuf out; sb_init(&out);
-    symbol_to_sb(idx, name, file_hint, include_body, include_refs, &out);
+    symbol_to_sb(idx, name, file_hint, include_body, include_refs, call_context, &out);
     return sb_detach(&out);
+}
+
+char *codeindex_symbol(codeindex *idx, const char *name, const char *file_hint, bool include_body, bool include_refs) {
+    return codeindex_symbol_ex(idx, name, file_hint, include_body, include_refs, 0);
 }

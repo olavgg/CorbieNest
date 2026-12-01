@@ -1191,6 +1191,7 @@ char       *repo_index_map(repo_index *idx, const char *subpath, size_t byte_bud
 void        repo_index_outline(repo_index *idx, const char *path, int max_lines, sbuf *out);
 void        repo_index_search(repo_index *idx, const char *query, const char *kind, const char *path_prefix, int limit, sbuf *out);
 void        repo_index_symbol(repo_index *idx, const char *name, const char *file_hint, bool include_body, bool include_refs, sbuf *out);
+void        repo_index_symbol_ex(repo_index *idx, const char *name, const char *file_hint, bool include_body, bool include_refs, int call_context, sbuf *out);
 void        repo_index_stats(const repo_index *idx, idx_stats *st);
 int         repo_index_embed_sync(repo_index *idx, const char *model, int *embedded_new, int *reused, char *err, size_t err_n);
 void        repo_index_embed_clear(repo_index *idx);   /* drops in-memory vectors */

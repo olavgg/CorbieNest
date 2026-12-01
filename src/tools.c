@@ -548,10 +548,10 @@ cJSON *tools_definitions(void) {
 
     if (g_cfg.index) {
         p = cJSON_CreateObject();
-        prop(p, "path", "string", "File or directory to outline (relative to the working directory). Defaults to \".\".");
-        prop(p, "max_lines", "integer", "Maximum symbol lines to return (default 120, max 400).");
+        prop(p, "path", "string", "File or directory to outline (relative to working directory), or a comma-separated list of up to 6 paths (e.g. \"src/,tests/test_unit.c\"). Defaults to \".\".");
+        prop(p, "max_lines", "integer", "Maximum symbol lines to return across all paths (default 120, max 400).");
         cJSON_AddItemToArray(arr, mk_tool("code_outline",
-            "Show the structure of a file (imports and all symbols with exact line ranges) or a centrality-ranked map of a directory. Use this before read_file on unfamiliar or large files to avoid dumping whole files into context.",
+            "Show the structure of one or more files/directories (comma-separated, up to 6) with imports and exact line ranges. Use before read_file on unfamiliar or large files.",
             p, (const char*[]){NULL}));
 
         p = cJSON_CreateObject();
@@ -560,7 +560,7 @@ cJSON *tools_definitions(void) {
         prop(p, "path", "string", "Optional file or directory prefix to restrict results (e.g. \"src/\").");
         prop(p, "limit", "integer", "Maximum matches to return (default 10, max 30).");
         cJSON_AddItemToArray(arr, mk_tool("code_search",
-            "Ranked structural search across indexed symbols, signatures, comments, and bodies; automatically inlines exact line-numbered source for short top hits (<=10 lines).",
+            "Ranked structural search across indexed symbols, signatures, comments, and bodies; automatically inlines exact line-numbered source for short top hits (<=8 lines).",
             p, (const char*[]){"query", NULL}));
 
         p = cJSON_CreateObject();
@@ -568,8 +568,9 @@ cJSON *tools_definitions(void) {
         prop(p, "file", "string", "Optional file path substring to disambiguate duplicate symbol names.");
         prop(p, "include_body", "boolean", "Include exact line-numbered source slice of each symbol (default true, identical to read_file — do not re-read the same function with read_file).");
         prop(p, "include_refs", "boolean", "Include exact call-site lines for callers and same-language function callees (default true).");
+        prop(p, "call_context", "integer", "Optional +/- lines of source context around up to 5 top call sites (0-5, default 0). Use 2-3 when tracing callers to avoid follow-up read_file calls.");
         cJSON_AddItemToArray(arr, mk_tool("code_symbol",
-            "Inspect one or more symbols (comma-separated, up to 10) in one call: returns exact line-numbered source bodies plus call-site lines and callees without reading whole files.",
+            "Inspect one or more symbols (comma-separated, up to 10) in one call: returns exact line-numbered source bodies (14 KB batch cap), exact call-site lines (plus optional call_context snippets), and callees.",
             p, (const char*[]){"name", NULL}));
     }
 
@@ -1743,7 +1744,8 @@ static tool_status t_code_symbol(cJSON *args, sbuf *out) {
     bool owned = false;
     repo_index *idx = active_index(&owned);
     if (!idx) { sb_puts(out, "error: could not open repository index"); return TOOL_ERROR; }
-    repo_index_symbol(idx, nm, jstr(args, "file", NULL), jbool(args, "include_body", true), jbool(args, "include_refs", true), out);
+    repo_index_symbol_ex(idx, nm, jstr(args, "file", NULL), jbool(args, "include_body", true),
+                         jbool(args, "include_refs", true), jint(args, "call_context", 0), out);
     release_index(idx, owned);
     return TOOL_OK;
 }
