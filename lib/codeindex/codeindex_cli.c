@@ -247,11 +247,11 @@ static cJSON *mcp_tools_list(void) {
         p, NULL));
 
     p = cJSON_CreateObject();
-    mcp_prop(p, "path", "string", "File or directory to outline (relative to repo root), or a comma-separated list of up to 6 paths (e.g. \"src/,tests/test_unit.c\"). Defaults to \".\".");
+    mcp_prop(p, "path", "string", "File or directory to outline (relative to repo root), \"tests\" for a repo-wide test-suite + tested/untested production coverage summary, or a comma-separated list of up to 6 paths. Defaults to \".\".");
     mcp_prop(p, "max_lines", "integer", "Maximum symbol lines to return across all paths (default 120, max 400).");
     mcp_prop(p, "root", "string", "Optional workspace root directory.");
     cJSON_AddItemToArray(arr, mcp_tool_def("code_outline",
-        "Show the structure of one or more files/directories (comma-separated, up to 6) with imports and exact line ranges.",
+        "Show the structure of one or more files/directories (comma-separated, up to 6) with imports and exact line ranges, or pass path=\"tests\" for a one-shot test-coverage overview.",
         p, NULL));
 
     p = cJSON_CreateObject();
@@ -261,7 +261,7 @@ static cJSON *mcp_tools_list(void) {
     mcp_prop(p, "limit", "integer", "Maximum matches to return (default 10, max 30).");
     mcp_prop(p, "root", "string", "Optional workspace root directory.");
     cJSON_AddItemToArray(arr, mcp_tool_def("code_search",
-        "Ranked structural + BM25 search across indexed symbols, signatures, comments, and bodies; automatically inlines exact line-numbered source for short top hits (<=8 lines).",
+        "Ranked structural + BM25 search across indexed symbols, signatures, comments, and bodies; automatically inlines exact line-numbered source for short top hits (<=16 lines).",
         p, (const char *[]){"query", NULL}));
 
     p = cJSON_CreateObject();
@@ -412,7 +412,7 @@ static codeindex *mcp_get_index(mcp_state *st, const char *req_root, char *err, 
     if (st->idx && strcmp(st->open_root, abs) == 0) {
         free(abs);
         time_t now = time(NULL);
-        if (now - st->last_refresh >= 2) {
+        if (now - st->last_refresh >= 15) {
             codeindex_refresh(st->idx, false);
             st->last_refresh = now;
         }

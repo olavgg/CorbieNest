@@ -3518,7 +3518,37 @@ char *repo_index_map(repo_index *idx, const char *subpath, size_t byte_budget) {
 
     sbuf b; sb_init(&b);
     if (*pref) sb_printf(&b, "%s/ (%d files, %d symbols; ranked by centrality):\n", pref, nf, total_syms);
-    else sb_printf(&b, "Indexed %d files, %d symbols (ranked by centrality; use code_outline/code_search/code_symbol for details):\n", nf, total_syms);
+    else {
+        sb_printf(&b, "Indexed %d files, %d symbols (ranked by centrality; use code_outline/code_search/code_symbol for details):\n", nf, total_syms);
+        /* Emit compact 1-line top-level directory & test-file inventory so broad audits don't need ls/find */
+        struct { char name[64]; int count; } dirs[32];
+        int nd = 0, n_tests = 0;
+        for (int fi = 0; fi < idx->n_files; fi++) {
+            const char *rel = idx->files[fi].rel;
+            if (is_test_path(rel)) n_tests++;
+            const char *sl = strchr(rel, '/');
+            char dname[64];
+            if (sl) {
+                size_t dl = (size_t)(sl - rel);
+                if (dl >= sizeof dname - 1) dl = sizeof dname - 2;
+                memcpy(dname, rel, dl); dname[dl] = '/'; dname[dl + 1] = 0;
+            } else {
+                snprintf(dname, sizeof dname, "(root)");
+            }
+            int found = -1;
+            for (int d = 0; d < nd; d++) if (!strcmp(dirs[d].name, dname)) { found = d; break; }
+            if (found >= 0) dirs[found].count++;
+            else if (nd < 32) { snprintf(dirs[nd].name, sizeof dirs[nd].name, "%s", dname); dirs[nd].count = 1; nd++; }
+        }
+        if (nd > 0) {
+            sb_puts(&b, "Dirs: ");
+            for (int d = 0; d < nd && d < 10; d++)
+                sb_printf(&b, "%s%s(%d)", d ? ", " : "", dirs[d].name, dirs[d].count);
+            if (nd > 10) sb_printf(&b, " (+%d)", nd - 10);
+            if (n_tests > 0) sb_printf(&b, " | Test files: %d (code_outline(\"tests\") for coverage)", n_tests);
+            sb_putc(&b, '\n');
+        }
+    }
 
     int shown_files = 0;
     for (int i = 0; i < nf; i++) {
@@ -3555,6 +3585,96 @@ char *repo_index_map(repo_index *idx, const char *subpath, size_t byte_budget) {
     return sb_detach(&b);
 }
 
+/* Extract base stem of a file path with common test prefixes/suffixes stripped, for test-to-source matching. */
+static void file_base_stem(const char *rel, char *out, size_t n) {
+    const char *base = strrchr(rel, '/'); base = base ? base + 1 : rel;
+    char tmp[128];
+    snprintf(tmp, sizeof tmp, "%s", base);
+    strip_code_ext(tmp);
+    const char *s = tmp;
+    if (!strncmp(s, "test_", 5)) s += 5;
+    size_t l = strlen(s);
+    if (l > 5 && !strcmp(s + l - 5, "_test")) l -= 5;
+    else if (l > 5 && !strcmp(s + l - 5, ".test")) l -= 5;
+    else if (l > 5 && !strcmp(s + l - 5, ".spec")) l -= 5;
+    else if (l > 5 && !strcmp(s + l - 5, "Tests")) l -= 5;
+    else if (l > 4 && !strcmp(s + l - 4, "Test")) l -= 4;
+    else if (l > 4 && !strcmp(s + l - 4, "Spec")) l -= 4;
+    else if (l > 2 && !strcmp(s + l - 2, "IT")) l -= 2;
+    if (l >= n) l = n - 1;
+    memcpy(out, s, l); out[l] = 0;
+}
+
+static void outline_tests_summary(repo_index *idx, int max_lines, sbuf *out) {
+    int n_test = 0, total_test_lines = 0;
+    for (int fi = 0; fi < idx->n_files; fi++) {
+        if (is_test_path(idx->files[fi].rel)) { n_test++; total_test_lines += idx->files[fi].lines; }
+    }
+    sb_printf(out, "Test suite overview (%d test files, %d total test lines):\n", n_test, total_test_lines);
+    if (n_test == 0) {
+        sb_puts(out, "(no test files detected)\n");
+    } else {
+        int shown = 0, limit = max_lines > 40 ? 40 : max_lines;
+        for (int fi = 0; fi < idx->n_files; fi++) {
+            const idx_file *f = &idx->files[fi];
+            if (!is_test_path(f->rel)) continue;
+            if (shown < limit) sb_printf(out, "  - %s (%dL, %d syms)\n", f->rel, f->lines, f->n_syms);
+            shown++;
+        }
+        if (shown > limit) sb_printf(out, "  ... +%d more test files\n", shown - limit);
+    }
+
+    /* Classify production source files into tested vs untested using call/ref graph + test filename stems */
+    ranked_item *tested = xmalloc(sizeof(ranked_item) * (size_t)(idx->n_files > 0 ? idx->n_files : 1));
+    ranked_item *untested = xmalloc(sizeof(ranked_item) * (size_t)(idx->n_files > 0 ? idx->n_files : 1));
+    int nt = 0, nu = 0;
+    for (int fi = 0; fi < idx->n_files; fi++) {
+        const idx_file *f = &idx->files[fi];
+        if (is_test_path(f->rel) || f->lang == LANG_MD || f->lang == LANG_MANIFEST || f->lang == LANG_MAKE) continue;
+        int test_refs = 0;
+        for (int si = 0; si < f->n_syms; si++) {
+            const idx_sym *s = &f->syms[si];
+            for (int r = 0; r < s->n_refs; r++) {
+                if (is_test_path(idx->files[s->refs[r].file_id].rel)) test_refs++;
+            }
+        }
+        bool stem_match = false;
+        if (test_refs == 0 && n_test > 0) {
+            char pstem[128]; file_base_stem(f->rel, pstem, sizeof pstem);
+            if (strlen(pstem) >= 2) {
+                for (int tfi = 0; tfi < idx->n_files; tfi++) {
+                    if (!is_test_path(idx->files[tfi].rel)) continue;
+                    char tstem[128]; file_base_stem(idx->files[tfi].rel, tstem, sizeof tstem);
+                    if (!strcasecmp(pstem, tstem)) { stem_match = true; break; }
+                }
+            }
+        }
+        if (test_refs > 0 || stem_match) tested[nt++] = (ranked_item){ fi, (float)(test_refs > 0 ? test_refs : 1) + f->rank * 0.01f };
+        else untested[nu++] = (ranked_item){ fi, f->rank };
+    }
+    if (nt > 1) qsort(tested, (size_t)nt, sizeof(ranked_item), cmp_ranked_desc);
+    if (nu > 1) qsort(untested, (size_t)nu, sizeof(ranked_item), cmp_ranked_desc);
+
+    int total_prod = nt + nu;
+    sb_printf(out, "Production files with test references (%d/%d): ", nt, total_prod);
+    for (int i = 0; i < nt && i < 20; i++) {
+        const idx_file *f = &idx->files[tested[i].id];
+        sb_printf(out, "%s%s (%dL)", i ? ", " : "", f->rel, f->lines);
+    }
+    if (nt > 20) sb_printf(out, " (+%d more)", nt - 20);
+    sb_putc(out, '\n');
+
+    sb_printf(out, "Production files without detected test references (%d/%d, ranked by centrality): ", nu, total_prod);
+    for (int i = 0; i < nu && i < 20; i++) {
+        const idx_file *f = &idx->files[untested[i].id];
+        sb_printf(out, "%s%s (%dL)", i ? ", " : "", f->rel, f->lines);
+    }
+    if (nu > 20) sb_printf(out, " (+%d more)", nu - 20);
+    sb_putc(out, '\n');
+
+    free(tested); free(untested);
+}
+
 static void outline_one(repo_index *idx, const char *path, int max_lines, sbuf *out) {
     char rel[512]; norm_rel_arg(path, rel, sizeof rel);
     /* Exact file match? */
@@ -3579,6 +3699,12 @@ static void outline_one(repo_index *idx, const char *path, int max_lines, sbuf *
             shown++;
         }
         if (f->n_syms > shown) sb_printf(out, "  ... +%d more symbols (raise max_lines or use code_search)\n", f->n_syms - shown);
+        return;
+    }
+
+    /* Special virtual path "tests" / "test": repo-wide test files + tested vs untested production summary */
+    if (!strcasecmp(rel, "tests") || !strcasecmp(rel, "test")) {
+        outline_tests_summary(idx, max_lines, out);
         return;
     }
 
@@ -3789,8 +3915,8 @@ static void search_to_sb(repo_index *idx, const char *query, const char *kind_st
         const idx_file *f = &idx->files[s->file_id];
         bool s_is_test = is_test_path(f->rel);
         int span = s->line_end - s->line_start + 1;
-        bool inline_body = (i < 3 && span >= 1 && span <= 8 && !is_proto_decl(f, s) &&
-                            s->kind != SYM_SECTION && out->len + 1024 < IDX_SEARCH_CAP);
+        bool inline_body = (i < 3 && span >= 1 && span <= 16 && !is_proto_decl(f, s) &&
+                            s->kind != SYM_SECTION && out->len + 1280 < IDX_SEARCH_CAP);
         sb_printf(out, "%d. %s%s%s  [%s]  %s:%d-%d\n",
                   i + 1, s->parent ? s->parent : "", s->parent ? "." : "", s->name,
                   sym_kind_name(s->kind), f->rel, s->line_start, s->line_end);
@@ -3860,7 +3986,8 @@ static void fcache_free(file_buf_cache *fc) {
     fc->rel[0] = 0;
 }
 
-static void emit_file_slice_cached(const char *root, const char *rel, int ls, int le, file_buf_cache *fc, sbuf *out) {
+static void emit_file_slice_lim(const char *root, const char *rel, int ls, int le,
+                                int max_lines, size_t max_bytes, file_buf_cache *fc, sbuf *out) {
     const char *d = NULL;
     size_t len = 0;
     char *owned = NULL;
@@ -3890,7 +4017,7 @@ static void emit_file_slice_cached(const char *root, const char *rel, int ls, in
         size_t n = e ? (size_t)(e - s) : (size_t)(end - s);
         lineno++;
         if (lineno >= ls && lineno <= le) {
-            if (emitted >= IDX_MAX_BODY_LINES || (emitted > 0 && out->len - start + n > IDX_MAX_BODY_BYTES)) {
+            if (emitted >= max_lines || (emitted > 0 && out->len - start + n > max_bytes)) {
                 capped = true; break;
             }
             sb_printf(out, "%6d| ", lineno);
@@ -3904,6 +4031,10 @@ static void emit_file_slice_cached(const char *root, const char *rel, int ls, in
     if (capped) sb_printf(out, "[showing lines %d-%d of %d-%d; call read_file(%s, offset=%d) for the rest]\n",
                           ls, ls + emitted - 1, ls, le, rel, ls + emitted);
     free(owned);
+}
+
+static void emit_file_slice_cached(const char *root, const char *rel, int ls, int le, file_buf_cache *fc, sbuf *out) {
+    emit_file_slice_lim(root, rel, ls, le, IDX_MAX_BODY_LINES, IDX_MAX_BODY_BYTES, fc, out);
 }
 
 static void emit_file_slice(const char *root, const char *rel, int ls, int le, sbuf *out) {
@@ -4004,7 +4135,8 @@ static void emit_sym_list_uniq(repo_index *idx, const char *label, const int *id
 }
 
 static void symbol_one(repo_index *idx, const char *name, const char *file_hint, bool include_body, bool include_refs,
-                       int call_context, bool batched, size_t budget_end, file_buf_cache *fc, sbuf *out) {
+                       int call_context, bool batched, size_t budget_end, size_t body_bytes_cap, int body_lines_cap,
+                       file_buf_cache *fc, sbuf *out) {
     /* Support "Parent.name" or "Parent::name" */
     char want_par[128] = "", want_name[128] = "";
     const char *sep = strstr(name, "::");
@@ -4100,8 +4232,12 @@ static void symbol_one(repo_index *idx, const char *name, const char *file_hint,
         }
         if (include_body) {
             if (out->len < budget_end) {
+                size_t rem_cap = budget_end - out->len;
+                size_t use_bytes = body_bytes_cap < rem_cap ? body_bytes_cap : rem_cap;
+                if (use_bytes < 512) use_bytes = 512;
                 sb_puts(out, "---\n");
-                emit_file_slice_cached(idx->root, f->rel, s->line_start, s->line_end, fc, out);
+                emit_file_slice_lim(idx->root, f->rel, s->line_start, s->line_end,
+                                    body_lines_cap, use_bytes, fc, out);
             } else {
                 sb_printf(out, "[body omitted: %d KB batch cap reached; call code_symbol(name=\"%s\") alone if needed]\n",
                           (int)(IDX_SYM_TOTAL_CAP / 1024), s->name);
@@ -4124,26 +4260,41 @@ static void symbol_to_sb(repo_index *idx, const char *name, const char *file_hin
     if (!name || !*name) { sb_puts(out, "error: missing 'name'"); return; }
 
     /* Accept comma-separated list of up to 10 symbols in a single call, bounded by IDX_SYM_TOTAL_CAP
-     * so a large batch can never flood the context window and trigger auto-compaction. */
-    bool batched = strchr(name, ',') != NULL;
-    size_t budget_end = out->len + IDX_SYM_TOTAL_CAP;
-    file_buf_cache fc; memset(&fc, 0, sizeof fc);
-    int count = 0;
+     * with fair per-symbol sharing so one large function never starves remaining symbols in the batch. */
+    char names[10][128];
+    int n_names = 0;
     const char *p = name;
-    while (*p && count < 10) {
+    while (*p && n_names < 10) {
         while (*p == ' ' || *p == ',' || *p == '\t') p++;
         if (!*p) break;
         const char *e = strchr(p, ',');
         size_t len = e ? (size_t)(e - p) : strlen(p);
         while (len && (p[len - 1] == ' ' || p[len - 1] == '\t')) len--;
-        if (len > 0 && len < 128) {
-            char one[128]; memcpy(one, p, len); one[len] = 0;
-            if (count > 0) sb_puts(out, "\n");
-            symbol_one(idx, one, file_hint, include_body, include_refs, call_context, batched, budget_end, &fc, out);
-            count++;
+        if (len > 0 && len < sizeof names[0]) {
+            memcpy(names[n_names], p, len);
+            names[n_names][len] = 0;
+            n_names++;
         }
         if (!e) break;
         p = e + 1;
+    }
+    bool batched = n_names > 1;
+    size_t budget_end = out->len + IDX_SYM_TOTAL_CAP;
+    file_buf_cache fc; memset(&fc, 0, sizeof fc);
+    for (int i = 0; i < n_names; i++) {
+        if (i > 0) sb_puts(out, "\n");
+        int rem_syms = n_names - i;
+        size_t avail = out->len < budget_end ? (budget_end - out->len) : 0;
+        size_t body_bytes = IDX_MAX_BODY_BYTES;
+        int body_lines = IDX_MAX_BODY_LINES;
+        if (batched) {
+            body_bytes = avail / (size_t)rem_syms;
+            if (body_bytes < 1600) body_bytes = 1600;
+            if (body_bytes > IDX_MAX_BODY_BYTES) body_bytes = IDX_MAX_BODY_BYTES;
+            if (n_names >= 4) body_lines = 55;
+        }
+        symbol_one(idx, names[i], file_hint, include_body, include_refs, call_context, batched,
+                   budget_end, body_bytes, body_lines, &fc, out);
     }
     fcache_free(&fc);
 }

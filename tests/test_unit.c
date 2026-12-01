@@ -4271,6 +4271,16 @@ static void test_codeindex_lib(void) {
           strstr(jm, "build.gradle.kts") && strstr(jm, "netty-all"));
     free(jm);
 
+    /* Root code_map Dirs/Test summary + one-shot code_outline("tests") coverage overview */
+    char *cm3 = codeindex_map(ci3, NULL, 2000);
+    CHECK(cm3 && strstr(cm3, "Dirs:") && strstr(cm3, "Test files: 1"));
+    free(cm3);
+    char *to3 = codeindex_outline(ci3, "tests", 100);
+    CHECK(to3 && strstr(to3, "EngineTest.java") &&
+          strstr(to3, "Production files with test references") && strstr(to3, "Engine.java") &&
+          strstr(to3, "Production files without detected test references") && strstr(to3, "Handlers.java"));
+    free(to3);
+
     codeindex_free(ci3);
     codeindex_clear_cache(d3, cdir3);
     rmdir(cdir3);

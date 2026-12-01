@@ -360,8 +360,18 @@ def run_one(bin_path, workdir, model, effort, prompt, expect, extra_args, timeou
 
 def _format_agy_tool_call(tc):
     """Normalize an Antigravity tool call dict into (tool_name, brief_arg)."""
-    name = tc.get("name") or (tc.get("function") or {}).get("name") or ""
-    args = tc.get("args") or tc.get("arguments") or (tc.get("function") or {}).get("arguments") or {}
+    fn_obj = tc.get("function") or {}
+    name = tc.get("name") or tc.get("tool_name") or fn_obj.get("name") or ""
+    args = (
+        tc.get("args")
+        or tc.get("arguments")
+        or tc.get("input")
+        or tc.get("tool_input")
+        or tc.get("parameters")
+        or tc.get("arguments_json")
+        or fn_obj.get("arguments")
+        or {}
+    )
     if isinstance(args, str):
         try:
             args = json.loads(args)
@@ -371,8 +381,8 @@ def _format_agy_tool_call(tc):
         args = {}
     # Unwrap lazy MCP wrapper call_mcp_tool -> actual tool name (e.g. code_symbol)
     if name == "call_mcp_tool":
-        tname = str(args.get("ToolName") or "").strip('"')
-        inner = args.get("Arguments")
+        tname = str(args.get("ToolName") or args.get("tool_name") or "").strip('"')
+        inner = args.get("Arguments") or args.get("arguments")
         if isinstance(inner, str):
             try:
                 inner = json.loads(inner)
