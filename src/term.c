@@ -348,9 +348,20 @@ static void bar_build(sbuf *o, int cols) {
     char mshort[200];
     const char *model = "(no model)";
     if (g_cfg.model && *g_cfg.model) { model_short(mshort, sizeof mshort, g_cfg.model); model = mshort; }
-    char mbuf[384];   /* an effort that was set goes with the model's name: it is a large part of how fast it answers */
+    char mbuf[384];   /* tier (Google) and effort go with the model's name: they govern price and speed */
+    const char *tier = NULL;
+    if (g_cfg.model && *g_cfg.model) {
+        const char *mid = NULL;
+        const provider_def *pv = provider_find(g_cfg.model, &mid);
+        if (pv && !strcmp(pv->name, "google")) {
+            tier = provider_service_tier(pv, mid);
+            if (!tier) tier = "standard";
+        }
+    }
     const char *eff = g_cfg.model && *g_cfg.model ? effort_resolve(&g_model_info, effort_get(g_cfg.model), NULL) : NULL;
-    if (eff) { snprintf(mbuf, sizeof mbuf, "%s · %s", model, eff); model = mbuf; }
+    if (tier && eff) { snprintf(mbuf, sizeof mbuf, "%s %s · %s", model, tier, eff); model = mbuf; }
+    else if (tier)   { snprintf(mbuf, sizeof mbuf, "%s %s", model, tier); model = mbuf; }
+    else if (eff)    { snprintf(mbuf, sizeof mbuf, "%s · %s", model, eff); model = mbuf; }
     char tin[32], tout[32], ttot[32];
     long out_now = g_session.eval_tokens + g_live_out;
     /* the input the model read is the total: the part it had from the prompt cache is shown on its own (⟳), so ↑ is what was billed as input */

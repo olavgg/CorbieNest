@@ -422,6 +422,7 @@ bool      http_job_done(http_job *j);
 void      http_job_cancel(http_job *j);                               /* it ends soon after, as aborted */
 int       http_job_finish(http_job *j, sbuf *out, http_result *res);  /* waits for it and frees it; returns as http_request() does */
 bool http_busy(void);   /* a request is in flight: do not start another (their settings are globals) */
+void http_busy_hold(bool on);   /* hold busy across a retry wait so interactive hooks do not start nested requests */
 char *http_url(const char *base, const char *path);   /* base + path; "host" and "http://host" get Ollama's port 11434 (malloc'd) */
 
 /* ---------- term.h ---------- */
@@ -994,9 +995,10 @@ void  gzip_set(const char *name, bool on);                   /* saves it in the 
 bool  service_tier_ok(const char *tier);
 const char *service_tier_saved(const char *name);
 void  service_tier_set(const char *name, const char *tier);     /* NULL = forget it (config_save writes it) */
-/* Flex is sheddable: a 503 or 429 is capacity, and the call is made again after a pause that grows (5, 10, 20 s) for at most
- * FLEX_TRIES calls in all. retry_delay_s(n) is the pause after the n-th failed call, 0 when there are no more. */
-#define FLEX_TRIES 4
+/* Flex is sheddable: a 503 or 429 is capacity, and the call is made again after FLEX_RETRY_S (30 s) for at most
+ * FLEX_TRIES (20) calls in all. retry_delay_s(n) is the pause after the n-th failed call, 0 when there are no more. */
+#define FLEX_TRIES   20
+#define FLEX_RETRY_S 30
 bool  flex_retry_status(int status);                         /* 503 and 429 */
 int   retry_delay_s(int failed_calls);
 bool  flex_refused(int status, const char *answer);          /* a 400 that says the model does not take the tier */
@@ -1103,6 +1105,8 @@ int   provider_gzip_probe(const char *advisor, char *said, size_t n);
  * the tier: it is sent standard from then on, this session; false when it was so already. provider_without_tier() is a body without it. */
 const char *provider_service_tier(const provider_def *p, const char *model);
 bool  provider_flex_refuse(const provider_def *p, const char *model, bool quiet);   /* quiet: no note (the memory worker has no terminal) */
+void  provider_tier_reset(void);                             /* forget session-only tier refusals (called when the user picks a tier) */
+char *provider_with_tier(const char *body, const char *tier); /* copy of body with service_tier set to tier, or removed when NULL */
 char *provider_without_tier(const char *body);
 bool  provider_body_flex(const char *body);                  /* the body asks for the flex tier (a job then waits out a 503/429) */
 double provider_cost_factor(const char *model);              /* 0.5 for a call at the flex tier, else 1 */

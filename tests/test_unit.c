@@ -2341,7 +2341,9 @@ static void test_service_tier(void) {
     CHECK(provider_body_flex(body));
     char *plain = provider_without_tier(body);
     CHECK(plain && !provider_body_flex(plain) && !strstr(plain, "service_tier") && strstr(plain, "\"model\":\"gemini-4-neon\""));
-    free(plain); cJSON_Delete(j); free(body);
+    char *prio = provider_with_tier(body, "priority");
+    CHECK(prio && !provider_body_flex(prio) && strstr(prio, "\"service_tier\":\"priority\""));
+    free(prio); free(plain); cJSON_Delete(j); free(body);
     body = provider_request_body("openai:gpt-5.2", &mi, &in);
     CHECK(!strstr(body, "service_tier")); free(body);
     body = provider_request_body("anthropic:claude-opus-5", &mi, &in);
@@ -2390,14 +2392,43 @@ static void test_service_tier(void) {
     CHECK(usage_cost_usd("google:gemini-4-neon", 1000000, 0, 0, 0, &k) == 3 && k == 2);
     price_set("google:gemini-4-neon", -1, 0);
 
-    /* Flex is sheddable: 503 and 429 are capacity, waited out for FLEX_TRIES calls at most, 5, 10, 20 s apart */
+    /* Flex is sheddable: 503 and 429 are capacity, waited out for FLEX_TRIES (20) calls at most, 30 s apart */
+    CHECK(FLEX_TRIES == 20 && FLEX_RETRY_S == 30);
     CHECK(flex_retry_status(503) && flex_retry_status(429) && !flex_retry_status(500) && !flex_retry_status(400) && !flex_retry_status(200));
-    CHECK(retry_delay_s(0) == 0 && retry_delay_s(1) == 5 && retry_delay_s(2) == 10 && retry_delay_s(3) == 20);
+    CHECK(retry_delay_s(0) == 0 && retry_delay_s(1) == 30 && retry_delay_s(19) == 30);
     CHECK(retry_delay_s(FLEX_TRIES) == 0 && retry_delay_s(FLEX_TRIES + 3) == 0 && retry_delay_s(-1) == 0);
     CHECK(flex_refused(400, "{\"error\":{\"message\":\"service_tier flex is not supported for this model\"}}"));
     CHECK(flex_refused(400, "Unsupported value: Flex tier"));
     CHECK(!flex_refused(400, "Unsupported value: Flex"));       /* "flex" alone could be the request echoed back */
     CHECK(!flex_refused(400, "max tokens are not taken here") && !flex_refused(503, "service_tier") && !flex_refused(400, NULL));
+
+    /* statusline shows the active Google tier after the model name, and nothing for non-Google models */
+    char *saved_model = g_cfg.model;
+    model_info saved_mi = g_model_info;
+    memset(&g_model_info, 0, sizeof g_model_info);
+    provider_tier_reset();
+    service_tier_set("google", NULL);
+    g_cfg.model = "google:gemini-4-hydrogen";
+    sbuf st; sb_init(&st); term_status_text(&st, 300);
+    CHECK(st.data && strstr(st.data, "gemini-4-hydrogen flex")); sb_free(&st);
+    service_tier_set("google", "standard");
+    sb_init(&st); term_status_text(&st, 300);
+    CHECK(st.data && strstr(st.data, "gemini-4-hydrogen standard")); sb_free(&st);
+    service_tier_set("google", "priority");
+    sb_init(&st); term_status_text(&st, 300);
+    CHECK(st.data && strstr(st.data, "gemini-4-hydrogen priority")); sb_free(&st);
+    CHECK(provider_flex_refuse(gp, "gemini-4-hydrogen", true));
+    sb_init(&st); term_status_text(&st, 300);
+    CHECK(st.data && strstr(st.data, "gemini-4-hydrogen standard")); sb_free(&st);
+    provider_tier_reset();
+    service_tier_set("google", NULL);
+    sb_init(&st); term_status_text(&st, 300);
+    CHECK(st.data && strstr(st.data, "gemini-4-hydrogen flex")); sb_free(&st);
+    g_cfg.model = "anthropic:claude-opus-5";
+    sb_init(&st); term_status_text(&st, 300);
+    CHECK(st.data && strstr(st.data, "claude-opus-5") && !strstr(st.data, "claude-opus-5 flex") && !strstr(st.data, "claude-opus-5 standard")); sb_free(&st);
+    g_cfg.model = saved_model;
+    g_model_info = saved_mi;
 }
 
 /* the hosts a user adds (/model add): the rules, the lookup by prefix, replacing and removing */

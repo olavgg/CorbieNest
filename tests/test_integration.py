@@ -106,8 +106,8 @@ def check(cond, msg):
     if cond: passed += 1
     else: failed += 1; print(f"  FAIL: {msg} (line {inspect.currentframe().f_back.f_lineno})")
 
-def run(args, stdin=b"", env=None, cwd=None):
-    p = subprocess.run([BIN] + args, cwd=cwd or WORK, env=env or ENV, input=stdin, capture_output=True, timeout=60)
+def run(args, stdin=b"", env=None, cwd=None, timeout=60):
+    p = subprocess.run([BIN] + args, cwd=cwd or WORK, env=env or ENV, input=stdin, capture_output=True, timeout=timeout)
     run.err = clean(p.stderr.decode())
     return clean(p.stdout.decode()), p.returncode
 
@@ -2501,11 +2501,11 @@ out, rc = run(["-m", "google:gemini-4-neon", "--yolo", "-p", "plain hello"], env
 posts = cc_since(n0, "google")
 check(rc == 0 and posts and posts[0]["body"].get("service_tier") == "flex", f"Flex is the default: {posts[:1] and posts[0]['body'].get('service_tier')!r}")
 n0 = len(preqs())
-out, rc = run(["-m", "google:gemini-4-neon", "--yolo", "-p", "FLEX503 hello"], env=ENVK)   # two sheds: waits of 5 and 10 s
+out, rc = run(["-m", "google:gemini-4-neon", "--yolo", "-p", "FLEX503 hello"], env=ENVK, timeout=120)   # two sheds: waits of 30 s each
 posts = cc_since(n0, "google")
 check(rc == 0 and "Echo: FLEX503 hello" in out and len(posts) == 3 and all(r["body"].get("service_tier") == "flex" for r in posts),
       f"a 503 is called again, as Flex, until it is answered: rc={rc} calls={len(posts)} {out[-300:]!r}")
-check("Gemini Flex is busy (503): trying again in 5 s" in out and "in 10 s" in out, f"the waits are said: {out[-300:]!r}")
+check("Gemini Flex is busy (503): trying again in 30 s (call 2 of 20)" in out and "in 30 s (call 3 of 20)" in out, f"the waits are said: {out[-300:]!r}")
 n0 = len(preqs())
 out, rc = run(["-m", "google:gemini-4-neon", "--yolo", "-p", "FLEX400 hello"], env=ENVK)
 posts = cc_since(n0, "google")

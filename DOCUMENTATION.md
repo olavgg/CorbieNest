@@ -1380,17 +1380,24 @@ Calls to Google go out with `"service_tier": "flex"` unless the config says othe
 the Standard price, in return for a queue: a call may wait minutes, and when Google has no spare capacity it answers
 503 or 429 (aistudio.google.com/docs/flex-inference, and /docs/openai for the field on the compatible endpoint).
 It is on for every Gemini call: the model doing the work, the advisor, sub-agents, `/orchestrate` and `/goal`
-workers, and the memory update. Interactive turns therefore queue too; to leave the queue, put one line in
-`~/.config/corbienest/config`:
+workers, and the memory update. Interactive turns therefore queue too; switch tiers in the TUI with:
+
+```
+/model tier [flex|standard|priority]
+```
+
+or put one line in `~/.config/corbienest/config`:
 
 ```
 service_tier.google=standard     # flex (the default) | standard | priority
 ```
 
+The status bar shows the active Google tier right after the model name (`gemini-4-hydrogen flex`).
+
 - `standard` leaves the field out. `priority` sends `"priority"` (faster, dearer: 75–100% over Standard).
-- A 503 or 429 is called again after 5, 10 and 20 s, four calls in all; the line says so, and Esc stops the wait. A
+- A 503 or 429 is called again after 30 s, up to 20 attempts in all; the line says so, and Esc stops the wait. Switching to `standard` or `priority` with `/model tier` during a wait cuts the wait short and resends the main turn or advisor call at the new tier right away (a running worker keeps its tier until its call ends). A
   worker or sub-agent does the same on its own thread, without a line. Nothing falls back to Standard by itself (Google
-  does not either, so that a call is not billed at a rate you did not choose): when the four calls fail, the error
+  does not either, so that a call is not billed at a rate you did not choose): when the 20 calls fail, the error
   names the setting.
 - A model that is not on Google's Flex list answers 400 about `service_tier`: that call is sent again at Standard, once,
   and that model stays at Standard for the rest of the session (the config is not changed).

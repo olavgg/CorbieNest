@@ -1195,10 +1195,10 @@ void service_tier_set(const char *name, const char *tier) {
 
 bool flex_retry_status(int status) { return status == 503 || status == 429; }
 
-/* 5, 10, 20 s: aistudio.google.com/docs/flex-inference asks for client retries with exponential backoff (its example: base 5 s) */
+/* a flat 30 s, FLEX_TRIES calls: longer than Google's suggested backoff (base 5 s), so a busy queue is waited out rather than hammered */
 int retry_delay_s(int failed_calls) {
     if (failed_calls < 1 || failed_calls >= FLEX_TRIES) return 0;
-    return 5 << (failed_calls - 1);
+    return FLEX_RETRY_S;
 }
 
 /* a model that is not on the Flex list is refused with a 400 that names the field */

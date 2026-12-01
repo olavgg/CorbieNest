@@ -170,6 +170,7 @@ static struct curl_slist *easy_setup(CURL *h, const char *url, const char *metho
  * from inside another — which code that runs in the poll of a live request can only know by asking. */
 static int g_http_depth = 0;
 bool http_busy(void) { return g_http_depth > 0; }
+void http_busy_hold(bool on) { g_http_depth += on ? 1 : -1; }
 
 int http_request(const char *base_url, const char *method, const char *path,
                  const char *body, sbuf *out, http_line_cb line_cb, void *ud,
