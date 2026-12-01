@@ -18,7 +18,7 @@
 #include <unistd.h>
 
 #define IDX_MAGIC           "CNIX"
-#define IDX_VERSION         1u
+#define IDX_VERSION         2u
 #define IDX_EMB_MAGIC       "CNEB"
 #define IDX_EMB_VERSION     1u
 #define IDX_EMBED_BATCH     32
@@ -30,9 +30,9 @@
 #define IDX_MAX_REFS_SYM    256
 #define IDX_MAX_CALLERS     64
 #define IDX_MAX_CALLEES     64
-#define IDX_MAX_BODY_TOKS   96
+#define IDX_MAX_BODY_TOKS   128
 #define IDX_MAX_USES_SYM    128
-#define IDX_MAX_USES_FILE   1024
+#define IDX_MAX_USES_FILE   16384
 #define IDX_MAX_BODY_LINES  200
 #define IDX_MAX_BODY_BYTES  (16 * 1024)
 #define IDX_SEARCH_CAP      (8 * 1024)
@@ -1366,10 +1366,10 @@ static void extract_file_terms_and_uses(idx_file *f, const char *src, const char
         if (bs > be) bs = be;
         sym->body_hash = fnv64(src + bs, be - bs);
 
-        /* tokenize body (capped) and deduplicate */
-        char *toks[256];
+        /* tokenize body from src (preserving inline comments for semantic BM25) and deduplicate */
+        char *toks[320];
         size_t scan_len = be - bs; if (scan_len > 8192) scan_len = 8192;
-        int nt = idx_tokenize_code(clean + bs, scan_len, toks, 256);
+        int nt = idx_tokenize_code(src + bs, scan_len, toks, 320);
         sbuf tb; sb_init(&tb);
         int kept = 0;
         for (int t = 0; t < nt; t++) {
@@ -1401,10 +1401,10 @@ static void extract_file_terms_and_uses(idx_file *f, const char *src, const char
         }
     }
 
-    /* Small open-addressing dedup set for (sym_local, ident_hash) */
-    enum { DEDUP_CAP = 2048 };
-    uint64_t seen[DEDUP_CAP];
-    memset(seen, 0, sizeof seen);
+    /* Open-addressing dedup set for (sym_local, ident_hash), heap-allocated so large files (8k+ LOC) never truncate */
+    enum { DEDUP_CAP = 32768 };
+    uint64_t *seen = xmalloc(sizeof(uint64_t) * DEDUP_CAP);
+    memset(seen, 0, sizeof(uint64_t) * DEDUP_CAP);
     int *sym_use_cnt = f->n_syms ? xmalloc(sizeof(int) * (size_t)f->n_syms) : NULL;
     if (sym_use_cnt) memset(sym_use_cnt, 0, sizeof(int) * (size_t)f->n_syms);
 
@@ -1440,6 +1440,7 @@ static void extract_file_terms_and_uses(idx_file *f, const char *src, const char
         f->uses[f->n_uses++] = (file_use){ sloc, cur_ln, xstrndup(clean + s, n) };
         if (sloc >= 0) sym_use_cnt[sloc]++;
     }
+    free(seen);
     free(sym_use_cnt);
     free(line_sym);
 }

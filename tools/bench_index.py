@@ -144,7 +144,16 @@ def run_one(bin_path, workdir, model, effort, prompt, expect, extra_args, timeou
             cmd += ["--effort", effort]
         cmd += list(extra_args) + ["-p", prompt]
         t0 = time.monotonic()
-        p = subprocess.run(cmd, cwd=workdir, env=env, capture_output=True, text=True, timeout=timeout_s)
+        try:
+            p = subprocess.run(cmd, cwd=workdir, env=env, capture_output=True, text=True, timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            dt = time.monotonic() - t0
+            return {
+                "error": True,
+                "rc": 124,
+                "stderr": f"timed out after {timeout_s}s (increase with --timeout)",
+                "duration_s": round(dt, 2),
+            }
         dt = time.monotonic() - t0
         out = p.stdout.strip()
         if p.returncode != 0 or not out:
@@ -206,7 +215,7 @@ def main():
     ap.add_argument("--embed", default="", help="Optional Phase 2 embedding model to add a 3rd hybrid arm")
     ap.add_argument("--no-agents-md", action="store_true", help="Benchmark in a clean copy without AGENTS.md / DOCUMENTATION.md")
     ap.add_argument("--tasks", default="", help="Comma-separated task IDs to run (default: all 1..5)")
-    ap.add_argument("--timeout", type=int, default=180, help="Per-run timeout in seconds (default: 180)")
+    ap.add_argument("--timeout", type=int, default=300, help="Per-run timeout in seconds (default: 300)")
     ap.add_argument("--json", dest="json_out", default="", help="Optional path to save full JSON results")
     args = ap.parse_args()
 
