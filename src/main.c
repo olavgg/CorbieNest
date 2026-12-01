@@ -1703,12 +1703,12 @@ static char *build_system_prompt(void) {
             "investigate afterwards only if the answer needs it. Do not go silent between tool calls: a short note when you change direction "
             "or learn something that matters. Skip the opener for a trivial one-step request where the tool call says it all.\n");
         if (g_cfg.index) sb_puts(&b,
-            "- Explore efficiently with the repository index (minimize turns): if you already know symbol names (from project docs or the prompt), "
-            "skip code_search/grep and call code_symbol(name=\"fn1,fn2,...\") directly (up to 10 names in one call; add call_context=2 when tracing callers) to get exact line-numbered bodies and call-site snippets in a single turn. "
-            "For unfamiliar code or test coverage, start with code_search (auto-inlines <=8-line bodies) or batched code_outline(path=\"src/,tests/\"), then batch-fetch only the longer functions you need with code_symbol; "
-            "for build/dependency manifests (Makefile, package.json, Cargo.toml, pyproject.toml, go.mod), use list_dir/read_file directly. "
-            "For broad reviews (performance, coverage, architecture), inspect 3-5 targeted symbols or outlines rather than dumping many large functions. "
-            "Do NOT re-read or re-grep functions already returned by code_search/code_symbol, and stop exploring once you have the exact lines needed to answer.\n");
+            "- Explore efficiently with the repository index (keep exploration focused — aim for 2-5 turns total): if you already know symbol names (from project docs or the prompt), "
+            "skip code_search/grep and call code_symbol(name=\"fn1,fn2,...\") directly (up to 10 names in one call, fair-shared 14 KB cap; add call_context=2 when tracing callers) to get exact line-numbered bodies and call-site snippets in a single turn. "
+            "For test coverage audits, call code_outline(path=\"tests\") once (lists all test files repo-wide plus tested vs. untested production files from the call graph) alongside read_file on the build manifest. "
+            "For unfamiliar code, issue 1-2 parallel code_search calls (auto-inlines <=16-line bodies) or batched code_outline(path=\"a,b\"), then batch-fetch only the longer functions you need with code_symbol; "
+            "for build/dependency manifests (Makefile, CMakeLists.txt, meson.build, pom.xml, build.gradle, package.json, Cargo.toml, pyproject.toml, go.mod), use read_file directly. "
+            "For broad reviews (performance, security, architecture), inspect the top 5-10 concrete symbols and synthesize your answer — do NOT re-read/re-grep returned functions, do NOT spawn redundant sub-agents, and stop exploring once you have solid file:line evidence.\n");
         else sb_puts(&b,
             "- Explore first: use list_dir / grep / read_file to understand relevant code before changing it.\n");
         sb_puts(&b,
@@ -1792,7 +1792,7 @@ static char *build_system_prompt(void) {
             "The user has put you in plan mode. Explore the codebase with %sread_file, list_dir, grep and read-only shell commands, "
             "then present a concrete implementation plan or answer as text: which files to change and how, the order of steps, and any risks or open questions. "
             "Do NOT modify files in this mode — write_file and edit_file are unavailable. When the plan is approved the user will switch modes and ask you to implement it.\n",
-            g_cfg.index ? "code_symbol (batch up to 10 comma-separated names directly whenever you know symbol names), code_search (for unfamiliar areas; inlines short bodies), code_outline, " : "");
+            g_cfg.index ? "code_symbol (batch up to 10 comma-separated names directly whenever you know symbol names), code_search (auto-inlines <=16-line bodies), code_outline (pass path=\"tests\" for one-shot test coverage), " : "");
     if (g_model_tools && !g_cfg.no_tools) { char *sk = skills_prompt_section(); if (sk) { sb_puts(&b, sk); free(sk); } char *ag = agents_prompt_section(); if (ag) { sb_puts(&b, ag); free(ag); } }
     if (g_cfg.system_prompt && *g_cfg.system_prompt) sb_printf(&b, "\n# Additional instructions from the user\n%s\n", g_cfg.system_prompt);
     if (g_project_instructions) sb_puts(&b, g_project_instructions);
@@ -1800,7 +1800,7 @@ static char *build_system_prompt(void) {
         /* When large project docs (e.g. a comprehensive AGENTS.md >= 16 KB) already describe the layout,
          * skip repeating the 2 KB auto-generated map every turn to avoid prompt bloat. */
         if (g_project_instructions && strlen(g_project_instructions) >= 16384)
-            sb_puts(&b, "\n\n# Repository index\nActive: call code_symbol(name=\"fn1,fn2,...\") directly for known symbols (exact bodies + call-site lines), or code_search for unfamiliar areas.\n");
+            sb_puts(&b, "\n\n# Repository index\nActive: call code_symbol(name=\"fn1,fn2,...\") directly for known symbols (exact bodies + call-site lines), code_outline(path=\"tests\") for test coverage, or code_search for unfamiliar areas.\n");
         else
             sb_printf(&b, "\n\n# Repository map (auto-indexed)\n%s", g_repo_map);
     }
@@ -3134,7 +3134,7 @@ static void subagent_setup(const agent_t *ag, const char *prompt, const char *sk
                    "the main agent sees only that final message, nothing else you did. Do not ask questions; make reasonable assumptions and state them.",
                    g_cwd, g_cfg.index ? "code_outline, code_search, code_symbol, " : "",
                    g_cfg.web ? " and web_search/web_fetch for the documentation of external projects" : "",
-                   g_cfg.index ? "Prefer code_outline, code_search and code_symbol before broad grep or reading whole large files. " : "");
+                   g_cfg.index ? "Prefer batched code_symbol (up to 10 names), code_outline (pass path=\"tests\" for coverage), and code_search before broad grep or reading whole large files. " : "");
     if (ag) sb_printf(&sp, "\n\nYour role (from %s):\n%s", ag->path, ag->body);
     if (skills_text) sb_puts(&sp, skills_text);
     if (g_project_instructions) sb_puts(&sp, g_project_instructions);

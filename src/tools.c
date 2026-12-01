@@ -548,19 +548,19 @@ cJSON *tools_definitions(void) {
 
     if (g_cfg.index) {
         p = cJSON_CreateObject();
-        prop(p, "path", "string", "File or directory to outline (relative to working directory), or a comma-separated list of up to 6 paths (e.g. \"src/,tests/test_unit.c\"). Defaults to \".\".");
+        prop(p, "path", "string", "File or directory to outline (relative to working directory), \"tests\" for a one-shot repo-wide test-suite + tested/untested production coverage summary, or a comma-separated list of up to 6 paths (e.g. \"src/a.c,src/b.c\"). Defaults to \".\".");
         prop(p, "max_lines", "integer", "Maximum symbol lines to return across all paths (default 120, max 400).");
         cJSON_AddItemToArray(arr, mk_tool("code_outline",
-            "Show the structure of one or more files/directories (comma-separated, up to 6) with imports and exact line ranges. Use before read_file on unfamiliar or large files.",
+            "Show the structure of one or more files/directories (comma-separated, up to 6) with imports and exact line ranges, or pass path=\"tests\" for a one-shot test-coverage overview. Use before read_file on unfamiliar or large files.",
             p, (const char*[]){NULL}));
 
         p = cJSON_CreateObject();
         prop(p, "query", "string", "Concept, natural-language terms, or symbol name (e.g. \"prompt cache invalidation\"). Skip this if you already know the exact symbol names — call code_symbol directly.");
-        prop(p, "kind", "string", "Optional symbol kind filter: func, method, type, enum, macro, section.");
+        prop(p, "kind", "string", "Optional symbol kind filter: func, method, type, enum, macro, var, section.");
         prop(p, "path", "string", "Optional file or directory prefix to restrict results (e.g. \"src/\").");
         prop(p, "limit", "integer", "Maximum matches to return (default 10, max 30).");
         cJSON_AddItemToArray(arr, mk_tool("code_search",
-            "Ranked structural search across indexed symbols, signatures, comments, and bodies; automatically inlines exact line-numbered source for short top hits (<=8 lines).",
+            "Ranked structural search across indexed symbols, signatures, comments, and bodies; automatically inlines exact line-numbered source for short top hits (<=16 lines).",
             p, (const char*[]){"query", NULL}));
 
         p = cJSON_CreateObject();
@@ -570,7 +570,7 @@ cJSON *tools_definitions(void) {
         prop(p, "include_refs", "boolean", "Include exact call-site lines for callers and same-language function callees (default true).");
         prop(p, "call_context", "integer", "Optional +/- lines of source context around up to 5 top call sites (0-5, default 0). Use 2-3 when tracing callers to avoid follow-up read_file calls.");
         cJSON_AddItemToArray(arr, mk_tool("code_symbol",
-            "Inspect one or more symbols (comma-separated, up to 10) in one call: returns exact line-numbered source bodies (14 KB batch cap), exact call-site lines (plus optional call_context snippets), and callees.",
+            "Inspect one or more symbols (comma-separated, up to 10) in one call: returns exact line-numbered source bodies (fair-shared 14 KB batch cap), exact call-site lines (plus optional call_context snippets), and callees.",
             p, (const char*[]){"name", NULL}));
     }
 
