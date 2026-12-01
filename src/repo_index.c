@@ -2462,6 +2462,15 @@ static bool path_under_prefix(const char *rel, const char *pref) {
     return rel[pl] == 0 || rel[pl] == '/';
 }
 
+static bool is_test_path(const char *rel) {
+    if (!rel) return false;
+    if (!strncmp(rel, "tests/", 6) || !strncmp(rel, "test/", 5) ||
+        strstr(rel, "/tests/") || strstr(rel, "/test/")) return true;
+    const char *base = strrchr(rel, '/'); base = base ? base + 1 : rel;
+    return !strncmp(base, "test_", 5) || !strncmp(base, "fake_", 5) ||
+           strstr(base, "_test.") != NULL || strstr(base, ".test.") != NULL || strstr(base, ".spec.") != NULL;
+}
+
 char *repo_index_map(repo_index *idx, const char *subpath, size_t byte_budget) {
     if (!idx) return NULL;
     ensure_fresh(idx);
@@ -2472,7 +2481,12 @@ char *repo_index_map(repo_index *idx, const char *subpath, size_t byte_budget) {
     int nf = 0, total_syms = 0;
     for (int fi = 0; fi < idx->n_files; fi++) {
         if (!path_under_prefix(idx->files[fi].rel, pref)) continue;
-        rf[nf++] = (ranked_item){ fi, idx->files[fi].rank };
+        float r = idx->files[fi].rank;
+        if (!*pref) {   /* root repo map: prioritize production source over tests and markdown docs */
+            if (is_test_path(idx->files[fi].rel)) r *= 0.15f;
+            else if (idx->files[fi].lang == LANG_MD) r *= 0.10f;
+        }
+        rf[nf++] = (ranked_item){ fi, r };
         total_syms += idx->files[fi].n_syms;
     }
     if (nf == 0) { free(rf); return NULL; }
@@ -2613,16 +2627,23 @@ void repo_index_search(repo_index *idx, const char *query, const char *kind_str,
         }
     }
 
+    bool want_tests = (*pref && is_test_path(pref)) || strcasestr(query, "test") || strcasestr(query, "fake") || strcasestr(query, "mock");
+    bool want_docs  = (want_kind == SYM_SECTION) || strcasestr(query, "doc") || strcasestr(query, "readme") || strcasestr(query, "guide");
+
     ranked_item *hits = xmalloc(sizeof(ranked_item) * (size_t)idx->n_globs);
     int nh = 0;
     for (int gid = 0; gid < idx->n_globs; gid++) {
         if (scores[gid] <= 0.0f) continue;
         const idx_sym *s = sym_at(idx, gid);
+        const char *rel = idx->files[s->file_id].rel;
         if (want_kind >= 0 && (int)s->kind != want_kind) continue;
-        if (*pref && !path_under_prefix(idx->files[s->file_id].rel, pref)) continue;
+        if (*pref && !path_under_prefix(rel, pref)) continue;
         float sc = scores[gid];
         if (exact_low[0] && !strcasecmp(s->name, exact_low)) sc *= 2.0f;
-        if (s->line_end > s->line_start) sc *= 1.15f;   /* prefer definitions over prototypes */
+        if (s->line_end > s->line_start) sc *= 1.20f;
+        else if (is_header_file(rel)) sc *= 0.45f;       /* demote .h forward declarations below definitions */
+        if (!want_tests && is_test_path(rel)) sc *= 0.30f;
+        if (!want_docs && s->kind == SYM_SECTION && idx->files[s->file_id].lang == LANG_MD) sc *= 0.30f;
         sc += 0.05f * log1pf(s->rank);
         hits[nh++] = (ranked_item){ gid, sc };
     }
@@ -2677,11 +2698,26 @@ void repo_index_search(repo_index *idx, const char *query, const char *kind_str,
         return;
     }
 
-    int show = nh < limit ? nh : limit;
-    sb_printf(out, "Top %d of %d matches for \"%s\" (%s%d symbols indexed):\n",
-              show, nh, query, hybrid ? "hybrid BM25 + embeddings, " : "", idx->n_globs);
-    for (int i = 0; i < show && out->len < IDX_SEARCH_CAP; i++) {
+    /* Filter out redundant .h forward declarations when a real definition with the same name is also in hits */
+    int filtered[64], nf_out = 0;
+    for (int i = 0; i < nh && nf_out < limit && nf_out < 64; i++) {
         const idx_sym *s = sym_at(idx, hits[i].id);
+        const idx_file *f = &idx->files[s->file_id];
+        if (s->line_end == s->line_start && is_header_file(f->rel)) {
+            bool has_def = false;
+            for (int j = 0; j < nh && j < 40; j++) {
+                const idx_sym *o = sym_at(idx, hits[j].id);
+                if (o->line_end > o->line_start && !strcmp(o->name, s->name)) { has_def = true; break; }
+            }
+            if (has_def) continue;
+        }
+        filtered[nf_out++] = hits[i].id;
+    }
+
+    sb_printf(out, "Top %d of %d matches for \"%s\" (%s%d symbols indexed):\n",
+              nf_out, nh, query, hybrid ? "hybrid BM25 + embeddings, " : "", idx->n_globs);
+    for (int i = 0; i < nf_out && out->len < IDX_SEARCH_CAP; i++) {
+        const idx_sym *s = sym_at(idx, filtered[i]);
         const idx_file *f = &idx->files[s->file_id];
         sb_printf(out, "%d. %s%s%s  [%s]  %s:%d-%d\n   %s\n",
                   i + 1, s->parent ? s->parent : "", s->parent ? "." : "", s->name,
@@ -2691,14 +2727,28 @@ void repo_index_search(repo_index *idx, const char *query, const char *kind_str,
             sb_puts(out, "  ");
             if (s->n_callers > 0) {
                 sb_puts(out, " callers: ");
-                for (int k = 0; k < s->n_callers && k < 4; k++)
-                    sb_printf(out, "%s%s", k ? ", " : "", sym_at(idx, s->callers[k])->name);
+                int emitted = 0;
+                for (int k = 0; k < s->n_callers && emitted < 4; k++) {
+                    const char *cn = sym_at(idx, s->callers[k])->name;
+                    bool dup = false;
+                    for (int p = 0; p < k; p++) if (!strcmp(sym_at(idx, s->callers[p])->name, cn)) { dup = true; break; }
+                    if (dup) continue;
+                    sb_printf(out, "%s%s", emitted ? ", " : "", cn);
+                    emitted++;
+                }
                 if (s->n_callers > 4) sb_printf(out, " (+%d)", s->n_callers - 4);
             }
             if (s->n_callees > 0) {
                 sb_puts(out, " callees: ");
-                for (int k = 0; k < s->n_callees && k < 4; k++)
-                    sb_printf(out, "%s%s", k ? ", " : "", sym_at(idx, s->callees[k])->name);
+                int emitted = 0;
+                for (int k = 0; k < s->n_callees && emitted < 4; k++) {
+                    const char *cn = sym_at(idx, s->callees[k])->name;
+                    bool dup = false;
+                    for (int p = 0; p < k; p++) if (!strcmp(sym_at(idx, s->callees[p])->name, cn)) { dup = true; break; }
+                    if (dup) continue;
+                    sb_printf(out, "%s%s", emitted ? ", " : "", cn);
+                    emitted++;
+                }
                 if (s->n_callees > 4) sb_printf(out, " (+%d)", s->n_callees - 4);
             }
             sb_putc(out, '\n');
@@ -2738,11 +2788,32 @@ static void emit_file_slice(const char *root, const char *rel, int ls, int le, s
     free(d);
 }
 
-void repo_index_symbol(repo_index *idx, const char *name, const char *file_hint, bool include_body, bool include_refs, sbuf *out) {
-    if (!idx) { sb_puts(out, "error: repository index is not initialized"); return; }
-    ensure_fresh(idx);
-    if (!name || !*name) { sb_puts(out, "error: missing 'name'"); return; }
+static void emit_sym_list_uniq(repo_index *idx, const char *label, const int *ids, int n, int max_show, sbuf *out) {
+    if (n <= 0) return;
+    /* Deduplicate by symbol name, preferring real definitions (line_end > line_start) over .h prototypes */
+    int pick[64], np = 0;
+    for (int i = 0; i < n && np < 64; i++) {
+        const idx_sym *cs = sym_at(idx, ids[i]);
+        int prev = -1;
+        for (int p = 0; p < np; p++) if (!strcmp(sym_at(idx, pick[p])->name, cs->name)) { prev = p; break; }
+        if (prev >= 0) {
+            const idx_sym *ps = sym_at(idx, pick[prev]);
+            if (cs->line_end > cs->line_start && ps->line_end == ps->line_start) pick[prev] = ids[i];
+        } else {
+            pick[np++] = ids[i];
+        }
+    }
+    sb_printf(out, "%s: ", label);
+    int show = np < max_show ? np : max_show;
+    for (int k = 0; k < show; k++) {
+        const idx_sym *cs = sym_at(idx, pick[k]);
+        sb_printf(out, "%s%s (%s:%d)", k ? ", " : "", cs->name, idx->files[cs->file_id].rel, cs->line_start);
+    }
+    if (np > show) sb_printf(out, " (+%d more)", np - show);
+    sb_putc(out, '\n');
+}
 
+static void symbol_one(repo_index *idx, const char *name, const char *file_hint, bool include_body, bool include_refs, sbuf *out) {
     /* Support "Parent.name" or "Parent::name" */
     char want_par[128] = "", want_name[128] = "";
     const char *sep = strstr(name, "::");
@@ -2765,6 +2836,7 @@ void repo_index_symbol(repo_index *idx, const char *name, const char *file_hint,
         const char *rel = idx->files[s->file_id].rel;
         if (*fhint && !strstr(rel, fhint)) continue;
         float sc = (s->line_end > s->line_start ? 100.0f : 10.0f) + s->rank;
+        if (is_test_path(rel)) sc -= 30.0f;
         if (*fhint && !strcmp(rel, fhint)) sc += 50.0f;
         matches[nm++] = (ranked_item){ gid, sc };
     }
@@ -2785,9 +2857,19 @@ void repo_index_symbol(repo_index *idx, const char *name, const char *file_hint,
     }
     qsort(matches, (size_t)nm, sizeof(ranked_item), cmp_ranked_desc);
 
-    int show = nm > 3 ? 3 : nm;
-    for (int i = 0; i < show; i++) {
+    /* If we have real definitions, skip redundant .h prototypes */
+    bool has_real = (sym_at(idx, matches[0].id)->line_end > sym_at(idx, matches[0].id)->line_start);
+    int keep[32], nk = 0;
+    for (int i = 0; i < nm; i++) {
         const idx_sym *s = sym_at(idx, matches[i].id);
+        if (has_real && s->line_end == s->line_start && is_header_file(idx->files[s->file_id].rel)) continue;
+        keep[nk++] = matches[i].id;
+    }
+    if (nk == 0) { keep[0] = matches[0].id; nk = 1; }
+
+    int show = nk > 2 ? 2 : nk;
+    for (int i = 0; i < show; i++) {
+        const idx_sym *s = sym_at(idx, keep[i]);
         const idx_file *f = &idx->files[s->file_id];
         if (i > 0) sb_putc(out, '\n');
         sb_printf(out, "%s%s%s [%s] %s:%d-%d\n",
@@ -2797,34 +2879,21 @@ void repo_index_symbol(repo_index *idx, const char *name, const char *file_hint,
         if (s->doc) sb_printf(out, "doc: %s\n", s->doc);
 
         if (include_refs) {
-            if (s->n_callers > 0) {
-                sb_puts(out, "callers: ");
-                for (int k = 0; k < s->n_callers && k < 12; k++) {
-                    const idx_sym *cs = sym_at(idx, s->callers[k]);
-                    sb_printf(out, "%s%s (%s:%d)", k ? ", " : "", cs->name, idx->files[cs->file_id].rel, cs->line_start);
+            emit_sym_list_uniq(idx, "callers", s->callers, s->n_callers, 12, out);
+            emit_sym_list_uniq(idx, "callees", s->callees, s->n_callees, 12, out);
+            /* Only print top-level/file refs not already represented by a caller function */
+            int extra = 0;
+            for (int k = 0; k < s->n_refs; k++) if (s->refs[k].caller_sym < 0) extra++;
+            if (extra > 0) {
+                sb_printf(out, "other refs (%d): ", extra);
+                int em = 0;
+                for (int k = 0; k < s->n_refs && em < 8; k++) {
+                    if (s->refs[k].caller_sym >= 0) continue;
+                    sb_printf(out, "%s%s:%d", em ? ", " : "", idx->files[s->refs[k].file_id].rel, s->refs[k].line);
+                    em++;
                 }
-                if (s->n_callers > 12) sb_printf(out, " (+%d more)", s->n_callers - 12);
+                if (extra > em) sb_printf(out, " (+%d)", extra - em);
                 sb_putc(out, '\n');
-            }
-            if (s->n_callees > 0) {
-                sb_puts(out, "callees: ");
-                for (int k = 0; k < s->n_callees && k < 12; k++) {
-                    const idx_sym *cs = sym_at(idx, s->callees[k]);
-                    sb_printf(out, "%s%s (%s:%d)", k ? ", " : "", cs->name, idx->files[cs->file_id].rel, cs->line_start);
-                }
-                if (s->n_callees > 12) sb_printf(out, " (+%d more)", s->n_callees - 12);
-                sb_putc(out, '\n');
-            }
-            if (s->n_refs > 0) {
-                sb_printf(out, "references (%d):\n", s->n_refs);
-                for (int k = 0; k < s->n_refs && k < 15; k++) {
-                    const char *rfile = idx->files[s->refs[k].file_id].rel;
-                    if (s->refs[k].caller_sym >= 0)
-                        sb_printf(out, "  %s:%d  in %s\n", rfile, s->refs[k].line, sym_at(idx, s->refs[k].caller_sym)->name);
-                    else
-                        sb_printf(out, "  %s:%d\n", rfile, s->refs[k].line);
-                }
-                if (s->n_refs > 15) sb_printf(out, "  ... +%d more references\n", s->n_refs - 15);
             }
         }
         if (include_body) {
@@ -2832,12 +2901,37 @@ void repo_index_symbol(repo_index *idx, const char *name, const char *file_hint,
             emit_file_slice(idx->root, f->rel, s->line_start, s->line_end, out);
         }
     }
-    if (nm > show) {
-        sb_printf(out, "\n(+%d other definitions with this name; pass file=... to select one:\n", nm - show);
-        for (int i = show; i < nm && i < 10; i++) {
-            const idx_sym *s = sym_at(idx, matches[i].id);
-            sb_printf(out, "  %s:%d-%d [%s]\n", idx->files[s->file_id].rel, s->line_start, s->line_end, sym_kind_name(s->kind));
+    if (nk > show) {
+        sb_printf(out, "(+%d other definitions with this name; pass file=... to select one:", nk - show);
+        for (int i = show; i < nk && i < 8; i++) {
+            const idx_sym *s = sym_at(idx, keep[i]);
+            sb_printf(out, " %s:%d", idx->files[s->file_id].rel, s->line_start);
         }
         sb_puts(out, ")\n");
+    }
+}
+
+void repo_index_symbol(repo_index *idx, const char *name, const char *file_hint, bool include_body, bool include_refs, sbuf *out) {
+    if (!idx) { sb_puts(out, "error: repository index is not initialized"); return; }
+    ensure_fresh(idx);
+    if (!name || !*name) { sb_puts(out, "error: missing 'name'"); return; }
+
+    /* Accept comma-separated list of up to 6 symbols in a single call to cut round-trips */
+    int count = 0;
+    const char *p = name;
+    while (*p && count < 6) {
+        while (*p == ' ' || *p == ',' || *p == '\t') p++;
+        if (!*p) break;
+        const char *e = strchr(p, ',');
+        size_t len = e ? (size_t)(e - p) : strlen(p);
+        while (len && (p[len - 1] == ' ' || p[len - 1] == '\t')) len--;
+        if (len > 0 && len < 128) {
+            char one[128]; memcpy(one, p, len); one[len] = 0;
+            if (count > 0) sb_puts(out, "\n");
+            symbol_one(idx, one, file_hint, include_body, include_refs, out);
+            count++;
+        }
+        if (!e) break;
+        p = e + 1;
     }
 }

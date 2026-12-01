@@ -3876,6 +3876,12 @@ static void test_repo_index(void) {
         CHECK(tools_execute("code_symbol", args, &out) == TOOL_OK && strstr(out.data, "callees:") && strstr(out.data, "guardThinkingCache"));
         sb_free(&out); cJSON_Delete(args);
 
+        /* Batched comma-separated code_symbol lookup returns multiple definitions in one call */
+        args = cJSON_CreateObject(); cJSON_AddStringToObject(args, "name", "guardThinkingCache, handleRequest");
+        sb_init(&out);
+        CHECK(tools_execute("code_symbol", args, &out) == TOOL_OK && strstr(out.data, "guardThinkingCache [func]") && strstr(out.data, "handleRequest [func]"));
+        sb_free(&out); cJSON_Delete(args);
+
         g_cfg.index = false;
         defs = tools_definitions();
         dtxt = cJSON_PrintUnformatted(defs);

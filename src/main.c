@@ -1704,8 +1704,9 @@ static char *build_system_prompt(void) {
             "or learn something that matters. Skip the opener for a trivial one-step request where the tool call says it all.\n"
             "- Explore first: use list_dir / grep / read_file to understand relevant code before changing it.\n");
         if (g_cfg.index) sb_puts(&b,
-            "- Navigate by structure first: prefer code_outline (file symbols or directory map), code_search (semantic/identifier search), "
-            "and code_symbol (exact line-numbered body + callers/callees) before broad grep or reading whole large files.\n");
+            "- Navigate by structure first: use code_search to locate functions/concepts, then fetch up to 6 related symbols in one call with "
+            "code_symbol(name=\"fn1,fn2,fn3\") — it returns exact line-numbered source bodies plus callers/callees, so do NOT follow up with redundant read_file or grep on symbols you already fetched. "
+            "Use code_outline on unfamiliar files before read_file.\n");
         sb_puts(&b,
             "- Batch independent calls: when you need several reads, searches or fetches that do not depend on each other's results, request them all in one reply rather than one per turn.\n"
             "- Always read a file before editing it. Use edit_file for targeted changes (old_string must match exactly); "
@@ -1783,10 +1784,11 @@ static char *build_system_prompt(void) {
             "Keep the report under about ten lines. There is no report after a turn that only answered a question, or "
             "one that stops to ask the user something rather than finishing.\n");
     if (g_cfg.mode == MODE_PLAN)
-        sb_puts(&b, "\n# Plan mode (read-only)\n"
-            "The user has put you in plan mode. Explore the codebase with read_file, list_dir, grep and read-only shell commands, "
-            "then present a concrete implementation plan as text: which files to change and how, the order of steps, and any risks or open questions. "
-            "Do NOT modify files in this mode — write_file and edit_file are unavailable. When the plan is approved the user will switch modes and ask you to implement it.\n");
+        sb_printf(&b, "\n# Plan mode (read-only)\n"
+            "The user has put you in plan mode. Explore the codebase with %sread_file, list_dir, grep and read-only shell commands, "
+            "then present a concrete implementation plan or answer as text: which files to change and how, the order of steps, and any risks or open questions. "
+            "Do NOT modify files in this mode — write_file and edit_file are unavailable. When the plan is approved the user will switch modes and ask you to implement it.\n",
+            g_cfg.index ? "code_search, code_symbol (batch comma-separated names to get exact source bodies + callers/callees in one turn), code_outline, " : "");
     if (g_model_tools && !g_cfg.no_tools) { char *sk = skills_prompt_section(); if (sk) { sb_puts(&b, sk); free(sk); } char *ag = agents_prompt_section(); if (ag) { sb_puts(&b, ag); free(ag); } }
     if (g_cfg.system_prompt && *g_cfg.system_prompt) sb_printf(&b, "\n# Additional instructions from the user\n%s\n", g_cfg.system_prompt);
     if (g_project_instructions) sb_puts(&b, g_project_instructions);

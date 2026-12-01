@@ -564,12 +564,12 @@ cJSON *tools_definitions(void) {
             p, (const char*[]){"query", NULL}));
 
         p = cJSON_CreateObject();
-        prop(p, "name", "string", "Symbol name (or Parent.name / Parent::name).");
+        prop(p, "name", "string", "Symbol name (or Parent.name / Parent::name), or a comma-separated list of up to 6 names to fetch a call chain in one call.");
         prop(p, "file", "string", "Optional file path substring to disambiguate duplicate symbol names.");
-        prop(p, "include_body", "boolean", "Include the exact line-numbered source slice of the symbol (default true, ready for edit_file).");
-        prop(p, "include_refs", "boolean", "Include callers, callees, and reference locations across the repo (default true).");
+        prop(p, "include_body", "boolean", "Include the exact line-numbered source slice of each symbol (default true, identical to read_file — do not re-read the same function with read_file).");
+        prop(p, "include_refs", "boolean", "Include deduplicated callers and callees with file:line locations (default true).");
         cJSON_AddItemToArray(arr, mk_tool("code_symbol",
-            "Inspect a specific symbol's definition, line-numbered source body, callers, callees, and references without reading the whole file.",
+            "Inspect one or more symbols (comma-separated, up to 6) in one call: returns exact line-numbered source bodies plus callers and callees without reading whole files.",
             p, (const char*[]){"name", NULL}));
     }
 
