@@ -253,6 +253,7 @@ build must be warning-free with `-Wall -Wextra`.
   `tests/fake_ollama.py`, which the integration suite cannot do on that screen), and fails when a reply shows as text,
   the ANSI fallback runs, or (with pyte) the banner closes by itself or stays up after the click.
   A manual check of the vendored input layer (see its README), timing-dependent, not in `make test`.
+- `tools/bench_index.py` is a manual A/B benchmark (not in `make test`: calls a hosted model, default `anthropic:claude-haiku-5` with `--effort low`) comparing `--no-index` vs Phase 1 (indexed BM25 + graph + Repo Map) and optional Phase 2 (`--embed MODEL`), with `--no-agents-md` to test cold exploration without `AGENTS.md`.
   Notcurses reads stdin on its own thread, so `CORBIENEST_TRACE` has no `I` records in that UI: it has
   `N` records instead (`term_trace_note()`: each event notcurses decoded, and where a left press landed
   against the banner's and the modals' close buttons). `TRACE=FILE` passes a trace through the script.
