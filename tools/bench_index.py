@@ -94,9 +94,10 @@ GENERIC_TASKS = [
         "id": 1,
         "name": "performance-analysis",
         "prompt": (
-            "Perform a concise performance analysis of this repository. Focus on the top 3-5 concrete "
-            "bottlenecks in the hottest execution paths (repeated I/O, quadratic loops, excessive allocations, "
-            "blocking calls, or contention) and suggest targeted optimizations. Cite exact files, symbols, and line numbers."
+            "Without running builds, tests, or benchmarks, perform a static performance review of the main "
+            "source directory (excluding tests and vendored code). Identify the top 3 concrete bottlenecks "
+            "(e.g. repeated I/O, quadratic loops, or avoidable allocations) and suggest targeted fixes. "
+            "Cite exact files, symbols, and line numbers."
         ),
         "expect": [],
     },
@@ -143,8 +144,9 @@ GENERIC_TASKS = [
         "id": 6,
         "name": "error-and-security",
         "prompt": (
-            "Concisely audit error handling, input validation, and resource/security boundaries along the main "
-            "execution paths of this repository. Highlight the top 3-5 key guards or gaps with exact file:line citations."
+            "Without running builds or tests, concisely audit error handling, input validation, and "
+            "resource/security boundaries in the main source directory (excluding tests and vendored code). "
+            "Highlight the top 3 key guards or gaps with exact file:line citations."
         ),
         "expect": [],
     },
@@ -296,7 +298,7 @@ def run_one(bin_path, workdir, model, effort, prompt, expect, extra_args, timeou
         cmd += list(extra_args) + ["-p", prompt]
         t0 = time.monotonic()
         try:
-            p = subprocess.run(cmd, cwd=workdir, env=env, capture_output=True, text=True, timeout=timeout_s)
+            p = subprocess.run(cmd, cwd=workdir, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout_s)
         except subprocess.TimeoutExpired:
             dt = time.monotonic() - t0
             partial = read_latest_session_partial(cfg)
@@ -579,7 +581,7 @@ def run_one_agy(agy_bin, plugin_name, workdir, model, effort, prompt, expect, en
     cmd += ["-p", prompt]
     t0 = time.monotonic()
     try:
-        p = subprocess.run(cmd, cwd=workdir, capture_output=True, text=True, timeout=timeout_s + 15)
+        p = subprocess.run(cmd, cwd=workdir, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout_s + 15)
     except subprocess.TimeoutExpired as e:
         dt = time.monotonic() - t0
         partial = parse_agy_output(e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or ""))
