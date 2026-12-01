@@ -548,6 +548,13 @@ def script(model, messages, req):
             yield chunk(model, tool_calls=[{"function": {"name": "write_file", "arguments": {"path": "score", "content": "5\n"}}}])
         yield chunk(model, done=True)
         return
+    if "TOOL_INDEX" in text:
+        yield chunk(model, tool_calls=[
+            {"function": {"name": "code_search", "arguments": {"query": "prompt cache thinking"}}},
+            {"function": {"name": "code_symbol", "arguments": {"name": "guardThinkingCache"}}},
+            {"function": {"name": "code_outline", "arguments": {"path": "core.c"}}}])
+        yield chunk(model, done=True)
+        return
     if "TOOL_BASH" in text:
         yield chunk(model, "Running it.")
         yield chunk(model, tool_calls=[{"function": {"name": "bash", "arguments": {"command": "echo hello-from-tool"}}}])

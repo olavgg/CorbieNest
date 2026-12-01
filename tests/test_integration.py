@@ -3638,7 +3638,44 @@ slash("/sandbox")
 check(seen(sess, "sandbox off", 8), "/sandbox shows that it is off")
 slash("/agents")
 check(seen(sess, "no sub-agent files", 8), "/agents says there are none")
+slash("/index")
+check(seen(sess, "repository index", 8), "/index reports index stats")
+slash("/index map off")
+check(seen(sess, "system prompt repo map off", 8), "/index map off disables the repo map")
+slash("/index map on")
+check(seen(sess, "system prompt repo map on", 8), "/index map on re-enables the repo map")
+slash("/index rebuild")
+check(seen(sess, "rebuilt index", 8), "/index rebuild re-indexes the workspace")
 sess.close()
+shutil.rmtree(proj, ignore_errors=True); shutil.rmtree(cfg, ignore_errors=True)
+
+print("test feature: semantic repository index (repo map, code_search, code_symbol, code_outline, --no-index)")
+cfg, proj, env = feat("repo_index")
+with open(os.path.join(proj, "core.c"), "w") as f:
+    f.write("// Invalidates prompt cache thinking signatures\nint guardThinkingCache(int v) {\n    return v + 1;\n}\n")
+with open(os.path.join(proj, "app.c"), "w") as f:
+    f.write("int runApp(int v) {\n    return guardThinkingCache(v);\n}\n")
+out, err, rc = in_proj(proj, ["-p", "TOOL_INDEX"], env)
+check(rc == 0 and "Tool said:" in out, f"TOOL_INDEX completes end-to-end: {rc} {out[-200:]!r}")
+reqs = fake_requests()
+idx_req = [r for r in reqs if any("TOOL_INDEX" in str(m.get("content") or "") for m in (r.get("messages") or []))]
+check(idx_req and "# Repository map (auto-indexed)" in str((idx_req[0].get("messages") or [{}])[0].get("content") or ""),
+      "system prompt includes the frozen auto-indexed Repository map")
+tool_names = [t.get("function", {}).get("name") for t in (idx_req[0].get("tools") or [])] if idx_req else []
+check("code_outline" in tool_names and "code_search" in tool_names and "code_symbol" in tool_names,
+      f"indexed run exposes code_outline/code_search/code_symbol: {tool_names!r}")
+tool_results = [str(m.get("content") or "") for m in (idx_req[-1].get("messages") or []) if m.get("role") == "tool"] if idx_req else []
+joined_res = "\n".join(tool_results)
+check("guardThinkingCache" in joined_res and "callers: runApp" in joined_res and "return v + 1;" in joined_res,
+      f"index tools returned symbol body and cross-file callers: {joined_res[:300]!r}")
+out2, err2, rc2 = in_proj(proj, ["--no-index", "-p", "NO_INDEX_PROBE"], env)
+check(rc2 == 0, f"--no-index one-shot runs cleanly: {rc2}")
+reqs2 = [r for r in fake_requests() if any("NO_INDEX_PROBE" in str(m.get("content") or "") for m in (r.get("messages") or []))]
+check(reqs2 and "# Repository map (auto-indexed)" not in str((reqs2[-1].get("messages") or [{}])[0].get("content") or ""),
+      "--no-index omits the Repository map from the system prompt")
+tn2 = [t.get("function", {}).get("name") for t in (reqs2[-1].get("tools") or [])] if reqs2 else []
+check("code_search" not in tn2 and "code_symbol" not in tn2 and "code_outline" not in tn2,
+      f"--no-index omits code_* tools: {tn2!r}")
 shutil.rmtree(proj, ignore_errors=True); shutil.rmtree(cfg, ignore_errors=True)
 
 shutil.rmtree(WORK, ignore_errors=True); shutil.rmtree(CFG, ignore_errors=True)

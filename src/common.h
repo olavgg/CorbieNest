@@ -316,11 +316,13 @@ typedef struct {
     int   parallel_n;    /* how many of them at once: 0 = automatic (the size of the reply, 2 to PARALLEL_AUTO_MAX), else a fixed 1..ORCH_PARALLEL_MAX */
     char *build;         /* /plan: the command that builds the project after each layer (build=); NULL = detected from the project's build file */
     bool  show_thinking; /* print thinking tokens */
-    bool  show_read, show_grep, show_list, show_fetch, show_search, show_edit, show_write;   /* show the result of read_file / grep / list_dir / web_fetch / web_search in the transcript (/config read|grep|list|fetch|search show|hide; default on; the call line stays); show_edit: the edit_file diff preview and its result line (/config edit show|hide; an edit the user is asked about shows its diff in the question); show_write: the same for write_file (/config write show|hide) */
+    bool  show_read, show_grep, show_list, show_fetch, show_search, show_edit, show_write, show_index;   /* show the result of read_file / grep / list_dir / web_fetch / web_search / code_* in the transcript (/config ... show|hide; default on; the call line stays); show_edit: the edit_file diff preview and its result line (/config edit show|hide; an edit the user is asked about shows its diff in the question); show_write: the same for write_file (/config write show|hide) */
     bool  show_bash;     /* show the model's bash commands and their output in the transcript (/config bash show|hide; default on) */
     int   mode;          /* permission mode, see MODE_* */
     bool  no_tools;      /* don't send tools at all */
     bool  web;           /* offer the web_fetch/web_search tools (/web, --no-web) */
+    bool  index;         /* semantic repository intelligence: structural symbol index, reference graph and BM25 search (/index, --no-index; default on) */
+    bool  index_map;     /* include a compact, session-stable Repo Map in the system prompt (/index map on|off; default on) */
     bool  sandbox;       /* sandbox=bwrap: the model's shell commands run in bubblewrap (tools.c; /sandbox) */
     char *search_url;    /* search engine, %s = the url-encoded query (/web engine) */
     bool  color;
@@ -1148,5 +1150,44 @@ cJSON *provider_turn(cJSON *messages, cJSON *tools, chat_stats *stats, bool *abo
 /* The assistant message of a whole Chat Completions event stream ("data: {chunk}" lines), nothing shown: what provider_turn()
  * builds from the same lines, for the tests. NULL with err when the stream is an error (an event's, or a body that is no stream). */
 cJSON *provider_stream_parse(const char *stream, chat_stats *st, char *err, size_t n);
+
+/* ---------- repo_index.c: semantic repository intelligence (Phase 1) ----------
+ * Pure-C11 language-aware structural scanners (C/C++, Python, JS/TS, Rust, Go, Java/C#/Kotlin/Swift,
+ * Shell, Makefile, Markdown), cross-file reference graph with PageRank centrality, identifier-split
+ * BM25 search, and a local atomic binary cache in config_dir()/index/<hash>.idx. */
+typedef struct repo_index repo_index;
+
+typedef enum {
+    SYM_FUNC = 0, SYM_METHOD, SYM_TYPE, SYM_ENUM, SYM_MACRO, SYM_VAR, SYM_SECTION, SYM_KIND_COUNT
+} sym_kind;
+
+typedef struct {
+    int   files;
+    int   symbols;
+    int   edges;
+    int   terms;
+    double build_ms;
+    long long cache_bytes;
+    char  cache_path[1200];
+} idx_stats;
+
+repo_index *repo_index_open(const char *root);
+void        repo_index_free(repo_index *idx);
+int         repo_index_refresh(repo_index *idx, bool force);   /* scans changed/dirty files and saves cache; returns files re-scanned, or -1 on error */
+void        repo_index_mark_dirty(repo_index *idx, const char *path);
+void        repo_index_clear_cache(const char *root);
+char       *repo_index_map(repo_index *idx, const char *subpath, size_t byte_budget);   /* ranked compact repo map, malloc'd */
+void        repo_index_outline(repo_index *idx, const char *path, int max_lines, sbuf *out);
+void        repo_index_search(repo_index *idx, const char *query, const char *kind, const char *path_prefix, int limit, sbuf *out);
+void        repo_index_symbol(repo_index *idx, const char *name, const char *file_hint, bool include_body, bool include_refs, sbuf *out);
+void        repo_index_stats(const repo_index *idx, idx_stats *st);
+void        tools_index_set(repo_index *idx);   /* the live index tools.c queries and marks dirty (NULL = none) */
+
+/* Pure helpers exposed for unit tests (tests/test_unit.c) */
+const char *sym_kind_name(sym_kind k);
+int         sym_kind_parse(const char *s);      /* -1 if unknown */
+int         idx_tokenize_code(const char *text, size_t len, char **out, int max);   /* camelCase/snake_case split lowercase tokens; caller frees each */
+bool        idx_gitignore_match(const char *rules, const char *rel_path, bool is_dir);
+int         idx_scan_summary(const char *rel_path, const char *src, size_t len, sbuf *out);   /* scans one in-memory buffer and writes "kind:name:parent:start-end\n" lines */
 
 #endif

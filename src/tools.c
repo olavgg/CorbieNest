@@ -43,9 +43,15 @@ void tools_reset_permissions(void) {
     g_always_write = g_always_edit = g_always_bash = g_always_fetch = g_always_mcp = false;
     g_copy_write = g_copy_edit = g_copy_bash = g_copy_fetch = g_copy_mcp = false;
 }
+static repo_index *g_tools_idx = NULL;
+void tools_index_set(repo_index *idx) { g_tools_idx = idx; }
+
 const char *tools_summary_line(void) {
-    static char b[160];
-    snprintf(b, sizeof b, "read_file, write_file, edit_file, list_dir, grep, bash, bash_job, todo_write, %stask%s", g_cfg.web ? "web_search, web_fetch, " : "", g_cfg.advisor ? ", advisor" : "");
+    static char b[256];
+    snprintf(b, sizeof b, "read_file, write_file, edit_file, list_dir, grep, %sbash, bash_job, todo_write, %stask%s",
+             g_cfg.index ? "code_outline, code_search, code_symbol, " : "",
+             g_cfg.web ? "web_search, web_fetch, " : "",
+             g_cfg.advisor ? ", advisor" : "");
     return b;
 }
 
@@ -170,18 +176,7 @@ static bool fetch_rule_matches(const char *rule, const char *url) {
     return !strcmp(rule + 6, host);
 }
 
-/* glob: * and ** match any text (a / too), ? one character; the whole of s has to match. */
-bool glob_match(const char *p, const char *s) {
-    const char *star = NULL, *mark = NULL;   /* the last * in p, and the point in s it has taken up to */
-    while (*s) {
-        if (*p == '*') { while (*p == '*') p++; star = p; mark = s; continue; }
-        if (*p && (*p == '?' || *p == *s)) { p++; s++; continue; }
-        if (!star) return false;
-        p = star; s = ++mark;   /* the last * takes one character more */
-    }
-    while (*p == '*') p++;
-    return !*p;
-}
+/* glob_match() lives in util.c (shared with repo_index.c). */
 
 /* A bash deny/ask pattern against a command: the whole command, or any one of its parts. The parts are split at ; | &
  * and newlines (so "cd x && rm y" has an "rm y" in it), a leading NAME=value is dropped, and a path in front of the
@@ -551,6 +546,33 @@ cJSON *tools_definitions(void) {
         "Search file contents recursively with a regular expression. Returns matching lines as path:line:text (at most 300 lines / 32 KB, so narrow the pattern, path or include glob rather than grepping broadly).",
         p, (const char*[]){"pattern", NULL}));
 
+    if (g_cfg.index) {
+        p = cJSON_CreateObject();
+        prop(p, "path", "string", "File or directory to outline (relative to the working directory). Defaults to \".\".");
+        prop(p, "max_lines", "integer", "Maximum symbol lines to return (default 120, max 400).");
+        cJSON_AddItemToArray(arr, mk_tool("code_outline",
+            "Show the structure of a file (imports and all symbols with exact line ranges) or a centrality-ranked map of a directory. Use this before read_file on unfamiliar or large files to avoid dumping whole files into context.",
+            p, (const char*[]){NULL}));
+
+        p = cJSON_CreateObject();
+        prop(p, "query", "string", "Concept, natural-language terms, or symbol name (e.g. \"prompt cache invalidation\" or \"shrink_context\").");
+        prop(p, "kind", "string", "Optional symbol kind filter: func, method, type, enum, macro, section.");
+        prop(p, "path", "string", "Optional file or directory prefix to restrict results (e.g. \"src/\").");
+        prop(p, "limit", "integer", "Maximum matches to return (default 10, max 30).");
+        cJSON_AddItemToArray(arr, mk_tool("code_search",
+            "Search the indexed repository by meaning, identifier parts (camelCase/snake_case), and structure. Returns ranked symbols with file:line ranges, signatures, and callers/callees. Prefer this over broad grep when locating where a feature or concept lives.",
+            p, (const char*[]){"query", NULL}));
+
+        p = cJSON_CreateObject();
+        prop(p, "name", "string", "Symbol name (or Parent.name / Parent::name).");
+        prop(p, "file", "string", "Optional file path substring to disambiguate duplicate symbol names.");
+        prop(p, "include_body", "boolean", "Include the exact line-numbered source slice of the symbol (default true, ready for edit_file).");
+        prop(p, "include_refs", "boolean", "Include callers, callees, and reference locations across the repo (default true).");
+        cJSON_AddItemToArray(arr, mk_tool("code_symbol",
+            "Inspect a specific symbol's definition, line-numbered source body, callers, callees, and references without reading the whole file.",
+            p, (const char*[]){"name", NULL}));
+    }
+
     p = cJSON_CreateObject();
     prop(p, "command", "string", "The shell command to run (executed with /bin/sh -c). Use it for git, build tools, tests, package managers, find, etc.");
     prop(p, "timeout", "integer", "Optional timeout in seconds (default 120, max 600). Not used for a background command.");
@@ -874,6 +896,7 @@ static tool_status t_write_file(cJSON *args, sbuf *out) {
     free(dir);
     ckpt_save(p);
     if (write_whole_file(p, content, strlen(content)) != 0) { sb_printf(out, "error: cannot write %s: %s", path, strerror(errno)); free(p); return TOOL_ERROR; }
+    if (g_tools_idx && !g_tool_root) repo_index_mark_dirty(g_tools_idx, p);
     int lines = 0; for (const char *c = content; *c; c++) if (*c == '\n') lines++;
     sb_printf(out, "Wrote %zu bytes (%d lines) to %s", strlen(content), lines, path);
     if (g_tool_root && tools_copy_wrote) tools_copy_wrote(p);
@@ -928,6 +951,7 @@ static tool_status t_edit_file(cJSON *args, sbuf *out) {
     }
     ckpt_save(p);
     if (write_whole_file(p, nb.data ? nb.data : "", nb.len) != 0) { sb_printf(out, "error: cannot write %s: %s", path, strerror(errno)); sb_free(&nb); free(d); free(p); return TOOL_ERROR; }
+    if (g_tools_idx && !g_tool_root) repo_index_mark_dirty(g_tools_idx, p);
     sb_printf(out, "Edited %s: %d replacement%s made.", path, occ, occ == 1 ? "" : "s");
     if (g_tool_root && tools_copy_wrote) tools_copy_wrote(p);
     sb_free(&nb); free(d); free(p);
@@ -1672,6 +1696,58 @@ static tool_status t_exit(sbuf *out) {
     return TOOL_OK;
 }
 
+/* ---------- code_outline / code_search / code_symbol (semantic repo index) ---------- */
+static repo_index *active_index(bool *owned) {
+    *owned = false;
+    if (!g_cfg.index) return NULL;
+    if (g_tool_root) {   /* inside a scratch worktree copy: query the copy itself without polluting the main index */
+        repo_index *tmp = repo_index_open(".");
+        if (tmp) *owned = true;
+        return tmp;
+    }
+    if (!g_tools_idx) g_tools_idx = repo_index_open(".");
+    return g_tools_idx;
+}
+static void release_index(repo_index *idx, bool owned) {
+    if (!owned || !idx) return;
+    repo_index_free(idx);
+    repo_index_clear_cache(".");
+}
+
+static tool_status t_code_outline(cJSON *args, sbuf *out) {
+    if (!g_cfg.index) { sb_puts(out, "error: repository index is off (/index on to enable)"); return TOOL_ERROR; }
+    bool owned = false;
+    repo_index *idx = active_index(&owned);
+    if (!idx) { sb_puts(out, "error: could not open repository index"); return TOOL_ERROR; }
+    repo_index_outline(idx, jstr(args, "path", "."), jint(args, "max_lines", 120), out);
+    release_index(idx, owned);
+    return TOOL_OK;
+}
+
+static tool_status t_code_search(cJSON *args, sbuf *out) {
+    if (!g_cfg.index) { sb_puts(out, "error: repository index is off (/index on to enable)"); return TOOL_ERROR; }
+    const char *q = jstr(args, "query", NULL);
+    if (!q || !*q) { sb_puts(out, "error: missing 'query'"); return TOOL_ERROR; }
+    bool owned = false;
+    repo_index *idx = active_index(&owned);
+    if (!idx) { sb_puts(out, "error: could not open repository index"); return TOOL_ERROR; }
+    repo_index_search(idx, q, jstr(args, "kind", NULL), jstr(args, "path", NULL), jint(args, "limit", 10), out);
+    release_index(idx, owned);
+    return TOOL_OK;
+}
+
+static tool_status t_code_symbol(cJSON *args, sbuf *out) {
+    if (!g_cfg.index) { sb_puts(out, "error: repository index is off (/index on to enable)"); return TOOL_ERROR; }
+    const char *nm = jstr(args, "name", NULL);
+    if (!nm || !*nm) { sb_puts(out, "error: missing 'name'"); return TOOL_ERROR; }
+    bool owned = false;
+    repo_index *idx = active_index(&owned);
+    if (!idx) { sb_puts(out, "error: could not open repository index"); return TOOL_ERROR; }
+    repo_index_symbol(idx, nm, jstr(args, "file", NULL), jbool(args, "include_body", true), jbool(args, "include_refs", true), out);
+    release_index(idx, owned);
+    return TOOL_OK;
+}
+
 /* ---------- advisor (a stronger model, consulted) ---------- */
 tools_advisor_fn tools_advisor = NULL;
 static tool_status t_advisor(cJSON *args, sbuf *out) {
@@ -1876,6 +1952,9 @@ tool_status tools_execute(const char *name, cJSON *args, sbuf *out) {
     else if (!strcmp(name, "edit_file")) st = t_edit_file(args, out);
     else if (!strcmp(name, "list_dir")) st = t_list_dir(args, out);
     else if (!strcmp(name, "grep")) st = t_grep(args, out);
+    else if (!strcmp(name, "code_outline")) st = t_code_outline(args, out);
+    else if (!strcmp(name, "code_search")) st = t_code_search(args, out);
+    else if (!strcmp(name, "code_symbol")) st = t_code_symbol(args, out);
     else if (!strcmp(name, "bash") || !strcmp(name, "shell") || !strcmp(name, "run_command")) st = t_bash(args, out);
     else if (!strcmp(name, "web_fetch") || !strcmp(name, "fetch_url") || !strcmp(name, "fetch")) st = t_web_fetch(args, out);
     else if (!strcmp(name, "web_search") || !strcmp(name, "search_web") || !strcmp(name, "search")) st = t_web_search(args, out);

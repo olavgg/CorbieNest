@@ -3613,6 +3613,284 @@ static void test_worktree(void) {
     snprintf(cmd, sizeof cmd, "rm -rf %s", base); CHECK(system(cmd) == 0);
 }
 
+/* ---------- semantic repository intelligence (repo_index.c) ---------- */
+static void test_repo_index(void) {
+    /* 1. Identifier-aware code tokenizer */
+    {
+        char *toks[32];
+        const char *s = "guardThinking HTTPClient shrink_context v2_parseJSON";
+        int n = idx_tokenize_code(s, strlen(s), toks, 32);
+        CHECK(n >= 8);
+        bool has_guard = false, has_thinking = false, has_http = false, has_client = false, has_shrink = false, has_context = false, has_json = false;
+        for (int i = 0; i < n; i++) {
+            if (!strcmp(toks[i], "guard")) has_guard = true;
+            if (!strcmp(toks[i], "thinking")) has_thinking = true;
+            if (!strcmp(toks[i], "http")) has_http = true;
+            if (!strcmp(toks[i], "client")) has_client = true;
+            if (!strcmp(toks[i], "shrink")) has_shrink = true;
+            if (!strcmp(toks[i], "context")) has_context = true;
+            if (!strcmp(toks[i], "json")) has_json = true;
+            free(toks[i]);
+        }
+        CHECK(has_guard && has_thinking && has_http && has_client && has_shrink && has_context && has_json);
+    }
+
+    /* 2. .gitignore matcher */
+    {
+        const char *rules = "# comment\n*.o\n!keep.o\nbuild/\n/root.log\n";
+        CHECK(idx_gitignore_match(rules, "src/main.o", false));
+        CHECK(!idx_gitignore_match(rules, "keep.o", false));
+        CHECK(idx_gitignore_match(rules, "build", true));
+        CHECK(idx_gitignore_match(rules, "build/out.c", false));
+        CHECK(idx_gitignore_match(rules, "root.log", false));
+        CHECK(!idx_gitignore_match(rules, "sub/root.log", false));
+        CHECK(!idx_gitignore_match(rules, "src/main.c", false));
+    }
+
+    /* 3. Multi-language structural scanners */
+    {
+        sbuf out; sb_init(&out);
+        const char *csrc =
+            "#include \"foo.h\"\n"
+            "#define MAX_BUF 64\n"
+            "/* void fake_in_comment(void) { } */\n"
+            "typedef struct { int x; } Point;\n"
+            "enum Color { RED, BLUE };\n"
+            "// Computes distance\n"
+            "static int calc_dist(Point a) {\n"
+            "    const char *s = \"int fake_in_string() { }\";\n"
+            "    return a.x;\n"
+            "}\n";
+        CHECK(idx_scan_summary("geom.c", csrc, strlen(csrc), &out) == 4);
+        CHECK(strstr(out.data, "macro:MAX_BUF::2-2\n"));
+        CHECK(strstr(out.data, "type:Point::4-4\n"));
+        CHECK(strstr(out.data, "enum:Color::5-5\n"));
+        CHECK(strstr(out.data, "func:calc_dist::7-10\n"));
+        CHECK(!strstr(out.data, "fake_in_comment") && !strstr(out.data, "fake_in_string"));
+        sb_free(&out);
+
+        sb_init(&out);
+        const char *pysrc =
+            "import os\n"
+            "class Engine:\n"
+            "    \"\"\"Core engine.\"\"\"\n"
+            "    def start(self):\n"
+            "        return 1\n"
+            "    async def stop(self):\n"
+            "        return 0\n"
+            "def helper():\n"
+            "    # def fake(): pass\n"
+            "    return Engine()\n";
+        CHECK(idx_scan_summary("engine.py", pysrc, strlen(pysrc), &out) == 4);
+        CHECK(strstr(out.data, "type:Engine::2-7\n"));
+        CHECK(strstr(out.data, "method:start:Engine:4-5\n"));
+        CHECK(strstr(out.data, "method:stop:Engine:6-7\n"));
+        CHECK(strstr(out.data, "func:helper::8-10\n"));
+        CHECK(!strstr(out.data, "fake"));
+        sb_free(&out);
+
+        sb_init(&out);
+        const char *tssrc =
+            "import { x } from './x';\n"
+            "export interface Config {\n"
+            "  port: number;\n"
+            "}\n"
+            "export class Server {\n"
+            "  listen(port: number) {\n"
+            "    return port;\n"
+            "  }\n"
+            "}\n"
+            "export const buildApp = (cfg: Config) => {\n"
+            "  return new Server();\n"
+            "};\n";
+        CHECK(idx_scan_summary("srv.ts", tssrc, strlen(tssrc), &out) == 4);
+        CHECK(strstr(out.data, "type:Config::2-4\n"));
+        CHECK(strstr(out.data, "type:Server::5-9\n"));
+        CHECK(strstr(out.data, "method:listen:Server:6-8\n"));
+        CHECK(strstr(out.data, "func:buildApp::10-12\n"));
+        sb_free(&out);
+
+        sb_init(&out);
+        const char *rssrc =
+            "use std::io;\n"
+            "pub struct Cache<'a> { data: &'a str }\n"
+            "impl<'a> Cache<'a> {\n"
+            "    pub fn get(&self) -> &'a str {\n"
+            "        self.data\n"
+            "    }\n"
+            "}\n"
+            "pub fn init_cache() {\n"
+            "}\n";
+        CHECK(idx_scan_summary("cache.rs", rssrc, strlen(rssrc), &out) == 3);
+        CHECK(strstr(out.data, "type:Cache::2-2\n"));
+        CHECK(strstr(out.data, "method:get:Cache:4-6\n"));
+        CHECK(strstr(out.data, "func:init_cache::8-9\n"));
+        sb_free(&out);
+
+        sb_init(&out);
+        const char *gosrc =
+            "package main\n"
+            "type Router struct { n int }\n"
+            "func (r *Router) Serve() {\n"
+            "    println(r.n)\n"
+            "}\n"
+            "func main() {\n"
+            "}\n";
+        CHECK(idx_scan_summary("main.go", gosrc, strlen(gosrc), &out) == 3);
+        CHECK(strstr(out.data, "type:Router::2-2\n"));
+        CHECK(strstr(out.data, "method:Serve:Router:3-5\n"));
+        CHECK(strstr(out.data, "func:main::6-7\n"));
+        sb_free(&out);
+
+        sb_init(&out);
+        const char *mdsrc =
+            "# Title\n"
+            "intro\n"
+            "```sh\n"
+            "# not a heading\n"
+            "```\n"
+            "## Usage\n"
+            "details\n";
+        CHECK(idx_scan_summary("README.md", mdsrc, strlen(mdsrc), &out) == 2);
+        CHECK(strstr(out.data, "section:Title::1-7\n"));
+        CHECK(strstr(out.data, "section:Usage::6-7\n"));
+        CHECK(!strstr(out.data, "not a heading"));
+        sb_free(&out);
+    }
+
+    /* 4. Full multi-file repo: graph, PageRank, BM25, body slices, dirty refresh, atomic cache & tools */
+    {
+        char tmpl[] = "/tmp/corbie_idx_XXXXXX";
+        char *dir = mkdtemp(tmpl);
+        CHECK(dir != NULL);
+        if (!dir) return;
+
+        char p[512];
+        snprintf(p, sizeof p, "%s/.gitignore", dir);
+        CHECK(write_whole_file(p, "ignored.c\n", 10) == 0);
+        snprintf(p, sizeof p, "%s/ignored.c", dir);
+        CHECK(write_whole_file(p, "void ignored_fn(void) {}\n", 25) == 0);
+        snprintf(p, sizeof p, "%s/bin.c", dir);
+        CHECK(write_whole_file(p, "abc\0def", 7) == 0);
+
+        snprintf(p, sizeof p, "%s/core.c", dir);
+        const char *core =
+            "// Invalidates prompt cache thinking signatures when prefix changes\n"
+            "int guardThinkingCache(int version) {\n"
+            "    return version + 1;\n"
+            "}\n"
+            "int unusedLeaf(void) {\n"
+            "    return 42;\n"
+            "}\n";
+        CHECK(write_whole_file(p, core, strlen(core)) == 0);
+
+        snprintf(p, sizeof p, "%s/app.c", dir);
+        const char *app =
+            "#include \"core.h\"\n"
+            "int handleRequest(int v) {\n"
+            "    return guardThinkingCache(v);\n"
+            "}\n"
+            "int dispatchTurn(int v) {\n"
+            "    return handleRequest(v) + guardThinkingCache(v);\n"
+            "}\n";
+        CHECK(write_whole_file(p, app, strlen(app)) == 0);
+
+        repo_index_clear_cache(dir);
+        repo_index *idx = repo_index_open(dir);
+        CHECK(idx != NULL);
+        idx_stats st; repo_index_stats(idx, &st);
+        CHECK(st.files == 2 && st.symbols == 4 && st.edges >= 3);
+        CHECK(st.cache_bytes > 0);
+
+        /* Repo map includes core.c & app.c, excludes ignored.c & bin.c */
+        char *map = repo_index_map(idx, NULL, 2048);
+        CHECK(map && strstr(map, "core.c") && strstr(map, "app.c") && !strstr(map, "ignored.c") && !strstr(map, "bin.c"));
+        free(map);
+
+        /* Outline on file */
+        sbuf out; sb_init(&out);
+        repo_index_outline(idx, "app.c", 100, &out);
+        CHECK(strstr(out.data, "imports: core.h") && strstr(out.data, "handleRequest") && strstr(out.data, "dispatchTurn"));
+        sb_free(&out);
+
+        /* Semantic / identifier-split BM25 search */
+        sb_init(&out);
+        repo_index_search(idx, "prompt cache thinking signature", NULL, NULL, 5, &out);
+        CHECK(strstr(out.data, "1. guardThinkingCache"));
+        CHECK(strstr(out.data, "callers:") && strstr(out.data, "handleRequest"));
+        sb_free(&out);
+
+        /* Symbol inspection: body slice (read_file format) + callers + references */
+        sb_init(&out);
+        repo_index_symbol(idx, "guardThinkingCache", NULL, true, true, &out);
+        CHECK(strstr(out.data, "core.c:2-4"));
+        CHECK(strstr(out.data, "callers:") && strstr(out.data, "handleRequest") && strstr(out.data, "dispatchTurn"));
+        CHECK(strstr(out.data, "     2| int guardThinkingCache(int version) {"));
+        CHECK(strstr(out.data, "     4| }"));
+        sb_free(&out);
+
+        /* Incremental dirty refresh after editing core.c */
+        const char *core2 =
+            "\n\n// Shifted down two lines\n"
+            "int guardThinkingCache(int version) {\n"
+            "    return version + 99;\n"
+            "}\n";
+        snprintf(p, sizeof p, "%s/core.c", dir);
+        CHECK(write_whole_file(p, core2, strlen(core2)) == 0);
+        repo_index_mark_dirty(idx, p);
+        sb_init(&out);
+        repo_index_symbol(idx, "guardThinkingCache", NULL, true, false, &out);
+        CHECK(strstr(out.data, "core.c:4-6") && strstr(out.data, "version + 99"));
+        sb_free(&out);
+
+        /* Cache persistence round-trip: reopen reloads cleanly */
+        repo_index_free(idx);
+        idx = repo_index_open(dir);
+        CHECK(idx != NULL);
+        repo_index_stats(idx, &st);
+        CHECK(st.files == 2 && st.symbols == 3);
+        /* Corrupt cache safely falls back to rescan */
+        CHECK(write_whole_file(st.cache_path, "BAD!", 4) == 0);
+        repo_index_free(idx);
+        idx = repo_index_open(dir);
+        CHECK(idx != NULL);
+        repo_index_stats(idx, &st);
+        CHECK(st.files == 2 && st.symbols == 3);
+
+        /* End-to-end tool dispatch (code_outline, code_search, code_symbol) and tools_definitions toggle */
+        bool idx_was = g_cfg.index;
+        g_cfg.index = true;
+        tools_index_set(idx);
+        cJSON *defs = tools_definitions();
+        char *dtxt = cJSON_PrintUnformatted(defs);
+        CHECK(strstr(dtxt, "\"code_outline\"") && strstr(dtxt, "\"code_search\"") && strstr(dtxt, "\"code_symbol\""));
+        free(dtxt); cJSON_Delete(defs);
+
+        cJSON *args = cJSON_CreateObject(); cJSON_AddStringToObject(args, "query", "guard thinking");
+        sb_init(&out);
+        CHECK(tools_execute("code_search", args, &out) == TOOL_OK && strstr(out.data, "guardThinkingCache"));
+        sb_free(&out); cJSON_Delete(args);
+
+        args = cJSON_CreateObject(); cJSON_AddStringToObject(args, "name", "dispatchTurn");
+        sb_init(&out);
+        CHECK(tools_execute("code_symbol", args, &out) == TOOL_OK && strstr(out.data, "callees:") && strstr(out.data, "guardThinkingCache"));
+        sb_free(&out); cJSON_Delete(args);
+
+        g_cfg.index = false;
+        defs = tools_definitions();
+        dtxt = cJSON_PrintUnformatted(defs);
+        CHECK(!strstr(dtxt, "\"code_outline\"") && !strstr(dtxt, "\"code_search\"") && !strstr(dtxt, "\"code_symbol\""));
+        free(dtxt); cJSON_Delete(defs);
+        tools_index_set(NULL);
+        g_cfg.index = idx_was;
+
+        repo_index_free(idx);
+        repo_index_clear_cache(dir);
+        char cmd[600]; snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
+        CHECK(system(cmd) == 0);
+    }
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     memset(&g_cfg, 0, sizeof g_cfg);
@@ -3622,7 +3900,7 @@ int main(void) {
         { "text_tool_calls", test_text_tool_calls }, { "tools", test_tools }, { "write preview", test_write_preview }, { "fold head", test_fold_head }, { "scrollback spill", test_sb_spill }, { "modes", test_modes },
         { "close button", test_close_x }, { "queue", test_queue }, { "skills", test_skills }, { "files", test_files }, { "http", test_http },
         { "web", test_web }, { "model_info", test_model_info }, { "transcript", test_transcript },
-        { "config merge", test_config_merge }, { "effort", test_effort }, { "suggest", test_suggest }, { "advisor", test_advisor }, { "provider", test_provider }, { "cc stream", test_cc_stream }, { "hosts", test_hosts }, { "base64", test_base64 }, { "gzip round trip", test_gzip_round_trip }, { "gzip verdicts", test_gzip_judge }, { "gzip setting", test_gzip_setting }, { "service tier", test_service_tier }, { "orchestrate", test_orchestrate }, { "workflow", test_workflow }, { "goal", test_goal }, { "agent log", test_agent_log }, { "strip", test_strip }, { "paste", test_paste }, { "paste more", test_paste_more }, { "wellformed", test_wellformed }, { "copy key", test_copy_key }, { "notcurses pure", test_nc_pure }, { "word wrap", test_wrap }, { "menu rows", test_menu_rows }, { "themes", test_theme }, { "title", test_title }, { "worktree", test_worktree },
+        { "config merge", test_config_merge }, { "effort", test_effort }, { "suggest", test_suggest }, { "advisor", test_advisor }, { "provider", test_provider }, { "cc stream", test_cc_stream }, { "hosts", test_hosts }, { "base64", test_base64 }, { "gzip round trip", test_gzip_round_trip }, { "gzip verdicts", test_gzip_judge }, { "gzip setting", test_gzip_setting }, { "service tier", test_service_tier }, { "orchestrate", test_orchestrate }, { "workflow", test_workflow }, { "goal", test_goal }, { "agent log", test_agent_log }, { "strip", test_strip }, { "paste", test_paste }, { "paste more", test_paste_more }, { "wellformed", test_wellformed }, { "copy key", test_copy_key }, { "notcurses pure", test_nc_pure }, { "word wrap", test_wrap }, { "menu rows", test_menu_rows }, { "themes", test_theme }, { "title", test_title }, { "worktree", test_worktree }, { "repo index", test_repo_index },
     };
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
         int before = g_fail;

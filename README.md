@@ -19,6 +19,11 @@ confirmed before it runs.
   one is asked only for advice on the hard decisions and for reviews.
 - **Tools with confirmation.** Read, write and edit files, grep, run shell and git commands,
   and look documentation up on the web. Four permission modes, from `manual` to `auto`.
+- **Semantic repository intelligence.** Pre-indexes your codebase in plain C11 (symbols, line spans,
+  imports, cross-file call/reference graph with PageRank centrality, and identifier-split BM25 search)
+  with an atomic local cache (`~/.config/corbienest/index/`). Injects a compact, session-stable Repo
+  Map into the system prompt and exposes three read-only tools (`code_outline`, `code_search`,
+  `code_symbol`) to both the main agent and sub-agents to cut exploration token bloat (`/index`, `--no-index`).
 - **Sub-agents.** A read-only agent investigates a question in its own context and reports
   back. With `isolation=worktree` one makes a change instead, in a git copy of the project of its
   own, which is applied to your working tree when it reports (kept as a branch when it does not fit). A strip above the status bar lists the running ones; when they do not fit, "show all"

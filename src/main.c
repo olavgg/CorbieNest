@@ -34,6 +34,8 @@ static int    g_model_max_ctx = 0;  /* context length the model was trained for 
 static char   g_cwd[PATH_MAX];
 static char  *g_project_instructions = NULL;
 static char  *g_memory = NULL;                    /* contents of MEMORY_PATH (see memory_*) */
+static repo_index *g_repo_index = NULL;           /* live semantic repo index for g_cwd */
+static char  *g_repo_map = NULL;                  /* session-stable compact Repo Map (~2 KB) for the system prompt */
 
 static char   g_session_id[64];                  /* current session (file stem under config_dir()/sessions) */
 static int    g_advisor_uses = 0;                /* consultations of the advisor in the current request (see run_advisor) */
@@ -67,6 +69,7 @@ static const struct { const char *name, *desc; } SLASH_CMDS[] = {
     { "/yolo", "auto mode on or off: every tool call approved" },
     { "/tools", "tool calling on or off" },
     { "/web", "web_search and web_fetch: on, off, engine URL" },
+    { "/index", "semantic repository index: status, rebuild, on, off, map on|off, clear" },
     { "/max_iters", "tool rounds before the loop guard asks the model to review" },
     { "/ui", "the screen: ansi, or notcurses (restarts into this session); theme: the colours" },
     { "/ctx", "context window: a size, max, default — or a picker" },
@@ -112,13 +115,16 @@ static const struct { const char *after, *opts; } SLASH_ARGS[] = {
     { "/tools", "on:the model may call tools|off:chat only" },
     { "/web", "on:the model may search and read the web|off:no web access|engine:the search engine: a URL with %s for the query, or default" },
     { "/web engine", "default:back to the built-in engine" },
+    { "/index", "status:show indexed files, symbols, edges and cache size|rebuild:force a full re-index and refresh the repo map|on:enable code_outline, code_search and code_symbol|off:disable repository indexing|map:toggle the compact repo map in the system prompt|clear:remove the persisted index cache for this project" },
+    { "/index map", "on:include the session-stable repo map in the system prompt (default)|off:omit the repo map from the system prompt (tools still work)" },
     { "/memory", "on:keep the project memory up to date|off:stop updating it|update:run the pending update now|clear:remove the memory file|every:update every N requests|idle:update after N seconds idle at the prompt" },
     { "/suggest", "on:propose the next message after each reply|off:no proposed message at the prompt" },
     { "/memory idle", "off:wait for the next update or the exit instead" },
     { "/hooks", "add:a hook line: pre|post TOOL COMMAND, start|stop COMMAND|remove:remove hook N|clear:remove them all" },
     { "/agents", "reload:read the agent files again" },
     { "/workflow", "new:write a starter .agents/workflow.md" },
-    { "/config", "bash:show or hide the model's bash commands and their output|read:show or hide the results of read_file|grep:show or hide the results of grep|list:show or hide the results of list_dir|fetch:show or hide the results of web_fetch|search:show or hide the results of web_search|edit:show or hide the diff of edit_file|write:show or hide the preview of write_file" },
+    { "/config", "bash:show or hide the model's bash commands and their output|read:show or hide the results of read_file|grep:show or hide the results of grep|list:show or hide the results of list_dir|index:show or hide the results of code_outline, code_search and code_symbol|fetch:show or hide the results of web_fetch|search:show or hide the results of web_search|edit:show or hide the diff of edit_file|write:show or hide the preview of write_file" },
+    { "/config index", "show:print what code_outline/code_search/code_symbol returned (the default)|hide:keep the call line, drop the result (an error still shows)" },
     { "/config bash", "show:print the commands as now (the default)|hide:print no bash command and no output (a denial or error still shows)" },
     { "/config read", "show:print what read_file returned (the default)|hide:keep the call line, drop the result (an error still shows)" },
     { "/config grep", "show:print what grep found (the default)|hide:keep the call line, drop the result (an error still shows)" },
@@ -869,7 +875,9 @@ static void print_result_preview(const char *text, int lines);
 /* /config: a tool whose result is left out of the transcript (read_file, grep, list_dir, web_fetch, web_search; bash hides its header too, see its own code) */
 static bool tool_output_hidden(const char *name) {
     return (!strcmp(name, "read_file") && !g_cfg.show_read) || (!strcmp(name, "grep") && !g_cfg.show_grep) || (!strcmp(name, "bash") && !g_cfg.show_bash) ||
-           (!strcmp(name, "list_dir") && !g_cfg.show_list) || (!strcmp(name, "web_fetch") && !g_cfg.show_fetch) || (!strcmp(name, "web_search") && !g_cfg.show_search) || (!strcmp(name, "edit_file") && !g_cfg.show_edit) || (!strcmp(name, "write_file") && !g_cfg.show_write);
+           (!strcmp(name, "list_dir") && !g_cfg.show_list) || (!strcmp(name, "web_fetch") && !g_cfg.show_fetch) || (!strcmp(name, "web_search") && !g_cfg.show_search) ||
+           (!strcmp(name, "edit_file") && !g_cfg.show_edit) || (!strcmp(name, "write_file") && !g_cfg.show_write) ||
+           ((!strcmp(name, "code_outline") || !strcmp(name, "code_search") || !strcmp(name, "code_symbol")) && !g_cfg.show_index);
 }
 static void print_result_folded(const char *text, int preview_lines, const char *lead);
 static void stream_flush(void);
@@ -1465,13 +1473,14 @@ static void cmd_config(const char *arg) {
         { "search", &g_cfg.show_search, "web_search results", "the web_search call line stays, its result does not; an error still shows" },
         { "edit", &g_cfg.show_edit, "edit_file diffs", "the edit_file call line stays, its diff and its result do not; an edit you are asked about still shows its diff in the question, a denial or an error still shows" },
         { "write", &g_cfg.show_write, "write_file previews", "the write_file call line stays, its preview and its result do not; a write you are asked about still shows its preview in the question, a denial or an error still shows" },
+        { "index", &g_cfg.show_index, "code_outline / code_search / code_symbol results", "the call line stays, its result does not; an error still shows" },
     };
     enum { N_ITEMS = sizeof ITEMS / sizeof ITEMS[0] };
     if (arg && *arg) {
         int i = 0;
         size_t l = strcspn(arg, " ");
         while (i < N_ITEMS && !(strlen(ITEMS[i].name) == l && !strncmp(arg, ITEMS[i].name, l))) i++;
-        if (i == N_ITEMS) { printf("usage: /config [bash|read|grep|list|fetch|search|edit|write [show|hide]]\n"); return; }
+        if (i == N_ITEMS) { printf("usage: /config [bash|read|grep|list|index|fetch|search|edit|write [show|hide]]\n"); return; }
         const char *v = arg + l; while (*v == ' ') v++;
         if (*v) {
             if (!strcmp(v, "show") || !strcmp(v, "on")) *ITEMS[i].flag = true;
@@ -1651,6 +1660,25 @@ static void load_project_instructions(void) {
     }
 }
 
+static void load_repo_index(bool reopen, bool force) {
+    free(g_repo_map); g_repo_map = NULL;
+    if (!g_cfg.index) {
+        tools_index_set(NULL);
+        repo_index_free(g_repo_index); g_repo_index = NULL;
+        return;
+    }
+    if (!g_repo_index || reopen) {
+        tools_index_set(NULL);
+        repo_index_free(g_repo_index);
+        g_repo_index = repo_index_open(".");
+        if (g_repo_index && force) repo_index_refresh(g_repo_index, true);
+    } else {
+        repo_index_refresh(g_repo_index, force);
+    }
+    tools_index_set(g_repo_index);
+    if (g_repo_index && g_cfg.index_map) g_repo_map = repo_index_map(g_repo_index, NULL, 2048);
+}
+
 static bool parallel_runs_here(void);
 static bool batch_can_call(const char *name);
 static char *build_system_prompt(void) {
@@ -1673,7 +1701,11 @@ static char *build_system_prompt(void) {
             "or what you are about to look at or do and why — and only then call the tools. A question is answered in words first; "
             "investigate afterwards only if the answer needs it. Do not go silent between tool calls: a short note when you change direction "
             "or learn something that matters. Skip the opener for a trivial one-step request where the tool call says it all.\n"
-            "- Explore first: use list_dir / grep / read_file to understand relevant code before changing it.\n"
+            "- Explore first: use list_dir / grep / read_file to understand relevant code before changing it.\n");
+        if (g_cfg.index) sb_puts(&b,
+            "- Navigate by structure first: prefer code_outline (file symbols or directory map), code_search (semantic/identifier search), "
+            "and code_symbol (exact line-numbered body + callers/callees) before broad grep or reading whole large files.\n");
+        sb_puts(&b,
             "- Batch independent calls: when you need several reads, searches or fetches that do not depend on each other's results, request them all in one reply rather than one per turn.\n"
             "- Always read a file before editing it. Use edit_file for targeted changes (old_string must match exactly); "
             "use write_file only for new files or full rewrites.\n"
@@ -1757,6 +1789,7 @@ static char *build_system_prompt(void) {
     if (g_model_tools && !g_cfg.no_tools) { char *sk = skills_prompt_section(); if (sk) { sb_puts(&b, sk); free(sk); } char *ag = agents_prompt_section(); if (ag) { sb_puts(&b, ag); free(ag); } }
     if (g_cfg.system_prompt && *g_cfg.system_prompt) sb_printf(&b, "\n# Additional instructions from the user\n%s\n", g_cfg.system_prompt);
     if (g_project_instructions) sb_puts(&b, g_project_instructions);
+    if (g_cfg.index && g_cfg.index_map && g_repo_map) sb_printf(&b, "\n\n# Repository map (auto-indexed)\n%s", g_repo_map);
     if (g_memory) sb_printf(&b, "\n\n# Project memory (from " MEMORY_PATH ")\n"
         "Facts remembered from earlier sessions. Verify anything that names a file, function or flag before relying on it. "
         "You may edit this file with edit_file when the user asks you to remember or forget something; it is also refreshed automatically after each request.\n\n%s", g_memory);
@@ -2233,7 +2266,7 @@ static void check_model_placement(bool verbose) {
 
 /* short one-line summary of a tool call's main argument */
 static void tool_arg_summary(const char *name, cJSON *args, char *out, size_t n) {
-    const char *keys[] = { !strcmp(name, "grep") ? "pattern" : "command", "url", "query", "path", "pattern", "question", NULL };
+    const char *keys[] = { !strcmp(name, "grep") ? "pattern" : "command", "url", "query", "name", "path", "pattern", "question", NULL };
     const char *v = NULL;
     for (int i = 0; keys[i] && !v; i++) {
         cJSON *a = cJSON_GetObjectItemCaseSensitive(args, keys[i]);
@@ -3055,6 +3088,7 @@ static void subagent_setup(const agent_t *ag, const char *prompt, const char *sk
         cJSON *nm = fn ? cJSON_GetObjectItemCaseSensitive(fn, "name") : NULL;
         const char *name = cJSON_IsString(nm) ? nm->valuestring : "";
         if ((!strcmp(name, "read_file") || !strcmp(name, "list_dir") || !strcmp(name, "grep") || !strcmp(name, "bash") ||
+            !strcmp(name, "code_outline") || !strcmp(name, "code_search") || !strcmp(name, "code_symbol") ||
             !strcmp(name, "web_fetch") || !strcmp(name, "web_search") ||
             (root && (!strcmp(name, "write_file") || !strcmp(name, "edit_file")))) && (!ag || agent_allows(ag, name))) cJSON_AddItemReferenceToArray(tools, t);
     }
@@ -3079,11 +3113,14 @@ static void subagent_setup(const agent_t *ag, const char *prompt, const char *sk
                    g_cfg.web ? ", and web_search/web_fetch for the documentation of external projects" : "");
     else sb_printf(&sp, "You are a sub-agent of Corbie Nest (corbienest), a terminal coding agent. The main agent delegated one self-contained task to you.\n"
                    "Working directory: %s\n"
-                   "You have read-only tools: read_file, list_dir, grep, bash (for read-only shell commands such as git log, find, wc; do not modify files, do not run interactive programs)%s. "
+                   "You have read-only tools: read_file, list_dir, grep, %sbash (for read-only shell commands such as git log, find, wc; do not modify files, do not run interactive programs)%s. "
+                   "%s"
                    "Batch independent calls: when you need several reads, searches or fetches that do not depend on each other's results, request them all in one reply rather than one per turn. "
                    "Do the research thoroughly, then finish with ONE final message: a clear, complete report with concrete file paths, line numbers and code snippets where useful — "
                    "the main agent sees only that final message, nothing else you did. Do not ask questions; make reasonable assumptions and state them.",
-                   g_cwd, g_cfg.web ? " and web_search/web_fetch for the documentation of external projects" : "");
+                   g_cwd, g_cfg.index ? "code_outline, code_search, code_symbol, " : "",
+                   g_cfg.web ? " and web_search/web_fetch for the documentation of external projects" : "",
+                   g_cfg.index ? "Prefer code_outline, code_search and code_symbol before broad grep or reading whole large files. " : "");
     if (ag) sb_printf(&sp, "\n\nYour role (from %s):\n%s", ag->path, ag->body);
     if (skills_text) sb_puts(&sp, skills_text);
     if (g_project_instructions) sb_puts(&sp, g_project_instructions);
@@ -5926,6 +5963,7 @@ static void cmd_help(void) {
            "  /mode [name]          permission mode: manual · accept-edits · plan · auto (or press shift+tab to cycle)\n"
            "  /permissions [...]    list the project's saved \"always allow\" rules (kept in the config directory, not in the project); add/remove/clear\n"
            "  /web [on|off|engine URL]  let the model look documentation up with web_search/web_fetch (on by default); set the search engine\n"
+           "  /index [status|rebuild|on|off|map on|off|clear]  semantic repository index (code_outline, code_search, code_symbol, frozen repo map)\n"
            "  /yolo [on|off]        shortcut for /mode auto / /mode manual (dangerous!)\n"
            "  /tools on|off         enable/disable tool calling\n"
            "  /max_iters [N]        tool rounds before the loop guard asks the model to review its progress and carry on (default 100; it stops a request only after three such questions); takes effect at once, even mid-turn\n"
@@ -6418,8 +6456,8 @@ static void cmd_status(void) {
            (g_cfg.no_tools || !g_model_tools) ? "" : (g_cfg.web ? C_DIM " · web on" C_RESET : C_DIM " · web off" C_RESET));
     printf(C_BOLD "mode       " C_RESET "%s%s" C_RESET "\n", g_cfg.mode == MODE_AUTO ? C_RED : g_cfg.mode == MODE_PLAN ? C_CYAN : g_cfg.mode == MODE_ACCEPT_EDITS ? C_ORANGE : "", mode_label(g_cfg.mode));
     printf(C_BOLD "think      " C_RESET "%s, %s\n", g_cfg.think < 0 ? "auto (first call of a request only)" : g_cfg.think ? "on (every call)" : "off", g_cfg.show_thinking ? "shown" : "hidden");
-    printf(C_BOLD "shown      " C_RESET "bash %s · read_file %s · grep %s · list_dir %s · web_fetch %s · web_search %s · edit_file %s · write_file %s" C_DIM " · /config" C_RESET "\n",
-           g_cfg.show_bash ? "yes" : "no", g_cfg.show_read ? "yes" : "no", g_cfg.show_grep ? "yes" : "no", g_cfg.show_list ? "yes" : "no", g_cfg.show_fetch ? "yes" : "no", g_cfg.show_search ? "yes" : "no", g_cfg.show_edit ? "yes" : "no", g_cfg.show_write ? "yes" : "no");
+    printf(C_BOLD "shown      " C_RESET "bash %s · read_file %s · grep %s · list_dir %s · index %s · web_fetch %s · web_search %s · edit_file %s · write_file %s" C_DIM " · /config" C_RESET "\n",
+           g_cfg.show_bash ? "yes" : "no", g_cfg.show_read ? "yes" : "no", g_cfg.show_grep ? "yes" : "no", g_cfg.show_list ? "yes" : "no", g_cfg.show_index ? "yes" : "no", g_cfg.show_fetch ? "yes" : "no", g_cfg.show_search ? "yes" : "no", g_cfg.show_edit ? "yes" : "no", g_cfg.show_write ? "yes" : "no");
     { sbuf c; sb_init(&c); effort_choices(&g_model_info, &c);
       printf(C_BOLD "effort     " C_RESET "%s%s%s" C_RESET "\n", effort_label(g_cfg.model, &g_model_info), c.len ? C_DIM " · /effort: " : "", c.len ? c.data : ""); sb_free(&c); }
     if (g_cfg.advisor) printf(C_BOLD "advisor    " C_RESET "%s" C_DIM " · guidance %s · %d consultation%s this session%s" C_RESET "\n", g_cfg.advisor, advisor_guidance()->name,
@@ -6434,6 +6472,10 @@ static void cmd_status(void) {
         check_model_placement(true);
     }
     if (g_project_instructions) printf(C_BOLD "project    " C_RESET "instructions file loaded\n");
+    if (g_cfg.index && g_repo_index) {
+        idx_stats st; repo_index_stats(g_repo_index, &st);
+        printf(C_BOLD "index      " C_RESET "on · %d files · %d symbols · %d refs · repo map %s\n", st.files, st.symbols, st.edges, g_cfg.index_map ? "on" : "off");
+    } else printf(C_BOLD "index      " C_RESET "%s\n", g_cfg.index ? "on (empty)" : "off");
     printf(C_BOLD "memory     " C_RESET "%s%s\n", g_cfg.memory ? "on" : "off", g_memory ? " · " MEMORY_PATH " loaded" : "");
     if (g_session_id[0]) printf(C_BOLD "session    " C_RESET "%s · resume later with: corbienest --resume %s\n", g_session_id, g_session_id);
     else printf(C_BOLD "session    " C_RESET "(nothing saved yet)\n");
@@ -6652,6 +6694,55 @@ static void cmd_ui(const char *arg) {
 
 static void cmd_banner(void);
 
+static void cmd_index(const char *arg) {
+    if (!arg || !*arg || !strcmp(arg, "status")) {
+        if (!g_cfg.index) { printf("index: off" C_DIM " — /index on to enable code_outline, code_search and code_symbol" C_RESET "\n"); return; }
+        if (!g_repo_index) load_repo_index(false, false);
+        idx_stats st; repo_index_stats(g_repo_index, &st);
+        printf(C_BOLD "repository index" C_RESET "  %d files · %d symbols · %d reference edges · %d search terms\n",
+               st.files, st.symbols, st.edges, st.terms);
+        printf(C_DIM "  repo map in system prompt: %s (%zu bytes) · last build: %.1f ms\n  cache: %s (%lld KB)\n  /index rebuild | on | off | map on|off | clear" C_RESET "\n",
+               g_cfg.index_map ? "on" : "off", g_repo_map ? strlen(g_repo_map) : 0, st.build_ms,
+               st.cache_path, (st.cache_bytes + 512) / 1024);
+        return;
+    }
+    if (!strcmp(arg, "rebuild")) {
+        if (!g_cfg.index) { printf(C_YELLOW "index is off — run /index on first" C_RESET "\n"); return; }
+        load_repo_index(false, true);
+        idx_stats st; repo_index_stats(g_repo_index, &st);
+        printf(C_GREEN "✓ rebuilt index: %d files, %d symbols, %d refs (%.1f ms)" C_RESET "\n", st.files, st.symbols, st.edges, st.build_ms);
+        return;
+    }
+    if (!strcmp(arg, "on") || !strcmp(arg, "off")) {
+        bool want = !strcmp(arg, "on");
+        if (want != g_cfg.index) {
+            g_cfg.index = want;
+            load_repo_index(false, false);
+            tools_rebuild();
+            config_save();
+        }
+        printf(C_GREEN "✓ repository index %s" C_RESET "\n", g_cfg.index ? "on" : "off");
+        return;
+    }
+    if (!strncmp(arg, "map", 3) && (arg[3] == 0 || arg[3] == ' ')) {
+        const char *v = arg + 3; while (*v == ' ') v++;
+        if (!*v) { printf("repo map in system prompt: %s\n", g_cfg.index_map ? "on" : "off"); return; }
+        if (strcmp(v, "on") && strcmp(v, "off")) { printf("usage: /index map on|off\n"); return; }
+        g_cfg.index_map = !strcmp(v, "on");
+        free(g_repo_map); g_repo_map = NULL;
+        if (g_cfg.index && g_cfg.index_map && g_repo_index) g_repo_map = repo_index_map(g_repo_index, NULL, 2048);
+        config_save();
+        printf(C_GREEN "✓ system prompt repo map %s" C_RESET "\n", g_cfg.index_map ? "on" : "off");
+        return;
+    }
+    if (!strcmp(arg, "clear")) {
+        repo_index_clear_cache(".");
+        printf(C_GREEN "✓ removed index cache for %s" C_RESET "\n", g_cwd);
+        return;
+    }
+    printf("usage: /index [status|rebuild|on|off|map on|off|clear]\n");
+}
+
 static int handle_slash(char *line) {
     char *cmd = line, *arg = strchr(line, ' ');
     if (arg) { *arg++ = 0; while (*arg == ' ') arg++; if (!*arg) arg = NULL; }
@@ -6676,7 +6767,7 @@ static int handle_slash(char *line) {
             }
         }
     }
-    else if (!strcmp(cmd, "/clear") || !strcmp(cmd, "/new")) { memory_flush(); cJSON_Delete(g_messages); g_messages = cJSON_CreateArray(); free(g_think_fp); g_think_fp = NULL; typed_clear(); tools_todos_set(NULL); g_prev_request_first = -1; tools_reset_permissions(); tools_checkpoint_clear(); g_session.last_prompt_tokens = 0; g_session_id[0] = 0; term_clear_screen(); printf(C_GREEN "✓ new conversation" C_RESET "\n"); }
+    else if (!strcmp(cmd, "/clear") || !strcmp(cmd, "/new")) { memory_flush(); cJSON_Delete(g_messages); g_messages = cJSON_CreateArray(); free(g_think_fp); g_think_fp = NULL; typed_clear(); tools_todos_set(NULL); g_prev_request_first = -1; tools_reset_permissions(); tools_checkpoint_clear(); g_session.last_prompt_tokens = 0; g_session_id[0] = 0; load_repo_index(false, false); term_clear_screen(); printf(C_GREEN "✓ new conversation" C_RESET "\n"); }
     else if (!strcmp(cmd, "/compact")) { if (cmd_compact()) session_save(); }
     else if (!strcmp(cmd, "/resume")) cmd_resume(arg);
     else if (!strcmp(cmd, "/permissions")) cmd_permissions(arg);
@@ -6766,6 +6857,7 @@ static int handle_slash(char *line) {
             printf(C_GREEN "✓ web_search/web_fetch %s" C_RESET "\n", g_cfg.web ? "on" : "off");
         }
     }
+    else if (!strcmp(cmd, "/index")) cmd_index(arg);
     else if (!strcmp(cmd, "/workers")) {
         int now = g_cfg.workers > 0 ? g_cfg.workers : ORCH_WORKERS_DEFAULT, n = arg ? atoi(arg) : 0;
         if (!arg) printf("workers: %d" C_DIM " — tasks of /orchestrate that may run at the same time, where the plan lets them (1 = one after another)" C_RESET "\n", now);
@@ -6802,7 +6894,7 @@ static int handle_slash(char *line) {
     else if (!strcmp(cmd, "/cd")) {
         char *d = expand_home(arg ? arg : "~");
         memory_flush();   /* the memory file belongs to the directory we are leaving */
-        if (chdir(d) == 0) { if (getcwd(g_cwd, sizeof g_cwd)) {} load_project_instructions(); load_memory(); tools_permissions_load(); tools_hooks_load(); skills_load(); agents_load(); printf(C_GREEN "✓ %s" C_RESET "\n", g_cwd); }
+        if (chdir(d) == 0) { if (getcwd(g_cwd, sizeof g_cwd)) {} load_project_instructions(); load_repo_index(true, false); load_memory(); tools_permissions_load(); tools_hooks_load(); skills_load(); agents_load(); printf(C_GREEN "✓ %s" C_RESET "\n", g_cwd); }
         else printf(C_RED "✗ cd %s: %s" C_RESET "\n", d, strerror(errno));
         free(d);
     }
@@ -6859,10 +6951,10 @@ static bool slash_runs_while_busy(const char *cmd, const char *arg) {
     static const char *ok[] = {
         "/help", "/?", "/status", "/cost", "/usage", "/diff", "/history", "/pwd", "/skills",
         "/mode", "/yolo", "/permissions", "/tools", "/workers", "/max_iters", "/max-iters", "/temp",
-        "/keepalive", "/keep-alive", "/memory", "/web", NULL };
-    /* /web with an argument is not just a report: on|off rebuilds the tool list the running
-     * turn is holding, and engine writes the config. Bare /web only prints. */
+        "/keepalive", "/keep-alive", "/memory", "/web", "/index", NULL };
+    /* /web and /index with an argument change tools or rewrite state: bare only prints */
     if (!strcmp(cmd, "/web") && arg) return false;
+    if (!strcmp(cmd, "/index") && arg && strcmp(arg, "status")) return false;
     /* /ctx with a size only sets the window for the next request; bare /ctx opens the picker */
     if ((!strcmp(cmd, "/ctx") || !strcmp(cmd, "/context"))) return arg != NULL;
     /* /advisor with an argument asks the server about the model and rebuilds the tool list as
@@ -7816,6 +7908,7 @@ static void usage(void) {
            "  -r, --resume [ID]    resume a session: by ID, or pick one from a menu\n"
            "      --no-memory      don't update " MEMORY_PATH " after requests\n"
            "      --no-web         don't offer web_search/web_fetch (the model cannot look documentation up)\n"
+           "      --no-index       disable semantic repository indexing (code_outline, code_search, code_symbol, repo map)\n"
            "      --think          think on every model call (default: only the first call of a request); --no-think to disable; --show-thinking to display\n"
            "      --effort LEVEL   how hard the model thinks, one of the levels it has (see /effort): off, on, low, medium, high, …; default = the model's own\n"
            "      --advisor MODEL  a stronger model the agent may consult through the advisor tool (see /advisor); off = none;\n"
@@ -7915,7 +8008,7 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     tools_bg_init();
     memset(&g_cfg, 0, sizeof g_cfg);
-    g_cfg.temperature = -1; g_cfg.think = -1; g_cfg.draft = -1; g_cfg.max_iters = 100; g_cfg.num_ctx = 32768; g_cfg.color = true; g_cfg.memory = true; g_cfg.web = true; g_cfg.memory_every = 5; g_cfg.memory_idle = 15; g_cfg.suggest = true; g_cfg.title = true; g_cfg.show_bash = g_cfg.show_read = g_cfg.show_grep = g_cfg.show_list = g_cfg.show_fetch = g_cfg.show_search = g_cfg.show_edit = g_cfg.show_write = true; g_cfg.advisor_guidance = GUIDANCE_NORMAL; g_cfg.advisor_window = ADVISOR_WINDOW_DEFAULT;
+    g_cfg.temperature = -1; g_cfg.think = -1; g_cfg.draft = -1; g_cfg.max_iters = 100; g_cfg.num_ctx = 32768; g_cfg.color = true; g_cfg.memory = true; g_cfg.web = true; g_cfg.index = true; g_cfg.index_map = true; g_cfg.memory_every = 5; g_cfg.memory_idle = 15; g_cfg.suggest = true; g_cfg.title = true; g_cfg.show_bash = g_cfg.show_read = g_cfg.show_grep = g_cfg.show_list = g_cfg.show_fetch = g_cfg.show_search = g_cfg.show_edit = g_cfg.show_write = g_cfg.show_index = true; g_cfg.advisor_guidance = GUIDANCE_NORMAL; g_cfg.advisor_window = ADVISOR_WINDOW_DEFAULT;
     g_cfg.keep_alive = xstrdup("30m");   /* ollama's own default unloads the model after 5 idle minutes */
     g_cfg.interactive = isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
     config_load();
@@ -7940,6 +8033,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-T") || !strcmp(a, "--no-tools")) g_cfg.no_tools = true;
         else if (!strcmp(a, "--no-memory")) g_cfg.memory = false;
         else if (!strcmp(a, "--no-web")) g_cfg.web = false;
+        else if (!strcmp(a, "--no-index")) g_cfg.index = false;
         else if (!strcmp(a, "--continue")) resume_latest = true;
         else if (!strcmp(a, "--output-format")) { const char *f = NEEDARG(); if (!strcmp(f, "json")) json_out = true; else if (!strcmp(f, "stream-json")) stream_out = true; else if (strcmp(f, "text")) { fprintf(stderr, "unknown output format %s (text|json|stream-json)\n", f); return 2; } }
         else if (!strcmp(a, "--input-format")) { const char *f = NEEDARG(); if (!strcmp(f, "stream-json")) stream_in = true; else if (strcmp(f, "text")) { fprintf(stderr, "unknown input format %s (text|stream-json)\n", f); return 2; } }
@@ -7976,6 +8070,7 @@ int main(int argc, char **argv) {
     tools_advisor = run_advisor;
     term_run_while_busy = run_slash_while_busy;
     load_project_instructions();
+    if (!bench_runs) load_repo_index(false, false);
     load_memory();
     tools_permissions_load();
     tools_hooks_load();
@@ -8137,6 +8232,9 @@ int main(int argc, char **argv) {
     hist_save();
     memory_flush();   /* whatever the idle flush did not get to goes to a worker, which finishes after we leave */
     session_save();
+    tools_index_set(NULL);
+    repo_index_free(g_repo_index); g_repo_index = NULL;
+    free(g_repo_map); g_repo_map = NULL;
     term_finish();    /* leaves the alternate screen: say goodbye on the normal one */
     printf(C_DIM "bye" C_RESET " · corbienest used %ld tokens this session (%ld in · %ld out) with %s\n",
            g_session.prompt_tokens + g_session.eval_tokens, g_session.prompt_tokens, g_session.eval_tokens, g_cfg.model);
