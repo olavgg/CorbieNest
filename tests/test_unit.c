@@ -4079,6 +4079,214 @@ static void test_codeindex_lib(void) {
     rmdir(cdir2);
     unlink(pa); unlink(pb); unlink(papp); unlink(pcargo); unlink(ppkg); unlink(pgo); unlink(pcmake);
     rmdir(suba); rmdir(subb); rmdir(d2);
+
+    /* C & Java optimizations: C extern "C", fn-ptr typedef, globals, static linkage, meson/Makefile vars;
+     * Java nested classes, interfaces, enum methods, Javadoc over @Annotations, import static / wildcard,
+     * qualified Parent.method callers, pom.xml & build.gradle.kts manifests. */
+    char tpl3[] = "/tmp/cilib3_XXXXXX";
+    char *d3 = mkdtemp(tpl3);
+    CHECK(d3 != NULL);
+    if (!d3) return;
+    char d3_c[512], d3_ja[512], d3_jb[512], d3_jt[512], cdir3[512];
+    snprintf(cdir3, sizeof cdir3, "%s/.cache", d3);
+    snprintf(d3_c, sizeof d3_c, "%s/csrc", d3); mkdir_p(d3_c);
+    snprintf(d3_ja, sizeof d3_ja, "%s/src/main/java/com/acme/core", d3); mkdir_p(d3_ja);
+    snprintf(d3_jb, sizeof d3_jb, "%s/src/main/java/com/acme/other", d3); mkdir_p(d3_jb);
+    snprintf(d3_jt, sizeof d3_jt, "%s/src/test/java/com/acme/core", d3); mkdir_p(d3_jt);
+
+    char pf[14][512];
+    snprintf(pf[0], sizeof pf[0], "%s/csrc/api.h", d3);
+    snprintf(pf[1], sizeof pf[1], "%s/csrc/a.c", d3);
+    snprintf(pf[2], sizeof pf[2], "%s/csrc/b.c", d3);
+    snprintf(pf[3], sizeof pf[3], "%s/meson.build", d3);
+    snprintf(pf[4], sizeof pf[4], "%s/Makefile", d3);
+    snprintf(pf[5], sizeof pf[5], "%s/src/main/java/com/acme/core/Storage.java", d3);
+    snprintf(pf[6], sizeof pf[6], "%s/src/main/java/com/acme/core/MathUtil.java", d3);
+    snprintf(pf[7], sizeof pf[7], "%s/src/main/java/com/acme/other/MathUtil.java", d3);
+    snprintf(pf[8], sizeof pf[8], "%s/src/main/java/com/acme/core/Engine.java", d3);
+    snprintf(pf[9], sizeof pf[9], "%s/src/main/java/com/acme/core/Handlers.java", d3);
+    snprintf(pf[10], sizeof pf[10], "%s/src/test/java/com/acme/core/EngineTest.java", d3);
+    snprintf(pf[11], sizeof pf[11], "%s/pom.xml", d3);
+    snprintf(pf[12], sizeof pf[12], "%s/build.gradle.kts", d3);
+
+    const char *c_hdr =
+        "#ifdef __cplusplus\nextern \"C\" {\n#endif\n"
+        "typedef int (*event_cb)(void *ctx, int code);\n"
+        "int process_batch(\n"
+        "    int count,\n"
+        "    event_cb cb);\n"
+        "#ifdef __cplusplus\n}\n#endif\n";
+    const char *c_a =
+        "#include \"api.h\"\n"
+        "static const struct { int id; const char *tag; } ROUTE_TABLE[] = { { 1, \"a\" } };\n"
+        "/**\n * Internal private helper for unit A.\n */\n"
+        "static int local_step(int x) { return x + ROUTE_TABLE[0]; }\n"
+        "int process_batch(int count, event_cb cb) {\n"
+        "    return cb ? cb(0, local_step(count)) : local_step(count);\n"
+        "}\n";
+    const char *c_b =
+        "#include \"api.h\"\n"
+        "int run_other(void) {\n"
+        "    return process_batch(1, 0) + local_step(2);\n"
+        "}\n";
+    const char *meson_src =
+        "project('fastdb', 'c')\n"
+        "zdep = dependency('zlib')\n"
+        "executable('fastdb_cli', 'csrc/a.c', dependencies: [zdep])\n";
+    const char *make_src =
+        "CC = gcc\n"
+        "CFLAGS = -O2 -Wall\n"
+        "LDFLAGS = -lz\n"
+        "all:\n\t$(CC) $(CFLAGS) csrc/a.c\n";
+    const char *j_iface =
+        "package com.acme.core;\n"
+        "import java.io.IOException;\n"
+        "public interface Storage {\n"
+        "    void flushAll()\n"
+        "        throws IOException;\n"
+        "}\n";
+    const char *j_math_core =
+        "package com.acme.core;\n"
+        "public class MathUtil {\n"
+        "    public static int clampVal(int v) { return v < 0 ? 0 : v; }\n"
+        "}\n";
+    const char *j_math_other =
+        "package com.acme.other;\n"
+        "public class MathUtil {\n"
+        "    public static int clampVal(int v) { return v; }\n"
+        "}\n";
+    const char *j_engine =
+        "package com.acme.core;\n"
+        "import static com.acme.core.MathUtil.clampVal;\n"
+        "import java.io.IOException;\n"
+        "public class Engine implements Storage {\n"
+        "    public static class Builder {\n"
+        "        public Engine build() { return new Engine(); }\n"
+        "    }\n"
+        "    public enum State {\n"
+        "        READY(1),\n"
+        "        STOPPED(2);\n"
+        "        public int code() { return 1; }\n"
+        "    }\n"
+        "    /**\n"
+        "     * Flushes pending segments to disk safely.\n"
+        "     * @throws IOException on I/O failure\n"
+        "     */\n"
+        "    @Override\n"
+        "    @SuppressWarnings(\"unused\")\n"
+        "    public void flushAll()\n"
+        "        throws IOException {\n"
+        "        clampVal(42);\n"
+        "    }\n"
+        "}\n";
+    const char *j_handlers =
+        "package com.acme.core;\n"
+        "public class Handlers {\n"
+        "    public static void auditLog(String m) {}\n"
+        "    public static class OrderHandler {\n"
+        "        public void handle() { auditLog(\"order\"); }\n"
+        "    }\n"
+        "    public static class PaymentHandler {\n"
+        "        public void handle() { auditLog(\"pay\"); }\n"
+        "    }\n"
+        "}\n";
+    const char *j_test =
+        "package com.acme.core;\n"
+        "public class EngineTest {\n"
+        "    void testFlush() throws Exception { new Engine().flushAll(); }\n"
+        "}\n";
+    const char *pom_src =
+        "<project>\n"
+        "  <groupId>com.acme</groupId>\n"
+        "  <artifactId>acme-db</artifactId>\n"
+        "  <version>1.2.3</version>\n"
+        "  <dependencies>\n"
+        "    <dependency>\n"
+        "      <groupId>com.fasterxml.jackson.core</groupId>\n"
+        "      <artifactId>jackson-databind</artifactId>\n"
+        "      <version>2.17.2</version>\n"
+        "    </dependency>\n"
+        "  </dependencies>\n"
+        "</project>\n";
+    const char *gradle_src =
+        "plugins {\n"
+        "    id(\"org.springframework.boot\") version \"3.3.0\"\n"
+        "}\n"
+        "dependencies {\n"
+        "    implementation(\"io.netty:netty-all:4.1.112.Final\")\n"
+        "}\n";
+
+    const char *srcs[13] = {
+        c_hdr, c_a, c_b, meson_src, make_src,
+        j_iface, j_math_core, j_math_other, j_engine, j_handlers, j_test, pom_src, gradle_src
+    };
+    for (int i = 0; i < 13; i++) CHECK(write_whole_file(pf[i], srcs[i], strlen(srcs[i])) == 0);
+
+    ci_options opts3 = { .cache_dir = cdir3 };
+    codeindex *ci3 = codeindex_open(d3, &opts3);
+    CHECK(ci3 != NULL);
+
+    /* C checks: fn-ptr typedef + extern "C" prototype + global table + static internal linkage + meson/Makefile */
+    char *co = codeindex_outline(ci3, "csrc/api.h,csrc/a.c,Makefile,meson.build", 100);
+    CHECK(co && strstr(co, "event_cb") && strstr(co, "process_batch") && strstr(co, "ROUTE_TABLE") &&
+          strstr(co, "CFLAGS") && strstr(co, "fastdb_cli"));
+    free(co);
+
+    char *cs_loc = codeindex_symbol(ci3, "local_step", "csrc/a.c", false, true);
+    CHECK(cs_loc && strstr(cs_loc, "process_batch (csrc/a.c:") && !strstr(cs_loc, "run_other") &&
+          strstr(cs_loc, "Internal private helper"));
+    free(cs_loc);
+
+    /* Multi-line header prototype is demoted below .c definition in search */
+    char *cs_pb = codeindex_search(ci3, "process_batch", NULL, NULL, 5);
+    CHECK(cs_pb && strstr(cs_pb, "csrc/a.c") && !strstr(cs_pb, "csrc/api.h"));
+    free(cs_pb);
+
+    /* Java checks: interface method, nested class Builder.build, enum method State.code (and NOT enum constants), Javadoc over @Override */
+    char *jo = codeindex_outline(ci3, "src/main/java/com/acme/core/Storage.java,src/main/java/com/acme/core/Engine.java", 100);
+    CHECK(jo && strstr(jo, "Storage.void flushAll()") && strstr(jo, "Builder.public Engine build()") &&
+          strstr(jo, "State.public int code()") && strstr(jo, "Engine.public void flushAll()") &&
+          strstr(jo, "throws IOException") && !strstr(jo, "READY") && !strstr(jo, "STOPPED"));
+    free(jo);
+
+    char *jf = codeindex_symbol(ci3, "Engine.flushAll", NULL, false, true);
+    CHECK(jf && strstr(jf, "Flushes pending segments") && strstr(jf, "(1 in tests)"));
+    free(jf);
+
+    /* Java import static resolution: Engine.flushAll -> core/MathUtil.clampVal, NOT other/MathUtil */
+    char *jc_core = codeindex_symbol(ci3, "clampVal", "com/acme/core/MathUtil.java", false, true);
+    char *jc_other = codeindex_symbol(ci3, "clampVal", "com/acme/other/MathUtil.java", false, true);
+    CHECK(jc_core && strstr(jc_core, "Engine.flushAll"));
+    CHECK(jc_other && !strstr(jc_other, "Engine.flushAll"));
+    free(jc_core); free(jc_other);
+
+    /* Qualified Parent.method callers: both OrderHandler.handle and PaymentHandler.handle preserved */
+    char *jaud = codeindex_symbol(ci3, "auditLog", NULL, false, true);
+    CHECK(jaud && strstr(jaud, "OrderHandler.handle") && strstr(jaud, "PaymentHandler.handle"));
+    free(jaud);
+
+    /* Java Maven & Gradle manifests */
+    char *jm = codeindex_search(ci3, "maven gradle dependencies jackson netty", NULL, NULL, 10);
+    CHECK(jm && strstr(jm, "pom.xml") && strstr(jm, "jackson-databind") &&
+          strstr(jm, "build.gradle.kts") && strstr(jm, "netty-all"));
+    free(jm);
+
+    codeindex_free(ci3);
+    codeindex_clear_cache(d3, cdir3);
+    rmdir(cdir3);
+    for (int i = 0; i < 13; i++) unlink(pf[i]);
+    rmdir(d3_c); rmdir(d3_ja); rmdir(d3_jb); rmdir(d3_jt);
+    char tmpd[512];
+    snprintf(tmpd, sizeof tmpd, "%s/src/main/java/com/acme", d3); rmdir(tmpd);
+    snprintf(tmpd, sizeof tmpd, "%s/src/main/java/com", d3); rmdir(tmpd);
+    snprintf(tmpd, sizeof tmpd, "%s/src/main/java", d3); rmdir(tmpd);
+    snprintf(tmpd, sizeof tmpd, "%s/src/main", d3); rmdir(tmpd);
+    snprintf(tmpd, sizeof tmpd, "%s/src/test/java/com/acme", d3); rmdir(tmpd);
+    snprintf(tmpd, sizeof tmpd, "%s/src/test/java/com", d3); rmdir(tmpd);
+    snprintf(tmpd, sizeof tmpd, "%s/src/test/java", d3); rmdir(tmpd);
+    snprintf(tmpd, sizeof tmpd, "%s/src/test", d3); rmdir(tmpd);
+    snprintf(tmpd, sizeof tmpd, "%s/src", d3); rmdir(tmpd);
+    rmdir(d3);
 }
 
 int main(void) {

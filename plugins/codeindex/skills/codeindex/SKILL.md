@@ -8,7 +8,7 @@ description: >-
 
 # `codeindex` Repository Navigation Workflow
 
-`codeindex` indexes source files (C/C++, Python, JS/TS, Rust, Go, Java/C#/Kotlin/Swift, Shell, Makefile, Markdown) and build/dependency manifests (`package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod`, `CMakeLists.txt`, `requirements*.txt`), builds an import-aware call/reference graph with PageRank centrality, and serves incremental queries over MCP or CLI.
+`codeindex` indexes source files (C/C++, Python, JS/TS, Rust, Go, Java/C#/Kotlin/Swift, Shell, Makefile, Markdown) and build/dependency manifests (`package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod`, `CMakeLists.txt`, `meson.build`, `pom.xml`, `build.gradle(.kts)`, `settings.gradle(.kts)`, `requirements*.txt`), builds an import-aware call/reference graph with PageRank centrality, and serves incremental queries over MCP or CLI.
 
 ## Choosing the right tool
 

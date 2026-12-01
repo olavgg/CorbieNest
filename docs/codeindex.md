@@ -7,8 +7,8 @@ Any coding agent — **Claude Code**, **Antigravity**, **pi**, Cursor, Codex, Op
 ## What it does
 
 - **Zero external dependencies in the core library** (`lib/codeindex/codeindex.c` + `lib/codeindex/codeindex.h`): plain C11 + POSIX + `-lm`.
-- **Language-aware structural scanners**: strips comments/strings and extracts symbols, line spans, signatures, doc comments, and imports for C/C++, Python, JavaScript/TypeScript, Rust, Go, Java/C#/Kotlin/Swift, Shell, Makefile, Markdown, and build/dependency manifests (`package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod`, `CMakeLists.txt`, `requirements*.txt`).
-- **Import-aware cross-file call/reference graph & PageRank centrality**: resolves call targets by priority (same file → imported file → same directory/package → same language), tracks exact call-site line numbers with callable-only callees, folds test callers separately, and ranks files/symbols by centrality.
+- **Language-aware structural scanners**: strips comments/strings and extracts symbols, line spans, full signatures, doc comments (including multi-line Javadoc/Doxygen above annotations), and imports for C/C++ (including `extern "C"`, function-pointer `typedef`s, multi-line prototypes, file-scope tables/globals, and `static` internal-linkage isolation), Python, JavaScript/TypeScript, Rust, Go, Java/C#/Kotlin/Swift (including nested classes, interfaces, `record`/`enum` methods, multi-line `throws`, `import static` and wildcard imports), Shell, Makefile (targets + key build vars), Markdown, and build/dependency manifests (`package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod`, `CMakeLists.txt`, `meson.build`, `pom.xml`, `build.gradle(.kts)`, `settings.gradle(.kts)`, `requirements*.txt`).
+- **Import-aware cross-file call/reference graph & PageRank centrality**: resolves call targets by priority (same file → imported file → same directory/package → same language; respecting C `static` linkage and Java `import static`/wildcard imports), tracks exact call-site line numbers with qualified `Parent.method` callers and callable-only callees, folds test callers separately, and ranks files/symbols by centrality.
 - **Identifier-split BM25 search**: splits `camelCase` and `snake_case`, demotes tests/docs/manifests/forward declarations unless asked for, and auto-inlines exact line-numbered source for short top hits (`<= 8` lines).
 - **Batched symbol inspection & outlines**: fetch up to **10** comma-separated symbols in one `code_symbol` call (14 KB batch cap, optional `call_context` `±N`-line call-site snippets) or up to **6** comma-separated paths in one `code_outline` call.
 - **Incremental atomic local cache & O(1) file lookup**: stores `<project-hash>.idx` locally (default `$XDG_CACHE_HOME/codeindex` or `~/.cache/codeindex`; Corbie Nest uses `~/.config/corbienest/index`), re-scanning only modified files on subsequent calls (~50–100 ms cold build on ~25k LOC, <5 ms warm).
@@ -24,7 +24,7 @@ From the Corbie Nest repository root:
 # Build the standalone C11 static library (needs only a C11 compiler and -lm)
 make libcodeindex.a
 
-# Build the standalone CLI + MCP stdio server (needs only cJSON and -lm; no libcurl or notcurses)
+# Build the standalone CLI + MCP stdio server (links libcodeindex.a, cJSON, libcurl for --embed, and -lm)
 make codeindex
 
 # Optional: install ./codeindex to /usr/local/bin/codeindex
