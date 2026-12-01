@@ -1,5 +1,7 @@
 *.o
 corbie
+/codeindex
+/libcodeindex.a
 tests/test_unit
 __pycache__/
 .corbienest/memory.md

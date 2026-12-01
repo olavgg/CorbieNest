@@ -25,7 +25,9 @@ confirmed before it runs.
   (`/index embed MODEL`, `--embed MODEL`, via Ollama `/api/embed` or OpenAI/Google `/embeddings`)
   fused via Reciprocal Rank Fusion. Injects a compact, session-stable Repo Map into the system prompt
   and exposes three read-only tools (`code_outline`, `code_search`, `code_symbol`) to both the main
-  agent and sub-agents to cut exploration token bloat (`/index`, `--no-index`).
+  agent and sub-agents to cut exploration token bloat (`/index`, `--no-index`). Also available as a
+  standalone zero-dependency C11 library (`libcodeindex.a`) and CLI/MCP server (`codeindex`) for
+  Claude Code, Antigravity, pi, and other agents — see [docs/codeindex.md](docs/codeindex.md).
 - **Sub-agents.** A read-only agent investigates a question in its own context and reports
   back. With `isolation=worktree` one makes a change instead, in a git copy of the project of its
   own, which is applied to your working tree when it reports (kept as a branch when it does not fit). A strip above the status bar lists the running ones; when they do not fit, "show all"
@@ -82,6 +84,7 @@ brew install cjson libunistring        # libunistring is for the notcurses scree
 
 ```sh
 make                  # builds ./corbie
+make codeindex        # builds standalone ./codeindex CLI + MCP server and libcodeindex.a
 make release          # optimized, stripped binary
 sudo make install     # optional: installs to /usr/local/bin
 make test             # the unit tests: no model or network needed
@@ -179,6 +182,7 @@ one from the start: `./corbie --model anthropic:claude-haiku-5-5`.
   [project memory](DOCUMENTATION.md#project-memory)
 - [Configuration](DOCUMENTATION.md#config), [tests](DOCUMENTATION.md#tests) and
   [layout](DOCUMENTATION.md#layout)
+- [Standalone `codeindex` library, CLI and MCP server](docs/codeindex.md) (for Claude Code, Antigravity, pi, and other agents)
 
 ## Contributing
 

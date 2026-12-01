@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <math.h>
 #include "../src/common.h"
+#include "../lib/codeindex/codeindex.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -3949,6 +3950,74 @@ static void test_repo_index(void) {
     }
 }
 
+static int mock_ci_embed(const char *model, const char *const *inputs, int n,
+                         float **vecs_out, int *dim_out, char *err, size_t err_n, void *ud) {
+    (void)model; (void)err; (void)err_n;
+    int *calls = (int *)ud;
+    if (calls) (*calls)++;
+    *dim_out = 2;
+    float *v = calloc((size_t)n * 2, sizeof(float));
+    for (int i = 0; i < n; i++) {
+        if (strstr(inputs[i], "verifyBearerJwt") || strstr(inputs[i], "user login authentication")) {
+            v[i * 2] = 1.0f; v[i * 2 + 1] = 0.0f;
+        } else {
+            v[i * 2] = 0.0f; v[i * 2 + 1] = 1.0f;
+        }
+    }
+    *vecs_out = v;
+    return 0;
+}
+
+static void test_codeindex_lib(void) {
+    char tpl[] = "/tmp/cilib_XXXXXX";
+    char *dir = mkdtemp(tpl);
+    CHECK(dir != NULL);
+    if (!dir) return;
+    char cdir[512], p[512];
+    snprintf(cdir, sizeof cdir, "%s/.cache", dir);
+    snprintf(p, sizeof p, "%s/auth.ts", dir);
+    const char *ts =
+        "export function verifyBearerJwt(tok: string): boolean {\n"
+        "  return tok.startsWith(\"eyJ\");\n"
+        "}\n"
+        "export function renderFooter(): string { return \"ok\"; }\n";
+    CHECK(write_whole_file(p, ts, strlen(ts)) == 0);
+
+    int embed_calls = 0;
+    ci_options opts = {
+        .cache_dir = cdir,
+        .embed_model = "mock-embed",
+        .embed_fn = mock_ci_embed,
+        .embed_ud = &embed_calls,
+    };
+    codeindex *ci = codeindex_open(dir, &opts);
+    CHECK(ci != NULL);
+    int nw = 0, re = 0; char err[128] = "";
+    CHECK(codeindex_embed_sync(ci, "mock-embed", &nw, &re, err, sizeof err) == 0);
+    CHECK(nw == 2 && re == 0 && embed_calls == 1);
+
+    /* Zero-lexical-overlap hybrid search finds verifyBearerJwt via callback */
+    char *sr = codeindex_search(ci, "user login authentication", NULL, NULL, 5);
+    CHECK(sr && strstr(sr, "hybrid BM25 + embeddings") && strstr(sr, "1. verifyBearerJwt"));
+    free(sr);
+
+    /* Direct map, outline, symbol, stats */
+    char *mp = codeindex_map(ci, NULL, 1024);
+    CHECK(mp && strstr(mp, "auth.ts"));
+    free(mp);
+    char *sy = codeindex_symbol(ci, "verifyBearerJwt,renderFooter", NULL, true, false);
+    CHECK(sy && strstr(sy, "verifyBearerJwt [func]") && strstr(sy, "renderFooter [func]"));
+    free(sy);
+    ci_stats st; codeindex_stats(ci, &st);
+    CHECK(st.files == 1 && st.symbols == 2 && st.embed_count == 2 && strstr(st.cache_path, cdir));
+
+    codeindex_free(ci);
+    codeindex_clear_cache(dir, cdir);
+    rmdir(cdir);
+    unlink(p);
+    rmdir(dir);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     memset(&g_cfg, 0, sizeof g_cfg);
@@ -3958,7 +4027,7 @@ int main(void) {
         { "text_tool_calls", test_text_tool_calls }, { "tools", test_tools }, { "write preview", test_write_preview }, { "fold head", test_fold_head }, { "scrollback spill", test_sb_spill }, { "modes", test_modes },
         { "close button", test_close_x }, { "queue", test_queue }, { "skills", test_skills }, { "files", test_files }, { "http", test_http },
         { "web", test_web }, { "model_info", test_model_info }, { "transcript", test_transcript },
-        { "config merge", test_config_merge }, { "effort", test_effort }, { "suggest", test_suggest }, { "advisor", test_advisor }, { "provider", test_provider }, { "cc stream", test_cc_stream }, { "hosts", test_hosts }, { "base64", test_base64 }, { "gzip round trip", test_gzip_round_trip }, { "gzip verdicts", test_gzip_judge }, { "gzip setting", test_gzip_setting }, { "service tier", test_service_tier }, { "orchestrate", test_orchestrate }, { "workflow", test_workflow }, { "goal", test_goal }, { "agent log", test_agent_log }, { "strip", test_strip }, { "paste", test_paste }, { "paste more", test_paste_more }, { "wellformed", test_wellformed }, { "copy key", test_copy_key }, { "notcurses pure", test_nc_pure }, { "word wrap", test_wrap }, { "menu rows", test_menu_rows }, { "themes", test_theme }, { "title", test_title }, { "worktree", test_worktree }, { "repo index", test_repo_index },
+        { "config merge", test_config_merge }, { "effort", test_effort }, { "suggest", test_suggest }, { "advisor", test_advisor }, { "provider", test_provider }, { "cc stream", test_cc_stream }, { "hosts", test_hosts }, { "base64", test_base64 }, { "gzip round trip", test_gzip_round_trip }, { "gzip verdicts", test_gzip_judge }, { "gzip setting", test_gzip_setting }, { "service tier", test_service_tier }, { "orchestrate", test_orchestrate }, { "workflow", test_workflow }, { "goal", test_goal }, { "agent log", test_agent_log }, { "strip", test_strip }, { "paste", test_paste }, { "paste more", test_paste_more }, { "wellformed", test_wellformed }, { "copy key", test_copy_key }, { "notcurses pure", test_nc_pure }, { "word wrap", test_wrap }, { "menu rows", test_menu_rows }, { "themes", test_theme }, { "title", test_title }, { "worktree", test_worktree }, { "repo index", test_repo_index }, { "codeindex lib", test_codeindex_lib },
     };
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
         int before = g_fail;

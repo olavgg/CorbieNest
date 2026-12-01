@@ -1,0 +1,406 @@
+/* codeindex CLI & MCP stdio server — standalone binary built on libcodeindex.
+ *
+ * Exposes CorbieNest's pure-C11 semantic repository index to any coding agent
+ * (Claude Code, Antigravity, pi, Cursor, Codex, shell scripts) over either:
+ *   - Direct CLI:  codeindex map | outline | search | symbol | stats | refresh | clear-cache
+ *   - MCP stdio:   codeindex mcp [--root DIR] [--cache-dir DIR]
+ *
+ * Copyright 2026 The Corbie Nest authors, Olav Gjerde.
+ * Licensed under the Apache License, Version 2.0.
+ */
+#define _GNU_SOURCE
+#include "codeindex.h"
+#include <cjson/cJSON.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define CODEINDEX_VERSION "1.0.0"
+
+static void usage(FILE *f) {
+    fprintf(f,
+        "codeindex %s — pure-C11 semantic repository indexer (CLI + MCP server)\n\n"
+        "Usage:\n"
+        "  codeindex [GLOBAL OPTIONS] <command> [args...]\n\n"
+        "Global options:\n"
+        "  -r, --root DIR        Repository root directory (default: .)\n"
+        "      --cache-dir DIR   Cache directory (default: $XDG_CACHE_HOME/codeindex or ~/.cache/codeindex)\n"
+        "  -h, --help            Show this help\n\n"
+        "Commands:\n"
+        "  map [SUBPATH] [--budget N]                           Centrality-ranked compact repo map (default budget 2000)\n"
+        "  outline [PATH] [--max-lines N]                       File symbol outline or directory map (default 120)\n"
+        "  search QUERY [--kind K] [--path P] [--limit N]       Ranked structural + BM25 search (auto-inlines <=10L bodies)\n"
+        "  symbol NAME[,NAME2...] [--file F] [--no-body] [--no-refs]\n"
+        "                                                       Batch-inspect up to 10 symbols (bodies + call-site lines + callees)\n"
+        "  stats                                                Print index statistics and cache path\n"
+        "  refresh [--force]                                    Refresh index cache on disk\n"
+        "  clear-cache                                          Delete cached index files for --root\n"
+        "  mcp                                                  Run JSON-RPC 2.0 MCP server over stdio\n",
+        CODEINDEX_VERSION);
+}
+
+/* ---------- MCP stdio server (JSON-RPC 2.0 over newline-delimited stdin/stdout) ---------- */
+static void mcp_prop(cJSON *props, const char *name, const char *type, const char *desc) {
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "type", type);
+    cJSON_AddStringToObject(o, "description", desc);
+    cJSON_AddItemToObject(props, name, o);
+}
+
+static cJSON *mcp_tool_def(const char *name, const char *desc, cJSON *props, const char *const *req) {
+    cJSON *t = cJSON_CreateObject();
+    cJSON_AddStringToObject(t, "name", name);
+    cJSON_AddStringToObject(t, "description", desc);
+    cJSON *schema = cJSON_CreateObject();
+    cJSON_AddStringToObject(schema, "type", "object");
+    cJSON_AddItemToObject(schema, "properties", props);
+    if (req && req[0]) {
+        cJSON *ra = cJSON_CreateArray();
+        for (int i = 0; req[i]; i++) cJSON_AddItemToArray(ra, cJSON_CreateString(req[i]));
+        cJSON_AddItemToObject(schema, "required", ra);
+    }
+    cJSON_AddItemToObject(t, "inputSchema", schema);
+    return t;
+}
+
+static cJSON *mcp_tools_list(void) {
+    cJSON *arr = cJSON_CreateArray();
+    cJSON *p;
+
+    p = cJSON_CreateObject();
+    mcp_prop(p, "subpath", "string", "Optional relative subdirectory to restrict the map to.");
+    mcp_prop(p, "budget", "integer", "Approximate output byte budget (default 2000, max 8000).");
+    mcp_prop(p, "root", "string", "Optional workspace root directory (defaults to server --root / cwd).");
+    cJSON_AddItemToArray(arr, mcp_tool_def("code_map",
+        "Return a compact centrality-ranked Repository Map of the most important files and symbols. Call once on an unfamiliar repo instead of listing every directory.",
+        p, NULL));
+
+    p = cJSON_CreateObject();
+    mcp_prop(p, "path", "string", "File or directory to outline (relative to repo root). Defaults to \".\".");
+    mcp_prop(p, "max_lines", "integer", "Maximum symbol lines to return (default 120, max 400).");
+    mcp_prop(p, "root", "string", "Optional workspace root directory.");
+    cJSON_AddItemToArray(arr, mcp_tool_def("code_outline",
+        "Show the structure of a file (imports and all symbols with exact line ranges) or a centrality-ranked map of a directory.",
+        p, NULL));
+
+    p = cJSON_CreateObject();
+    mcp_prop(p, "query", "string", "Concept, natural-language terms, or symbol name. Skip this if you already know exact symbol names — call code_symbol directly.");
+    mcp_prop(p, "kind", "string", "Optional symbol kind filter: func, method, type, enum, macro, var, section.");
+    mcp_prop(p, "path", "string", "Optional file or directory prefix filter (e.g. \"src/\").");
+    mcp_prop(p, "limit", "integer", "Maximum matches to return (default 10, max 30).");
+    mcp_prop(p, "root", "string", "Optional workspace root directory.");
+    cJSON_AddItemToArray(arr, mcp_tool_def("code_search",
+        "Ranked structural + BM25 search across indexed symbols, signatures, comments, and bodies; automatically inlines exact line-numbered source for short top hits (<=10 lines).",
+        p, (const char *[]){"query", NULL}));
+
+    p = cJSON_CreateObject();
+    mcp_prop(p, "name", "string", "Symbol name (or Parent.name / Parent::name), or a comma-separated list of up to 10 names to fetch an entire call chain in one call.");
+    mcp_prop(p, "file", "string", "Optional file path substring to disambiguate duplicate symbol names.");
+    mcp_prop(p, "include_body", "boolean", "Include exact line-numbered source slice of each symbol (default true — do not re-read the same function with Read/read_file).");
+    mcp_prop(p, "include_refs", "boolean", "Include exact call-site lines for callers and same-language function callees (default true).");
+    mcp_prop(p, "root", "string", "Optional workspace root directory.");
+    cJSON_AddItemToArray(arr, mcp_tool_def("code_symbol",
+        "Inspect one or more symbols (comma-separated, up to 10) in one call: returns exact line-numbered source bodies plus call-site lines and callees without reading whole files.",
+        p, (const char *[]){"name", NULL}));
+
+    return arr;
+}
+
+static const char *jstr(const cJSON *o, const char *k, const char *def) {
+    const cJSON *v = o ? cJSON_GetObjectItemCaseSensitive(o, k) : NULL;
+    return (v && cJSON_IsString(v) && v->valuestring) ? v->valuestring : def;
+}
+
+static int jint(const cJSON *o, const char *k, int def) {
+    const cJSON *v = o ? cJSON_GetObjectItemCaseSensitive(o, k) : NULL;
+    return (v && cJSON_IsNumber(v)) ? v->valueint : def;
+}
+
+static bool jbool(const cJSON *o, const char *k, bool def) {
+    const cJSON *v = o ? cJSON_GetObjectItemCaseSensitive(o, k) : NULL;
+    return (v && cJSON_IsBool(v)) ? cJSON_IsTrue(v) : def;
+}
+
+static void mcp_send(cJSON *msg) {
+    char *s = cJSON_PrintUnformatted(msg);
+    if (s) {
+        fputs(s, stdout);
+        fputc('\n', stdout);
+        fflush(stdout);
+        free(s);
+    }
+}
+
+static void mcp_send_result(const cJSON *id, cJSON *result) {
+    cJSON *r = cJSON_CreateObject();
+    cJSON_AddStringToObject(r, "jsonrpc", "2.0");
+    if (id) cJSON_AddItemToObject(r, "id", cJSON_Duplicate(id, 1));
+    else cJSON_AddNullToObject(r, "id");
+    cJSON_AddItemToObject(r, "result", result);
+    mcp_send(r);
+    cJSON_Delete(r);
+}
+
+static void mcp_send_error(const cJSON *id, int code, const char *message) {
+    cJSON *r = cJSON_CreateObject();
+    cJSON_AddStringToObject(r, "jsonrpc", "2.0");
+    if (id) cJSON_AddItemToObject(r, "id", cJSON_Duplicate(id, 1));
+    else cJSON_AddNullToObject(r, "id");
+    cJSON *e = cJSON_CreateObject();
+    cJSON_AddNumberToObject(e, "code", code);
+    cJSON_AddStringToObject(e, "message", message);
+    cJSON_AddItemToObject(r, "error", e);
+    mcp_send(r);
+    cJSON_Delete(r);
+}
+
+typedef struct {
+    const char *default_root;
+    const char *cache_dir;
+    codeindex  *idx;
+    char        open_root[PATH_MAX];
+} mcp_state;
+
+static codeindex *mcp_get_index(mcp_state *st, const char *req_root) {
+    const char *want = (req_root && *req_root) ? req_root : st->default_root;
+    char *abs = realpath(want && *want ? want : ".", NULL);
+    if (!abs) return NULL;
+    if (st->idx && strcmp(st->open_root, abs) == 0) {
+        free(abs);
+        codeindex_refresh(st->idx, false);
+        return st->idx;
+    }
+    codeindex_free(st->idx);
+    ci_options opts = { .cache_dir = st->cache_dir };
+    st->idx = codeindex_open(abs, &opts);
+    if (st->idx) snprintf(st->open_root, sizeof st->open_root, "%s", abs);
+    else st->open_root[0] = 0;
+    free(abs);
+    return st->idx;
+}
+
+static int run_mcp(const char *root, const char *cache_dir) {
+    mcp_state st;
+    memset(&st, 0, sizeof st);
+    st.default_root = root;
+    st.cache_dir = cache_dir;
+
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t n;
+    while ((n = getline(&line, &cap, stdin)) >= 0) {
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+        if (n == 0) continue;
+
+        cJSON *req = cJSON_Parse(line);
+        if (!req || !cJSON_IsObject(req)) {
+            if (req) cJSON_Delete(req);
+            mcp_send_error(NULL, -32700, "Parse error");
+            continue;
+        }
+        const cJSON *id = cJSON_GetObjectItemCaseSensitive(req, "id");
+        const char *method = jstr(req, "method", "");
+        const cJSON *params = cJSON_GetObjectItemCaseSensitive(req, "params");
+
+        /* Notifications have no id and expect no reply */
+        if (!id || !strncmp(method, "notifications/", 12)) {
+            cJSON_Delete(req);
+            continue;
+        }
+
+        if (!strcmp(method, "initialize")) {
+            const char *pv = jstr(params, "protocolVersion", "2024-11-05");
+            cJSON *res = cJSON_CreateObject();
+            cJSON_AddStringToObject(res, "protocolVersion", pv);
+            cJSON *caps = cJSON_CreateObject();
+            cJSON_AddItemToObject(caps, "tools", cJSON_CreateObject());
+            cJSON_AddItemToObject(res, "capabilities", caps);
+            cJSON *info = cJSON_CreateObject();
+            cJSON_AddStringToObject(info, "name", "codeindex");
+            cJSON_AddStringToObject(info, "version", CODEINDEX_VERSION);
+            cJSON_AddItemToObject(res, "serverInfo", info);
+            mcp_send_result(id, res);
+        } else if (!strcmp(method, "ping")) {
+            mcp_send_result(id, cJSON_CreateObject());
+        } else if (!strcmp(method, "tools/list")) {
+            cJSON *res = cJSON_CreateObject();
+            cJSON_AddItemToObject(res, "tools", mcp_tools_list());
+            mcp_send_result(id, res);
+        } else if (!strcmp(method, "tools/call")) {
+            const char *tname = jstr(params, "name", "");
+            const cJSON *args = params ? cJSON_GetObjectItemCaseSensitive(params, "arguments") : NULL;
+            codeindex *idx = mcp_get_index(&st, jstr(args, "root", NULL));
+            char *text = NULL;
+            bool is_err = false;
+            if (!idx) {
+                text = strdup("error: could not open repository root");
+                is_err = true;
+            } else if (!strcmp(tname, "code_map")) {
+                int budget = jint(args, "budget", 2000);
+                if (budget < 200) budget = 200;
+                if (budget > 8000) budget = 8000;
+                text = codeindex_map(idx, jstr(args, "subpath", NULL), (size_t)budget);
+                if (!text) text = strdup("(no indexed files)");
+            } else if (!strcmp(tname, "code_outline")) {
+                text = codeindex_outline(idx, jstr(args, "path", "."), jint(args, "max_lines", 120));
+            } else if (!strcmp(tname, "code_search")) {
+                const char *q = jstr(args, "query", NULL);
+                if (!q || !*q) { text = strdup("error: missing 'query'"); is_err = true; }
+                else text = codeindex_search(idx, q, jstr(args, "kind", NULL), jstr(args, "path", NULL), jint(args, "limit", 10));
+            } else if (!strcmp(tname, "code_symbol")) {
+                const char *nm = jstr(args, "name", NULL);
+                if (!nm || !*nm) { text = strdup("error: missing 'name'"); is_err = true; }
+                else text = codeindex_symbol(idx, nm, jstr(args, "file", NULL),
+                                             jbool(args, "include_body", true), jbool(args, "include_refs", true));
+            } else {
+                char msg[160];
+                snprintf(msg, sizeof msg, "Unknown tool: %s", tname);
+                mcp_send_error(id, -32602, msg);
+                cJSON_Delete(req);
+                continue;
+            }
+            cJSON *res = cJSON_CreateObject();
+            cJSON *content = cJSON_CreateArray();
+            cJSON *item = cJSON_CreateObject();
+            cJSON_AddStringToObject(item, "type", "text");
+            cJSON_AddStringToObject(item, "text", text ? text : "");
+            cJSON_AddItemToArray(content, item);
+            cJSON_AddItemToObject(res, "content", content);
+            cJSON_AddBoolToObject(res, "isError", is_err);
+            free(text);
+            mcp_send_result(id, res);
+        } else {
+            mcp_send_error(id, -32601, "Method not found");
+        }
+        cJSON_Delete(req);
+    }
+
+    free(line);
+    codeindex_free(st.idx);
+    return 0;
+}
+
+/* ---------- Direct CLI ---------- */
+int main(int argc, char **argv) {
+    const char *root = ".";
+    const char *cache_dir = NULL;
+    int i = 1;
+    while (i < argc) {
+        if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { usage(stdout); return 0; }
+        if ((!strcmp(argv[i], "-r") || !strcmp(argv[i], "--root")) && i + 1 < argc) { root = argv[++i]; i++; continue; }
+        if (!strcmp(argv[i], "--cache-dir") && i + 1 < argc) { cache_dir = argv[++i]; i++; continue; }
+        break;
+    }
+    if (i >= argc) { usage(stderr); return 2; }
+    const char *cmd = argv[i++];
+
+    /* Allow --root / --cache-dir after the subcommand too (common for MCP configs) */
+    if (!strcmp(cmd, "mcp")) {
+        while (i < argc) {
+            if ((!strcmp(argv[i], "-r") || !strcmp(argv[i], "--root")) && i + 1 < argc) { root = argv[++i]; i++; continue; }
+            if (!strcmp(argv[i], "--cache-dir") && i + 1 < argc) { cache_dir = argv[++i]; i++; continue; }
+            if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { usage(stdout); return 0; }
+            fprintf(stderr, "codeindex mcp: unknown option '%s'\n", argv[i]);
+            return 2;
+        }
+        return run_mcp(root, cache_dir);
+    }
+
+    if (!strcmp(cmd, "clear-cache")) {
+        codeindex_clear_cache(root, cache_dir);
+        return 0;
+    }
+
+    ci_options opts = { .cache_dir = cache_dir };
+    codeindex *idx = codeindex_open(root, &opts);
+    if (!idx) {
+        fprintf(stderr, "codeindex: cannot open root '%s'\n", root);
+        return 1;
+    }
+
+    int rc = 0;
+    if (!strcmp(cmd, "map")) {
+        const char *sub = NULL;
+        int budget = 2000;
+        while (i < argc) {
+            if (!strcmp(argv[i], "--budget") && i + 1 < argc) { budget = atoi(argv[++i]); i++; }
+            else if (argv[i][0] != '-' && !sub) { sub = argv[i++]; }
+            else { fprintf(stderr, "codeindex map: unknown arg '%s'\n", argv[i]); rc = 2; break; }
+        }
+        if (rc == 0) {
+            char *s = codeindex_map(idx, sub, budget > 0 ? (size_t)budget : 2000);
+            if (s) { fputs(s, stdout); free(s); }
+        }
+    } else if (!strcmp(cmd, "outline")) {
+        const char *path = ".";
+        int max_lines = 120;
+        bool got_path = false;
+        while (i < argc) {
+            if (!strcmp(argv[i], "--max-lines") && i + 1 < argc) { max_lines = atoi(argv[++i]); i++; }
+            else if (argv[i][0] != '-' && !got_path) { path = argv[i++]; got_path = true; }
+            else { fprintf(stderr, "codeindex outline: unknown arg '%s'\n", argv[i]); rc = 2; break; }
+        }
+        if (rc == 0) {
+            char *s = codeindex_outline(idx, path, max_lines);
+            if (s) { fputs(s, stdout); free(s); }
+        }
+    } else if (!strcmp(cmd, "search")) {
+        const char *query = NULL, *kind = NULL, *path = NULL;
+        int limit = 10;
+        while (i < argc) {
+            if (!strcmp(argv[i], "--kind") && i + 1 < argc) { kind = argv[++i]; i++; }
+            else if (!strcmp(argv[i], "--path") && i + 1 < argc) { path = argv[++i]; i++; }
+            else if (!strcmp(argv[i], "--limit") && i + 1 < argc) { limit = atoi(argv[++i]); i++; }
+            else if (argv[i][0] != '-' && !query) { query = argv[i++]; }
+            else { fprintf(stderr, "codeindex search: unknown arg '%s'\n", argv[i]); rc = 2; break; }
+        }
+        if (rc == 0 && !query) { fprintf(stderr, "codeindex search: missing QUERY\n"); rc = 2; }
+        if (rc == 0) {
+            char *s = codeindex_search(idx, query, kind, path, limit);
+            if (s) { fputs(s, stdout); if (*s && s[strlen(s) - 1] != '\n') fputc('\n', stdout); free(s); }
+        }
+    } else if (!strcmp(cmd, "symbol")) {
+        const char *name = NULL, *file = NULL;
+        bool body = true, refs = true;
+        while (i < argc) {
+            if (!strcmp(argv[i], "--file") && i + 1 < argc) { file = argv[++i]; i++; }
+            else if (!strcmp(argv[i], "--no-body")) { body = false; i++; }
+            else if (!strcmp(argv[i], "--no-refs")) { refs = false; i++; }
+            else if (argv[i][0] != '-' && !name) { name = argv[i++]; }
+            else { fprintf(stderr, "codeindex symbol: unknown arg '%s'\n", argv[i]); rc = 2; break; }
+        }
+        if (rc == 0 && !name) { fprintf(stderr, "codeindex symbol: missing NAME\n"); rc = 2; }
+        if (rc == 0) {
+            char *s = codeindex_symbol(idx, name, file, body, refs);
+            if (s) { fputs(s, stdout); if (*s && s[strlen(s) - 1] != '\n') fputc('\n', stdout); free(s); }
+        }
+    } else if (!strcmp(cmd, "stats")) {
+        ci_stats st;
+        codeindex_stats(idx, &st);
+        printf("files:      %d\nsymbols:    %d\nedges:      %d\nterms:      %d\nbuild_ms:   %.1f\ncache:      %s (%lld bytes)\n",
+               st.files, st.symbols, st.edges, st.terms, st.build_ms, st.cache_path, st.cache_bytes);
+        if (st.embed_count > 0)
+            printf("embeddings: %d (%d dim, %s, %lld bytes)\n", st.embed_count, st.embed_dim, st.embed_model, st.embed_bytes);
+    } else if (!strcmp(cmd, "refresh")) {
+        bool force = false;
+        while (i < argc) {
+            if (!strcmp(argv[i], "--force")) { force = true; i++; }
+            else { fprintf(stderr, "codeindex refresh: unknown arg '%s'\n", argv[i]); rc = 2; break; }
+        }
+        if (rc == 0) {
+            int n = codeindex_refresh(idx, force);
+            if (n < 0) { fprintf(stderr, "codeindex refresh: failed\n"); rc = 1; }
+            else printf("refreshed (%d files rescanned)\n", n);
+        }
+    } else {
+        fprintf(stderr, "codeindex: unknown command '%s'\n", cmd);
+        usage(stderr);
+        rc = 2;
+    }
+
+    codeindex_free(idx);
+    return rc;
+}

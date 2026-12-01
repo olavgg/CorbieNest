@@ -84,11 +84,30 @@ NC_GEN   := build/notcurses/version.h build/notcurses/builddef.h
 # clang's names of the upstream GCC warnings (gcc ignores the unknown ones)
 NC_VFLAGS := -D_XOPEN_SOURCE=700 -D_GNU_SOURCE -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -I$(NC_DIR)/include -I$(NC_DIR)/src -I$(NC_DIR)/src/lib -I$(NC_DIR)/src/compat -Ibuild/notcurses -Wno-clobbered -Wno-discarded-qualifiers -Wno-unknown-warning-option -Wno-incompatible-pointer-types-discards-qualifiers
 
+CI_DIR   := lib/codeindex
+CI_HDR   := $(CI_DIR)/codeindex.h
+CI_OBJ   := $(CI_DIR)/codeindex.o
+CI_CLIOBJ:= $(CI_DIR)/codeindex_cli.o
+
 SRC := src/main.c src/util.c src/http.c src/term.c src/term_nc.c src/tools.c src/ollama.c src/provider.c src/skills.c src/theme.c src/mcp.c src/agents.c src/stream.c src/worktree.c src/repo_index.c
 OBJ := $(SRC:.c=.o)
 
-corbie: $(OBJ) $(NC_OBJ)
-	$(CC) $(CFLAGS) -o $@ $(OBJ) $(NC_OBJ) $(BREW_LDFLAGS) $(LDLIBS)
+corbie: $(OBJ) $(CI_OBJ) $(NC_OBJ)
+	$(CC) $(CFLAGS) -o $@ $(OBJ) $(CI_OBJ) $(NC_OBJ) $(BREW_LDFLAGS) $(LDLIBS)
+
+libcodeindex.a: $(CI_OBJ)
+	$(AR) rcs $@ $(CI_OBJ)
+
+codeindex: $(CI_CLIOBJ) libcodeindex.a
+	$(CC) $(CFLAGS) -o $@ $(CI_CLIOBJ) libcodeindex.a $(BREW_LDFLAGS) -lcjson -lm
+
+$(CI_OBJ): $(CI_DIR)/codeindex.c $(CI_HDR) $(SAN_STAMP)
+	$(CC) $(CFLAGS) -I$(CI_DIR) -c -o $@ $<
+
+$(CI_CLIOBJ): $(CI_DIR)/codeindex_cli.c $(CI_HDR) $(SAN_STAMP)
+	$(CC) $(BREW_CPPFLAGS) $(CFLAGS) -I$(CI_DIR) -c -o $@ $<
+
+src/repo_index.o: $(CI_HDR)
 
 # A stamp per setting: switching NOTCURSES rebuilds every object (their flags differ).
 NC_STAMP := .notcurses-$(NOTCURSES)
@@ -150,9 +169,13 @@ install: corbie
 	install -d $(DESTDIR)$(BUNDLED_SKILLS_DIR)
 	cp -R skills/. $(DESTDIR)$(BUNDLED_SKILLS_DIR)/
 
-LIBOBJ := $(filter-out src/main.o,$(OBJ)) $(NC_OBJ)
+install-codeindex: codeindex
+	install -d $(DESTDIR)$(PREFIX)/bin
+	install -m 755 codeindex $(DESTDIR)$(PREFIX)/bin/codeindex
 
-tests/test_unit: tests/test_unit.c $(LIBOBJ) src/common.h
+LIBOBJ := $(filter-out src/main.o,$(OBJ)) $(CI_OBJ) $(NC_OBJ)
+
+tests/test_unit: tests/test_unit.c $(LIBOBJ) src/common.h $(CI_HDR)
 	$(CC) $(BREW_CPPFLAGS) $(CFLAGS) $(NC_DEFS) $(ZLIB_DEFS) -o $@ tests/test_unit.c $(LIBOBJ) $(BREW_LDFLAGS) $(LDLIBS) -lm
 
 # `make test` is the unit tests: what a change has to pass, and what needs nothing but the build.
@@ -182,7 +205,7 @@ test-tsan:
 	$(MAKE) SAN=thread test-unit
 
 clean:
-	rm -f $(OBJ) $(NC_SRC:.c=.o) corbie tests/test_unit .notcurses-* .sanitize-* .zlib-* .skills-*
+	rm -f $(OBJ) $(CI_OBJ) $(CI_CLIOBJ) $(NC_SRC:.c=.o) corbie codeindex libcodeindex.a tests/test_unit .notcurses-* .sanitize-* .zlib-* .skills-*
 	rm -rf build
 
-.PHONY: install clean test test-unit test-integration test-asan test-ubsan test-tsan release
+.PHONY: install install-codeindex clean test test-unit test-integration test-asan test-ubsan test-tsan release
