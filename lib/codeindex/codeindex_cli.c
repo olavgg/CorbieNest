@@ -12,12 +12,16 @@
 #include "codeindex.h"
 #include <cjson/cJSON.h>
 #include <limits.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef WITH_CURL
+#include <curl/curl.h>
+#endif
 
 #define CODEINDEX_VERSION "0.1.0"
 
@@ -29,6 +33,7 @@ static void usage(FILE *f) {
         "Global options:\n"
         "  -r, --root DIR        Repository root directory (default: .)\n"
         "      --cache-dir DIR   Cache directory (default: $XDG_CACHE_HOME/codeindex or ~/.cache/codeindex)\n"
+        "      --embed MODEL     Enable Phase 2 hybrid embeddings (Ollama model, openai:ID, or google:ID; or $CODEINDEX_EMBED)\n"
         "  -h, --help            Show this help\n\n"
         "Commands:\n"
         "  map [SUBPATH] [--budget N]                           Centrality-ranked compact repo map (default budget 2000)\n"
@@ -38,10 +43,172 @@ static void usage(FILE *f) {
         "                                                       Batch-inspect up to 10 symbols (bodies + call-site lines/snippets + callees)\n"
         "  stats                                                Print index statistics and cache path\n"
         "  refresh [--force]                                    Refresh index cache on disk\n"
+        "  embed-sync                                           Compute and cache embeddings for --embed MODEL\n"
         "  clear-cache                                          Delete cached index files for --root\n"
-        "  mcp [--allow-project-roots | --allow-any-root]       Run JSON-RPC 2.0 MCP server over stdio\n",
+        "  mcp [--allow-project-roots | --allow-any-root] [--embed MODEL]\n"
+        "                                                       Run JSON-RPC 2.0 MCP server over stdio\n",
         CODEINDEX_VERSION);
 }
+
+/* ---------- Optional Phase 2 HTTP embeddings (Ollama / OpenAI / Google Gemini) ---------- */
+#ifdef WITH_CURL
+typedef struct { char *data; size_t len, cap; } curl_buf;
+
+static size_t curl_write_cb(char *ptr, size_t sz, size_t nm, void *ud) {
+    curl_buf *b = (curl_buf *)ud;
+    size_t n = sz * nm;
+    if (b->len + n + 1 > b->cap) {
+        size_t nc = b->cap ? b->cap * 2 : 4096;
+        while (nc < b->len + n + 1) nc *= 2;
+        char *p = realloc(b->data, nc);
+        if (!p) return 0;
+        b->data = p; b->cap = nc;
+    }
+    memcpy(b->data + b->len, ptr, n);
+    b->len += n;
+    b->data[b->len] = 0;
+    return n;
+}
+
+static void l2_normalize(float *v, int dim) {
+    double s = 0.0;
+    for (int i = 0; i < dim; i++) s += (double)v[i] * (double)v[i];
+    if (s > 1e-12) {
+        float inv = (float)(1.0 / sqrt(s));
+        for (int i = 0; i < dim; i++) v[i] *= inv;
+    }
+}
+
+static int cli_embed_cb(const char *model, const char *const *inputs, int n,
+                        float **vecs_out, int *dim_out, char *err, size_t err_n, void *ud) {
+    (void)ud;
+    *vecs_out = NULL; *dim_out = 0;
+    if (!model || !*model || n <= 0) { snprintf(err, err_n, "invalid embedding arguments"); return -1; }
+
+    bool is_oai = false;
+    char url[512] = "";
+    char auth[512] = "";
+    const char *mid = model;
+
+    if (!strncmp(model, "openai:", 7) || !strncmp(model, "google:", 7) || !strncmp(model, "gemini:", 7)) {
+        is_oai = true;
+        bool is_goog = (model[0] == 'g');
+        mid = strchr(model, ':') + 1;
+        const char *key = getenv(is_goog ? "GEMINI_API_KEY" : "OPENAI_API_KEY");
+        if (!key || !*key) {
+            snprintf(err, err_n, "%s is not set", is_goog ? "GEMINI_API_KEY" : "OPENAI_API_KEY");
+            return -1;
+        }
+        const char *base = getenv(is_goog ? "GEMINI_BASE_URL" : "OPENAI_BASE_URL");
+        if (!base || !*base) base = is_goog ? "https://generativelanguage.googleapis.com/v1beta/openai" : "https://api.openai.com/v1";
+        size_t bl = strlen(base);
+        while (bl > 0 && base[bl - 1] == '/') bl--;
+        snprintf(url, sizeof url, "%.*s/embeddings", (int)bl, base);
+        snprintf(auth, sizeof auth, "Authorization: Bearer %s", key);
+    } else {
+        const char *host = getenv("OLLAMA_HOST");
+        if (!host || !*host) host = "http://127.0.0.1:11434";
+        size_t hl = strlen(host);
+        while (hl > 0 && host[hl - 1] == '/') hl--;
+        if (strstr(host, "://")) snprintf(url, sizeof url, "%.*s/api/embed", (int)hl, host);
+        else snprintf(url, sizeof url, "http://%.*s/api/embed", (int)hl, host);
+    }
+
+    cJSON *body = cJSON_CreateObject();
+    cJSON_AddStringToObject(body, "model", mid);
+    cJSON *arr = cJSON_AddArrayToObject(body, "input");
+    for (int i = 0; i < n; i++) cJSON_AddItemToArray(arr, cJSON_CreateString(inputs[i] ? inputs[i] : ""));
+    char *req_str = cJSON_PrintUnformatted(body);
+    cJSON_Delete(body);
+    if (!req_str) { snprintf(err, err_n, "out of memory"); return -1; }
+
+    CURL *c = curl_easy_init();
+    if (!c) { free(req_str); snprintf(err, err_n, "curl_easy_init failed"); return -1; }
+    curl_buf resp = {0};
+    struct curl_slist *hdrs = curl_slist_append(NULL, "Content-Type: application/json");
+    if (auth[0]) hdrs = curl_slist_append(hdrs, auth);
+
+    curl_easy_setopt(c, CURLOPT_URL, url);
+    curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
+    curl_easy_setopt(c, CURLOPT_POSTFIELDS, req_str);
+    curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE, (long)strlen(req_str));
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, curl_write_cb);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &resp);
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, 60L);
+
+    CURLcode cc = curl_easy_perform(c);
+    long status = 0;
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+    curl_slist_free_all(hdrs);
+    curl_easy_cleanup(c);
+    free(req_str);
+
+    if (cc != CURLE_OK || status < 200 || status >= 300 || !resp.data) {
+        snprintf(err, err_n, cc != CURLE_OK ? curl_easy_strerror(cc) : "HTTP %ld from embedding endpoint", status);
+        free(resp.data);
+        return -1;
+    }
+
+    cJSON *root = cJSON_Parse(resp.data);
+    free(resp.data);
+    if (!root) { snprintf(err, err_n, "invalid JSON from embedding endpoint"); return -1; }
+
+    int dim = 0;
+    float *vecs = NULL;
+    bool ok = false;
+    if (is_oai) {
+        cJSON *data = cJSON_GetObjectItemCaseSensitive(root, "data");
+        if (cJSON_IsArray(data) && cJSON_GetArraySize(data) == n) {
+            ok = true;
+            for (int i = 0; i < n; i++) {
+                cJSON *item = cJSON_GetArrayItem(data, i);
+                cJSON *idxj = cJSON_GetObjectItemCaseSensitive(item, "index");
+                cJSON *emb = cJSON_GetObjectItemCaseSensitive(item, "embedding");
+                int slot = (idxj && cJSON_IsNumber(idxj)) ? idxj->valueint : i;
+                if (!cJSON_IsArray(emb) || slot < 0 || slot >= n) { ok = false; break; }
+                int d = cJSON_GetArraySize(emb);
+                if (d <= 0 || (dim > 0 && d != dim)) { ok = false; break; }
+                if (dim == 0) { dim = d; vecs = calloc((size_t)n * (size_t)dim, sizeof(float)); if (!vecs) { ok = false; break; } }
+                float *dst = vecs + (size_t)slot * (size_t)dim;
+                for (int k = 0; k < dim; k++) dst[k] = (float)cJSON_GetArrayItem(emb, k)->valuedouble;
+                l2_normalize(dst, dim);
+            }
+        }
+    } else {
+        cJSON *embs = cJSON_GetObjectItemCaseSensitive(root, "embeddings");
+        if (cJSON_IsArray(embs) && cJSON_GetArraySize(embs) == n) {
+            ok = true;
+            for (int i = 0; i < n; i++) {
+                cJSON *emb = cJSON_GetArrayItem(embs, i);
+                if (!cJSON_IsArray(emb)) { ok = false; break; }
+                int d = cJSON_GetArraySize(emb);
+                if (d <= 0 || (dim > 0 && d != dim)) { ok = false; break; }
+                if (dim == 0) { dim = d; vecs = calloc((size_t)n * (size_t)dim, sizeof(float)); if (!vecs) { ok = false; break; } }
+                float *dst = vecs + (size_t)i * (size_t)dim;
+                for (int k = 0; k < dim; k++) dst[k] = (float)cJSON_GetArrayItem(emb, k)->valuedouble;
+                l2_normalize(dst, dim);
+            }
+        }
+    }
+    cJSON_Delete(root);
+    if (!ok || dim <= 0 || !vecs) {
+        free(vecs);
+        snprintf(err, err_n, "unexpected embedding response shape");
+        return -1;
+    }
+    *vecs_out = vecs;
+    *dim_out = dim;
+    return 0;
+}
+#else
+static int cli_embed_cb(const char *model, const char *const *inputs, int n,
+                        float **vecs_out, int *dim_out, char *err, size_t err_n, void *ud) {
+    (void)model; (void)inputs; (void)n; (void)vecs_out; (void)dim_out; (void)ud;
+    snprintf(err, err_n, "codeindex was built without libcurl (rebuild with -DWITH_CURL)");
+    return -1;
+}
+#endif
 
 /* ---------- MCP stdio server (JSON-RPC 2.0 over newline-delimited stdin/stdout) ---------- */
 static void mcp_prop(cJSON *props, const char *name, const char *type, const char *desc) {
@@ -162,6 +329,7 @@ static void mcp_send_error(const cJSON *id, int code, const char *message) {
 typedef struct {
     char        base_root[PATH_MAX];
     const char *cache_dir;
+    const char *embed_model;
     bool        allow_project_roots;
     bool        allow_any_root;
     bool        base_is_plugin_dir;
@@ -251,15 +419,31 @@ static codeindex *mcp_get_index(mcp_state *st, const char *req_root, char *err, 
         return st->idx;
     }
     codeindex_free(st->idx);
-    ci_options opts = { .cache_dir = st->cache_dir };
+    ci_options opts = {
+        .cache_dir = st->cache_dir,
+        .embed_model = st->embed_model,
+        .embed_fn = (st->embed_model && *st->embed_model) ? cli_embed_cb : NULL,
+    };
     st->idx = codeindex_open(abs, &opts);
-    if (st->idx) { snprintf(st->open_root, sizeof st->open_root, "%s", abs); st->last_refresh = time(NULL); }
-    else { st->open_root[0] = 0; snprintf(err, err_n, "error: could not open repository root"); }
+    if (st->idx) {
+        snprintf(st->open_root, sizeof st->open_root, "%s", abs);
+        st->last_refresh = time(NULL);
+        if (st->embed_model && *st->embed_model) {
+            ci_stats cs; codeindex_stats(st->idx, &cs);
+            if (cs.embed_count == 0) {
+                char eerr[256];
+                (void)codeindex_embed_sync(st->idx, st->embed_model, NULL, NULL, eerr, sizeof eerr);
+            }
+        }
+    } else {
+        st->open_root[0] = 0;
+        snprintf(err, err_n, "error: could not open repository root");
+    }
     free(abs);
     return st->idx;
 }
 
-static int run_mcp(const char *root, const char *cache_dir, bool allow_project_roots, bool allow_any_root) {
+static int run_mcp(const char *root, const char *cache_dir, const char *embed_model, bool allow_project_roots, bool allow_any_root) {
     mcp_state st;
     memset(&st, 0, sizeof st);
     char *abs_base = realpath(root && *root ? root : ".", NULL);
@@ -267,6 +451,7 @@ static int run_mcp(const char *root, const char *cache_dir, bool allow_project_r
     snprintf(st.base_root, sizeof st.base_root, "%s", abs_base);
     free(abs_base);
     st.cache_dir = cache_dir;
+    st.embed_model = embed_model;
     st.allow_project_roots = allow_project_roots;
     st.allow_any_root = allow_any_root;
     st.base_is_plugin_dir = file_exists_in(st.base_root, "plugin.json") && file_exists_in(st.base_root, "mcp_config.json");
@@ -381,30 +566,34 @@ static int run_mcp(const char *root, const char *cache_dir, bool allow_project_r
 int main(int argc, char **argv) {
     const char *root = ".";
     const char *cache_dir = NULL;
+    const char *embed_model = getenv("CODEINDEX_EMBED");
+    if (embed_model && !*embed_model) embed_model = NULL;
     int i = 1;
     while (i < argc) {
         if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { usage(stdout); return 0; }
         if ((!strcmp(argv[i], "-r") || !strcmp(argv[i], "--root")) && i + 1 < argc) { root = argv[++i]; i++; continue; }
         if (!strcmp(argv[i], "--cache-dir") && i + 1 < argc) { cache_dir = argv[++i]; i++; continue; }
+        if (!strcmp(argv[i], "--embed") && i + 1 < argc) { embed_model = argv[++i]; i++; continue; }
         break;
     }
     if (i >= argc) { usage(stderr); return 2; }
     const char *cmd = argv[i++];
 
-    /* Allow --root / --cache-dir / --allow-project-roots / --allow-any-root after mcp */
+    /* Allow --root / --cache-dir / --embed / --allow-project-roots / --allow-any-root after mcp */
     if (!strcmp(cmd, "mcp")) {
         bool allow_project_roots = false;
         bool allow_any_root = false;
         while (i < argc) {
             if ((!strcmp(argv[i], "-r") || !strcmp(argv[i], "--root")) && i + 1 < argc) { root = argv[++i]; i++; continue; }
             if (!strcmp(argv[i], "--cache-dir") && i + 1 < argc) { cache_dir = argv[++i]; i++; continue; }
+            if (!strcmp(argv[i], "--embed") && i + 1 < argc) { embed_model = argv[++i]; i++; continue; }
             if (!strcmp(argv[i], "--allow-project-roots")) { allow_project_roots = true; i++; continue; }
             if (!strcmp(argv[i], "--allow-any-root")) { allow_any_root = true; i++; continue; }
             if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { usage(stdout); return 0; }
             fprintf(stderr, "codeindex mcp: unknown option '%s'\n", argv[i]);
             return 2;
         }
-        return run_mcp(root, cache_dir, allow_project_roots, allow_any_root);
+        return run_mcp(root, cache_dir, embed_model, allow_project_roots, allow_any_root);
     }
 
     if (!strcmp(cmd, "clear-cache")) {
@@ -412,7 +601,11 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    ci_options opts = { .cache_dir = cache_dir };
+    ci_options opts = {
+        .cache_dir = cache_dir,
+        .embed_model = embed_model,
+        .embed_fn = (embed_model && *embed_model) ? cli_embed_cb : NULL,
+    };
     codeindex *idx = codeindex_open(root, &opts);
     if (!idx) {
         fprintf(stderr, "codeindex: cannot open root '%s'\n", root);
@@ -484,6 +677,19 @@ int main(int argc, char **argv) {
                st.files, st.symbols, st.edges, st.terms, st.build_ms, st.cache_path, st.cache_bytes);
         if (st.embed_count > 0)
             printf("embeddings: %d (%d dim, %s, %lld bytes)\n", st.embed_count, st.embed_dim, st.embed_model, st.embed_bytes);
+    } else if (!strcmp(cmd, "embed-sync")) {
+        if (!embed_model || !*embed_model) {
+            fprintf(stderr, "codeindex embed-sync: pass --embed MODEL (or set CODEINDEX_EMBED)\n");
+            rc = 2;
+        } else {
+            int nw = 0, re = 0; char err[256] = "";
+            if (codeindex_embed_sync(idx, embed_model, &nw, &re, err, sizeof err) != 0) {
+                fprintf(stderr, "codeindex embed-sync: %s\n", err);
+                rc = 1;
+            } else {
+                printf("embeddings synced (%s): %d new, %d reused\n", embed_model, nw, re);
+            }
+        }
     } else if (!strcmp(cmd, "refresh")) {
         bool force = false;
         while (i < argc) {

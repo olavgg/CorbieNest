@@ -213,7 +213,7 @@ static void resolve_cache_dir(const char *override, char *out, size_t n) {
 }
 
 #define IDX_MAGIC           "CNIX"
-#define IDX_VERSION         2u
+#define IDX_VERSION         3u
 #define IDX_EMB_MAGIC       "CNEB"
 #define IDX_EMB_VERSION     1u
 #define IDX_EMBED_BATCH     32
@@ -234,7 +234,7 @@ static void resolve_cache_dir(const char *override, char *out, size_t n) {
 #define IDX_SEARCH_CAP      (5 * 1024)
 
 enum {
-    LANG_OTHER = 0, LANG_C, LANG_PY, LANG_JS, LANG_RUST, LANG_GO, LANG_JAVA, LANG_SH, LANG_MAKE, LANG_MD
+    LANG_OTHER = 0, LANG_C, LANG_PY, LANG_JS, LANG_RUST, LANG_GO, LANG_JAVA, LANG_SH, LANG_MAKE, LANG_MD, LANG_MANIFEST
 };
 
 typedef struct {
@@ -309,6 +309,7 @@ struct codeindex {
     ci_embed_fn embed_fn;
     void       *embed_ud;
     idx_file   *files; int n_files, cap_files;
+    int        *file_map; int file_map_cap;  /* open-addressing rel -> file_id+1 (0 = empty) */
     /* derived structures (rebuilt whenever files change) */
     bool        derived_valid;
     sym_loc    *globs; int n_globs;          /* flat index 0..n_globs-1 -> (file_id, local_idx) */
@@ -362,6 +363,10 @@ int sym_kind_parse(const char *s) {
 static int detect_lang(const char *rel) {
     const char *base = strrchr(rel, '/'); base = base ? base + 1 : rel;
     if (!strcmp(base, "Makefile") || !strcmp(base, "GNUmakefile") || !strcmp(base, "makefile")) return LANG_MAKE;
+    if (!strcmp(base, "package.json") || !strcmp(base, "Cargo.toml") || !strcmp(base, "pyproject.toml") ||
+        !strcmp(base, "go.mod") || !strcmp(base, "CMakeLists.txt") || !strcmp(base, "requirements.txt") ||
+        (!strncmp(base, "requirements-", 13) && strstr(base, ".txt")) ||
+        (!strncmp(base, "requirements_", 13) && strstr(base, ".txt"))) return LANG_MANIFEST;
     const char *dot = strrchr(base, '.');
     if (!dot) return LANG_OTHER;
     const char *e = dot + 1;
@@ -1566,6 +1571,182 @@ static void scan_md(idx_file *f, const char *src, const line_tab *lt) {
     }
 }
 
+/* Build & dependency manifest scanner (package.json, Cargo.toml, pyproject.toml, go.mod, CMakeLists.txt, requirements*.txt) */
+static void scan_manifest(idx_file *f, const char *src, const line_tab *lt) {
+    const char *base = strrchr(f->rel, '/'); base = base ? base + 1 : f->rel;
+
+    if (!strcmp(base, "package.json")) {
+        int depth = 0;
+        char sec[64] = "";
+        int sec_sym = -1;
+        for (int ln = 1; ln <= lt->n_lines; ln++) {
+            size_t s, e; line_span(lt, ln, &s, &e);
+            size_t p = s; while (p < e && (src[p] == ' ' || src[p] == '\t')) p++;
+            if (p < e && src[p] == '"' && (depth == 1 || (depth == 2 && sec[0]))) {
+                size_t ks = p + 1, ke = ks;
+                while (ke < e && src[ke] != '"' && src[ke] != '\n') ke++;
+                size_t q = ke + 1;
+                while (q < e && (src[q] == ' ' || src[q] == '\t')) q++;
+                if (ke > ks && q < e && src[q] == ':') {
+                    size_t klen = ke - ks;
+                    if (klen > 96) klen = 96;
+                    if (depth == 1) {
+                        size_t v = q + 1; while (v < e && (src[v] == ' ' || src[v] == '\t')) v++;
+                        if (v < e && (src[v] == '{' || src[v] == '[')) {
+                            if (sec_sym >= 0 && sec_sym < f->n_syms) f->syms[sec_sym].line_end = ln - 1;
+                            sec_sym = f->n_syms;
+                            file_add_sym(f, SYM_SECTION, src + ks, klen, NULL, ln, ln, clean_sig(src, p, e), NULL);
+                            if (klen < sizeof sec &&
+                                (!strncmp(src + ks, "scripts", klen) || !strncmp(src + ks, "dependencies", klen) ||
+                                 !strncmp(src + ks, "devDependencies", klen) || !strncmp(src + ks, "peerDependencies", klen) ||
+                                 !strncmp(src + ks, "optionalDependencies", klen))) {
+                                memcpy(sec, src + ks, klen); sec[klen] = 0;
+                            } else {
+                                sec[0] = 0;
+                            }
+                        } else if (!strncmp(src + ks, "name", klen) || !strncmp(src + ks, "version", klen) ||
+                                   !strncmp(src + ks, "main", klen) || !strncmp(src + ks, "type", klen)) {
+                            file_add_sym(f, SYM_VAR, src + ks, klen, NULL, ln, ln, clean_sig(src, p, e), NULL);
+                        }
+                    } else if (depth == 2 && sec[0]) {
+                        file_add_sym(f, SYM_VAR, src + ks, klen, sec, ln, ln, clean_sig(src, p, e), NULL);
+                    }
+                }
+            }
+            bool in_str = false;
+            for (size_t k = s; k < e; k++) {
+                if (src[k] == '"' && (k == s || src[k - 1] != '\\')) in_str = !in_str;
+                else if (!in_str) {
+                    if (src[k] == '{') depth++;
+                    else if (src[k] == '}') {
+                        depth--;
+                        if (depth == 1 && sec_sym >= 0 && sec_sym < f->n_syms) {
+                            f->syms[sec_sym].line_end = ln;
+                            sec_sym = -1;
+                            sec[0] = 0;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (!strcmp(base, "Cargo.toml") || !strcmp(base, "pyproject.toml")) {
+        char sec[96] = "";
+        int sec_sym = -1;
+        for (int ln = 1; ln <= lt->n_lines; ln++) {
+            size_t s, e; line_span(lt, ln, &s, &e);
+            size_t p = s; while (p < e && (src[p] == ' ' || src[p] == '\t')) p++;
+            if (p >= e || src[p] == '#' || src[p] == '\n' || src[p] == '\r') continue;
+            if (src[p] == '[') {
+                size_t hs = p + 1;
+                if (hs < e && src[hs] == '[') hs++;
+                size_t he = hs;
+                while (he < e && src[he] != ']' && src[he] != '\n') he++;
+                while (he > hs && (src[he - 1] == ' ' || src[he - 1] == '\t')) he--;
+                if (he > hs) {
+                    if (sec_sym >= 0 && sec_sym < f->n_syms) f->syms[sec_sym].line_end = ln - 1;
+                    size_t nlen = he - hs; if (nlen >= sizeof sec) nlen = sizeof sec - 1;
+                    memcpy(sec, src + hs, nlen); sec[nlen] = 0;
+                    sec_sym = f->n_syms;
+                    file_add_sym(f, SYM_SECTION, sec, nlen, NULL, ln, lt->n_lines, clean_sig(src, p, e), NULL);
+                }
+                continue;
+            }
+            size_t ke = p;
+            while (ke < e && (isalnum((unsigned char)src[ke]) || strchr("_-.@", src[ke]))) ke++;
+            size_t q = ke; while (q < e && (src[q] == ' ' || src[q] == '\t')) q++;
+            if (ke > p && q < e && src[q] == '=') {
+                file_add_sym(f, SYM_VAR, src + p, ke - p, sec[0] ? sec : NULL, ln, ln, clean_sig(src, p, e), NULL);
+            }
+        }
+        return;
+    }
+
+    if (!strcmp(base, "go.mod")) {
+        char blk[32] = "";
+        int blk_sym = -1;
+        for (int ln = 1; ln <= lt->n_lines; ln++) {
+            size_t s, e; line_span(lt, ln, &s, &e);
+            size_t p = s; while (p < e && (src[p] == ' ' || src[p] == '\t')) p++;
+            if (p >= e || (e - p >= 2 && src[p] == '/' && src[p + 1] == '/') || src[p] == '\n' || src[p] == '\r') continue;
+            if (src[p] == ')') {
+                if (blk_sym >= 0 && blk_sym < f->n_syms) f->syms[blk_sym].line_end = ln;
+                blk_sym = -1; blk[0] = 0;
+                continue;
+            }
+            if (!blk[0]) {
+                size_t kw = p; while (kw < e && isalpha((unsigned char)src[kw])) kw++;
+                size_t kwl = kw - p;
+                size_t a = kw; while (a < e && (src[a] == ' ' || src[a] == '\t')) a++;
+                if (kwl == 7 && !memcmp(src + p, "require", 7)) {
+                    if (a < e && src[a] == '(') {
+                        snprintf(blk, sizeof blk, "require");
+                        blk_sym = f->n_syms;
+                        file_add_sym(f, SYM_SECTION, "require", 7, NULL, ln, ln, clean_sig(src, p, e), NULL);
+                    } else if (a < e) {
+                        size_t ae = a; while (ae < e && src[ae] > ' ') ae++;
+                        if (ae > a) file_add_sym(f, SYM_VAR, src + a, ae - a, "require", ln, ln, clean_sig(src, p, e), NULL);
+                    }
+                } else if (kwl == 7 && !memcmp(src + p, "replace", 7)) {
+                    if (a < e && src[a] == '(') {
+                        snprintf(blk, sizeof blk, "replace");
+                        blk_sym = f->n_syms;
+                        file_add_sym(f, SYM_SECTION, "replace", 7, NULL, ln, ln, clean_sig(src, p, e), NULL);
+                    } else if (a < e) {
+                        size_t ae = a; while (ae < e && src[ae] > ' ') ae++;
+                        if (ae > a) file_add_sym(f, SYM_VAR, src + a, ae - a, "replace", ln, ln, clean_sig(src, p, e), NULL);
+                    }
+                } else if ((kwl == 6 && !memcmp(src + p, "module", 6)) || (kwl == 2 && !memcmp(src + p, "go", 2))) {
+                    file_add_sym(f, SYM_VAR, src + p, kwl, NULL, ln, ln, clean_sig(src, p, e), NULL);
+                }
+            } else {
+                size_t ae = p; while (ae < e && src[ae] > ' ') ae++;
+                if (ae > p) file_add_sym(f, SYM_VAR, src + p, ae - p, blk, ln, ln, clean_sig(src, p, e), NULL);
+            }
+        }
+        return;
+    }
+
+    if (!strcmp(base, "CMakeLists.txt")) {
+        for (int ln = 1; ln <= lt->n_lines; ln++) {
+            size_t s, e; line_span(lt, ln, &s, &e);
+            size_t p = s; while (p < e && (src[p] == ' ' || src[p] == '\t')) p++;
+            if (p >= e || src[p] == '#') continue;
+            size_t kw = p; while (kw < e && (isalnum((unsigned char)src[kw]) || src[kw] == '_')) kw++;
+            size_t q = kw; while (q < e && (src[q] == ' ' || src[q] == '\t')) q++;
+            if (kw == p || q >= e || src[q] != '(') continue;
+            size_t kwl = kw - p;
+            bool interesting =
+                (kwl == 7 && !strncasecmp(src + p, "project", 7)) ||
+                (kwl == 14 && !strncasecmp(src + p, "add_executable", 14)) ||
+                (kwl == 11 && !strncasecmp(src + p, "add_library", 11)) ||
+                (kwl == 12 && !strncasecmp(src + p, "find_package", 12)) ||
+                (kwl == 6 && !strncasecmp(src + p, "option", 6)) ||
+                (kwl == 21 && !strncasecmp(src + p, "target_link_libraries", 21));
+            if (!interesting) continue;
+            size_t a = q + 1; while (a < e && (src[a] == ' ' || src[a] == '\t' || src[a] == '"')) a++;
+            size_t ae = a; while (ae < e && (isalnum((unsigned char)src[ae]) || strchr("_-.:/${}", src[ae]))) ae++;
+            if (ae > a) {
+                char par[32]; snprintf(par, sizeof par, "%.*s", (int)(kwl < 31 ? kwl : 31), src + p);
+                file_add_sym(f, SYM_SECTION, src + a, ae - a, par, ln, ln, clean_sig(src, p, e), NULL);
+            }
+        }
+        return;
+    }
+
+    /* requirements*.txt */
+    for (int ln = 1; ln <= lt->n_lines; ln++) {
+        size_t s, e; line_span(lt, ln, &s, &e);
+        size_t p = s; while (p < e && (src[p] == ' ' || src[p] == '\t')) p++;
+        if (p >= e || src[p] == '#' || src[p] == '-' || src[p] == '\n' || src[p] == '\r') continue;
+        size_t ne = p;
+        while (ne < e && (isalnum((unsigned char)src[ne]) || strchr("_-.", src[ne]))) ne++;
+        if (ne > p) file_add_sym(f, SYM_VAR, src + p, ne - p, "requirements", ln, ln, clean_sig(src, p, e), NULL);
+    }
+}
+
 /* ---------- per-file body terms & identifier uses ---------- */
 static void extract_file_terms_and_uses(idx_file *f, const char *src, const char *clean, size_t len, const line_tab *lt) {
     /* 1. Compute body_hash and unique split body_terms for each symbol */
@@ -1674,8 +1855,9 @@ static void scan_file_buffer(idx_file *f, const char *src, size_t len) {
         case LANG_GO:   scan_go(f, src, clean, len, &lt); break;
         case LANG_JAVA: scan_java(f, src, clean, len, &lt); break;
         case LANG_SH:   scan_sh(f, src, clean, len, &lt); break;
-        case LANG_MAKE: scan_make(f, src, &lt); break;
-        case LANG_MD:   scan_md(f, src, &lt); break;
+        case LANG_MAKE:     scan_make(f, src, &lt); break;
+        case LANG_MD:       scan_md(f, src, &lt); break;
+        case LANG_MANIFEST: scan_manifest(f, src, &lt); break;
         default: break;
     }
     extract_file_terms_and_uses(f, src, clean, len, &lt);
@@ -1793,6 +1975,81 @@ typedef struct {
     int         n, cap;
 } sym_bucket;
 
+static bool same_dir(const char *a, const char *b) {
+    const char *sa = strrchr(a, '/'), *sb = strrchr(b, '/');
+    if (!sa && !sb) return true;
+    if (!sa || !sb) return false;
+    size_t la = (size_t)(sa - a), lb = (size_t)(sb - b);
+    return la == lb && memcmp(a, b, la) == 0;
+}
+
+static void strip_code_ext(char *buf) {
+    static const char *const EXTS[] = {
+        ".tsx", ".jsx", ".mjs", ".cjs", ".hpp", ".hxx", ".cpp", ".cxx", ".pyi",
+        ".ts", ".js", ".py", ".rs", ".go", ".cc", ".hh", ".c", ".h", ".java", ".kt", ".cs", ".swift", NULL
+    };
+    size_t l = strlen(buf);
+    for (int i = 0; EXTS[i]; i++) {
+        size_t el = strlen(EXTS[i]);
+        if (l > el && !strcasecmp(buf + l - el, EXTS[i])) { buf[l - el] = 0; l -= el; break; }
+    }
+    /* Strip module index suffixes (/index, /__init__, /mod) so import "./foo" matches foo/index.ts */
+    static const char *const IDX_TAIL[] = { "/index", "/__init__", "/mod", NULL };
+    for (int i = 0; IDX_TAIL[i]; i++) {
+        size_t tl = strlen(IDX_TAIL[i]);
+        if (l > tl && !strcmp(buf + l - tl, IDX_TAIL[i])) { buf[l - tl] = 0; break; }
+    }
+}
+
+/* Returns true if import string `imp` in `from` likely refers to target file `to`. */
+static bool import_matches_file(const idx_file *from, const char *imp, const idx_file *to) {
+    if (!imp || !*imp || !to || !to->rel) return false;
+    if (!lang_compat(from->lang, to->lang)) return false;
+
+    char norm[256];
+    const char *p = imp;
+    while (*p == ' ' || *p == '"' || *p == '\'' || *p == '<') p++;
+    while (!strncmp(p, "./", 2) || !strncmp(p, "../", 3)) p += (p[1] == '/') ? 2 : 3;
+    if (!strncmp(p, "crate::", 7)) p += 7;
+    else if (!strncmp(p, "super::", 7)) p += 7;
+    else if (!strncmp(p, "self::", 6)) p += 6;
+
+    size_t w = 0;
+    for (; *p && w + 1 < sizeof norm; p++) {
+        if (*p == '"' || *p == '\'' || *p == '>' || *p == ';' || *p == ' ' || *p == '{') break;
+        if (*p == ':' && p[1] == ':') { norm[w++] = '/'; p++; continue; }
+        /* Convert module dots (Python/Java) to '/', keeping file extensions like foo.h or bar.ts */
+        if (*p == '.' && (from->lang == LANG_PY || from->lang == LANG_JAVA)) { norm[w++] = '/'; continue; }
+        norm[w++] = *p;
+    }
+    norm[w] = 0;
+    while (w > 0 && norm[w - 1] == '/') norm[--w] = 0;
+    if (w < 2) return false;
+    strip_code_ext(norm);
+    w = strlen(norm);
+    if (w < 2) return false;
+
+    char tstem[512];
+    snprintf(tstem, sizeof tstem, "%s", to->rel);
+    strip_code_ext(tstem);
+    size_t tl = strlen(tstem);
+
+    /* Exact or path-component suffix match: "auth/jwt" matches "src/auth/jwt.ts" or "auth/jwt/index.ts" */
+    if (tl == w && !strcasecmp(tstem, norm)) return true;
+    if (tl > w && tstem[tl - w - 1] == '/' && !strcasecmp(tstem + tl - w, norm)) return true;
+
+    /* Go package import: "github.com/org/repo/pkg/wal" -> directory "pkg/wal" contains to->rel */
+    if (from->lang == LANG_GO) {
+        const char *slash = strrchr(to->rel, '/');
+        if (slash) {
+            size_t dl = (size_t)(slash - to->rel);
+            if (dl >= 2 && w >= dl && !memcmp(norm + w - dl, to->rel, dl) && (w == dl || norm[w - dl - 1] == '/'))
+                return true;
+        }
+    }
+    return false;
+}
+
 static void idx_rebuild_derived(repo_index *idx) {
     bm25_free(idx);
     free(idx->globs); idx->globs = NULL; idx->n_globs = 0;
@@ -1827,12 +2084,12 @@ static void idx_rebuild_derived(repo_index *idx) {
 
     for (int gid = 0; gid < total; gid++) {
         idx_sym *s = sym_at(idx, gid);
-        if (s->kind == SYM_SECTION) continue;   /* markdown headings don't participate in call graph */
+        if (s->kind == SYM_SECTION || idx->files[s->file_id].lang == LANG_MANIFEST) continue;
         uint64_t h = fnv64_str(s->name);
         size_t slot = (size_t)(h & bmask);
         while (bmap[slot].name && (bmap[slot].h != h || strcmp(bmap[slot].name, s->name))) slot = (slot + 1) & bmask;
         if (!bmap[slot].name) { bmap[slot].name = s->name; bmap[slot].h = h; }
-        if (bmap[slot].n < 16) {
+        if (bmap[slot].n < 24) {
             if (bmap[slot].n == bmap[slot].cap) {
                 bmap[slot].cap = bmap[slot].cap ? bmap[slot].cap * 2 : 4;
                 bmap[slot].ids = xrealloc(bmap[slot].ids, sizeof(int) * (size_t)bmap[slot].cap);
@@ -1841,9 +2098,25 @@ static void idx_rebuild_derived(repo_index *idx) {
         }
     }
 
-    /* 2. Resolve file_uses into callers / callees / refs */
+    /* 2. Resolve file_uses into callers / callees / refs (import-aware & same-dir prioritized) */
+    unsigned char *imp_mask = xmalloc((size_t)(idx->n_files > 0 ? idx->n_files : 1));
     for (int fi = 0; fi < idx->n_files; fi++) {
         idx_file *f = &idx->files[fi];
+        if (f->lang == LANG_MANIFEST || f->lang == LANG_MD || f->n_uses == 0) continue;
+        bool has_imp_match = false;
+        memset(imp_mask, 0, (size_t)idx->n_files);
+        if (f->n_imports > 0) {
+            for (int tfi = 0; tfi < idx->n_files; tfi++) {
+                if (tfi == fi || !lang_compat(f->lang, idx->files[tfi].lang)) continue;
+                for (int im = 0; im < f->n_imports; im++) {
+                    if (import_matches_file(f, f->imports[im], &idx->files[tfi])) {
+                        imp_mask[tfi] = 1;
+                        has_imp_match = true;
+                        break;
+                    }
+                }
+            }
+        }
         for (int ui = 0; ui < f->n_uses; ui++) {
             const file_use *u = &f->uses[ui];
             uint64_t h = fnv64_str(u->ident);
@@ -1852,13 +2125,30 @@ static void idx_rebuild_derived(repo_index *idx) {
             if (!bmap[slot].name) continue;
 
             int caller_gid = (u->sym_local >= 0 && u->sym_local < f->n_syms) ? (f->sym_first + u->sym_local) : -1;
-            /* Prefer same-language definitions (including 1-line definitions) over prototypes; never link across unrelated languages */
+            /* Priority: (1) same file def -> (2) imported file def -> (3) same dir/pkg def -> (4) same lang def -> (5) fallback */
             int targets[4], nt = 0;
             for (int k = 0; k < bmap[slot].n && nt < 4; k++) {
                 int tid = bmap[slot].ids[k];
                 idx_sym *ts = sym_at(idx, tid);
                 const idx_file *tf = &idx->files[ts->file_id];
                 if (ts->file_id == fi && !is_proto_decl(tf, ts)) targets[nt++] = tid;
+            }
+            if (nt == 0 && has_imp_match) {
+                for (int k = 0; k < bmap[slot].n && nt < 4; k++) {
+                    int tid = bmap[slot].ids[k];
+                    idx_sym *ts = sym_at(idx, tid);
+                    const idx_file *tf = &idx->files[ts->file_id];
+                    if (imp_mask[ts->file_id] && !is_proto_decl(tf, ts)) targets[nt++] = tid;
+                }
+            }
+            if (nt == 0) {
+                for (int k = 0; k < bmap[slot].n && nt < 4; k++) {
+                    int tid = bmap[slot].ids[k];
+                    idx_sym *ts = sym_at(idx, tid);
+                    const idx_file *tf = &idx->files[ts->file_id];
+                    if (lang_compat(f->lang, tf->lang) && same_dir(f->rel, tf->rel) && !is_proto_decl(tf, ts))
+                        targets[nt++] = tid;
+                }
             }
             if (nt == 0) {
                 for (int k = 0; k < bmap[slot].n && nt < 4; k++) {
@@ -1903,6 +2193,7 @@ static void idx_rebuild_derived(repo_index *idx) {
             }
         }
     }
+    free(imp_mask);
     for (int i = 0; i < bcap; i++) free(bmap[i].ids);
     free(bmap);
 
@@ -2060,12 +2351,15 @@ static void cache_save(const repo_index *idx) {
     sb_free(&b);
 }
 
+static void file_map_rebuild(repo_index *idx);
+
 static void files_free_all(repo_index *idx) {
     for (int i = 0; i < idx->n_files; i++) {
         file_clear_content(&idx->files[i]);
         free(idx->files[i].rel);
     }
     free(idx->files); idx->files = NULL; idx->n_files = idx->cap_files = 0;
+    free(idx->file_map); idx->file_map = NULL; idx->file_map_cap = 0;
 }
 
 static bool cache_load(repo_index *idx) {
@@ -2132,6 +2426,7 @@ static bool cache_load(repo_index *idx) {
     }
     free(d);
     if (!ok) { files_free_all(idx); return false; }
+    file_map_rebuild(idx);
     return true;
 }
 
@@ -2145,7 +2440,47 @@ static bool skip_dir_name(const char *name) {
     return false;
 }
 
+static void file_map_rebuild(repo_index *idx) {
+    free(idx->file_map);
+    idx->file_map = NULL;
+    idx->file_map_cap = 0;
+    if (idx->n_files <= 0) return;
+    int cap = 64;
+    while (cap < idx->n_files * 2) cap *= 2;
+    idx->file_map = calloc((size_t)cap, sizeof(int));
+    if (!idx->file_map) { fprintf(stderr, "codeindex: out of memory\n"); abort(); }
+    idx->file_map_cap = cap;
+    size_t mask = (size_t)(cap - 1);
+    for (int i = 0; i < idx->n_files; i++) {
+        size_t slot = (size_t)(fnv64_str(idx->files[i].rel) & mask);
+        while (idx->file_map[slot]) slot = (slot + 1) & mask;
+        idx->file_map[slot] = i + 1;
+    }
+}
+
+static void file_map_insert(repo_index *idx, int fi) {
+    if (idx->n_files * 10 >= idx->file_map_cap * 6) {
+        file_map_rebuild(idx);
+        return;
+    }
+    size_t mask = (size_t)(idx->file_map_cap - 1);
+    size_t slot = (size_t)(fnv64_str(idx->files[fi].rel) & mask);
+    while (idx->file_map[slot]) slot = (slot + 1) & mask;
+    idx->file_map[slot] = fi + 1;
+}
+
 static int file_find(const repo_index *idx, const char *rel) {
+    if (!idx || !rel) return -1;
+    if (idx->file_map && idx->file_map_cap > 0) {
+        size_t mask = (size_t)(idx->file_map_cap - 1);
+        size_t slot = (size_t)(fnv64_str(rel) & mask);
+        while (idx->file_map[slot]) {
+            int fi = idx->file_map[slot] - 1;
+            if (!strcmp(idx->files[fi].rel, rel)) return fi;
+            slot = (slot + 1) & mask;
+        }
+        return -1;
+    }
     for (int i = 0; i < idx->n_files; i++) if (!strcmp(idx->files[i].rel, rel)) return i;
     return -1;
 }
@@ -2231,6 +2566,7 @@ int repo_index_refresh(repo_index *idx, bool force) {
                 memset(&idx->files[fi], 0, sizeof(idx_file));
                 idx->files[fi].rel = sb_detach(&rel);
                 idx->files[fi].seen = true;
+                file_map_insert(idx, fi);
             }
 
             idx_file *f = &idx->files[fi];
@@ -2277,6 +2613,7 @@ int repo_index_refresh(repo_index *idx, bool force) {
 
     if (rescanned > 0 || removed > 0 || !idx->derived_valid) {
         if (idx->n_files > 1) qsort(idx->files, (size_t)idx->n_files, sizeof(idx_file), cmp_file_rel);
+        file_map_rebuild(idx);
         idx_rebuild_derived(idx);
         if (rescanned > 0 || removed > 0) cache_save(idx);
     }
@@ -2728,9 +3065,10 @@ char *repo_index_map(repo_index *idx, const char *subpath, size_t byte_budget) {
     for (int fi = 0; fi < idx->n_files; fi++) {
         if (!path_under_prefix(idx->files[fi].rel, pref)) continue;
         float r = idx->files[fi].rank;
-        if (!*pref) {   /* root repo map: prioritize production source over tests and markdown docs */
+        if (!*pref) {   /* root repo map: prioritize production source over tests, markdown docs, and manifests */
             if (is_test_path(idx->files[fi].rel)) r *= 0.15f;
             else if (idx->files[fi].lang == LANG_MD) r *= 0.10f;
+            else if (idx->files[fi].lang == LANG_MANIFEST) r *= 0.20f;
         }
         rf[nf++] = (ranked_item){ fi, r };
         total_syms += idx->files[fi].n_syms;
@@ -2910,6 +3248,10 @@ static void search_to_sb(repo_index *idx, const char *query, const char *kind_st
 
     bool want_tests = (*pref && is_test_path(pref)) || strcasestr(query, "test") || strcasestr(query, "fake") || strcasestr(query, "mock");
     bool want_docs  = (want_kind == SYM_SECTION) || strcasestr(query, "doc") || strcasestr(query, "readme") || strcasestr(query, "guide");
+    bool want_manifest = strcasestr(query, "build") || strcasestr(query, "dep") || strcasestr(query, "package") ||
+                         strcasestr(query, "version") || strcasestr(query, "script") || strcasestr(query, "cargo") ||
+                         strcasestr(query, "cmake") || strcasestr(query, "require") || strcasestr(query, "crate") ||
+                         strcasestr(query, "manifest") || strcasestr(query, "target") || strcasestr(query, "install");
 
     ranked_item *hits = xmalloc(sizeof(ranked_item) * (size_t)idx->n_globs);
     int nh = 0;
@@ -2926,6 +3268,7 @@ static void search_to_sb(repo_index *idx, const char *query, const char *kind_st
         else sc *= 0.45f;                                  /* demote forward declarations below definitions */
         if (!want_tests && is_test_path(rel)) sc *= 0.30f;
         if (!want_docs && s->kind == SYM_SECTION && sf->lang == LANG_MD) sc *= 0.30f;
+        if (sf->lang == LANG_MANIFEST) sc *= want_manifest ? 1.25f : 0.35f;
         sc += 0.05f * log1pf(s->rank);
         hits[nh++] = (ranked_item){ gid, sc };
     }

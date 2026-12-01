@@ -99,13 +99,13 @@ libcodeindex.a: $(CI_OBJ)
 	$(AR) rcs $@ $(CI_OBJ)
 
 codeindex: $(CI_CLIOBJ) libcodeindex.a
-	$(CC) $(CFLAGS) -o $@ $(CI_CLIOBJ) libcodeindex.a $(BREW_LDFLAGS) -lcjson -lm
+	$(CC) $(CFLAGS) -o $@ $(CI_CLIOBJ) libcodeindex.a $(BREW_LDFLAGS) -lcjson -lcurl -lm
 
 $(CI_OBJ): $(CI_DIR)/codeindex.c $(CI_HDR) $(SAN_STAMP)
 	$(CC) $(CFLAGS) -I$(CI_DIR) -c -o $@ $<
 
 $(CI_CLIOBJ): $(CI_DIR)/codeindex_cli.c $(CI_HDR) $(SAN_STAMP)
-	$(CC) $(BREW_CPPFLAGS) $(CFLAGS) -I$(CI_DIR) -c -o $@ $<
+	$(CC) $(BREW_CPPFLAGS) $(CFLAGS) -DWITH_CURL -I$(CI_DIR) -c -o $@ $<
 
 src/repo_index.o: $(CI_HDR)
 

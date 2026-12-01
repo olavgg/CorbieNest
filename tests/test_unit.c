@@ -4023,6 +4023,62 @@ static void test_codeindex_lib(void) {
     rmdir(cdir);
     unlink(p);
     rmdir(dir);
+
+    /* Tier 2: import-aware call-graph disambiguation + manifest indexing */
+    char tpl2[] = "/tmp/cilib2_XXXXXX";
+    char *d2 = mkdtemp(tpl2);
+    CHECK(d2 != NULL);
+    if (!d2) return;
+    char pa[512], pb[512], suba[512], subb[512], papp[512], pcargo[512], ppkg[512], pgo[512], pcmake[512], cdir2[512];
+    snprintf(cdir2, sizeof cdir2, "%s/.cache", d2);
+    snprintf(suba, sizeof suba, "%s/pkg_a", d2); mkdir_p(suba);
+    snprintf(subb, sizeof subb, "%s/pkg_b", d2); mkdir_p(subb);
+    snprintf(pa, sizeof pa, "%s/pkg_a/store.ts", d2);
+    snprintf(pb, sizeof pb, "%s/pkg_b/store.ts", d2);
+    snprintf(papp, sizeof papp, "%s/app.ts", d2);
+    snprintf(pcargo, sizeof pcargo, "%s/Cargo.toml", d2);
+    snprintf(ppkg, sizeof ppkg, "%s/package.json", d2);
+    snprintf(pgo, sizeof pgo, "%s/go.mod", d2);
+    snprintf(pcmake, sizeof pcmake, "%s/CMakeLists.txt", d2);
+
+    const char *st_src = "export function flush() {\n  return 1;\n}\n";
+    const char *app_src = "import { flush } from './pkg_b/store';\nexport function runApp() {\n  return flush();\n}\n";
+    const char *cargo_src = "[package]\nname = \"tsdb\"\nversion = \"0.2.0\"\n[dependencies]\nserde = \"1.0.210\"\ntokio = { version = \"1.40\" }\n";
+    const char *pkg_src = "{\n  \"name\": \"web\",\n  \"version\": \"1.0.0\",\n  \"scripts\": {\n    \"build\": \"tsc\"\n  },\n  \"dependencies\": {\n    \"express\": \"^4.19.2\"\n  }\n}\n";
+    const char *go_src = "module example.com/tsdb\n\ngo 1.23\n\nrequire (\n\tgithub.com/klauspost/compress v1.17.9\n)\n";
+    const char *cmake_src = "project(tsdb)\nfind_package(ZLIB REQUIRED)\nadd_executable(tsdb_bin main.c)\n";
+
+    CHECK(write_whole_file(pa, st_src, strlen(st_src)) == 0);
+    CHECK(write_whole_file(pb, st_src, strlen(st_src)) == 0);
+    CHECK(write_whole_file(papp, app_src, strlen(app_src)) == 0);
+    CHECK(write_whole_file(pcargo, cargo_src, strlen(cargo_src)) == 0);
+    CHECK(write_whole_file(ppkg, pkg_src, strlen(pkg_src)) == 0);
+    CHECK(write_whole_file(pgo, go_src, strlen(go_src)) == 0);
+    CHECK(write_whole_file(pcmake, cmake_src, strlen(cmake_src)) == 0);
+
+    ci_options opts2 = { .cache_dir = cdir2 };
+    codeindex *ci2 = codeindex_open(d2, &opts2);
+    CHECK(ci2 != NULL);
+    /* Import-aware graph resolves flush() in app.ts to pkg_b/store.ts, NOT pkg_a/store.ts */
+    char *sb_b = codeindex_symbol(ci2, "flush", "pkg_b/store.ts", false, true);
+    char *sb_a = codeindex_symbol(ci2, "flush", "pkg_a/store.ts", false, true);
+    CHECK(sb_b && strstr(sb_b, "runApp (app.ts:3)"));
+    CHECK(sb_a && !strstr(sb_a, "runApp"));
+    free(sb_b); free(sb_a);
+
+    /* Manifest search & outline across Cargo.toml, package.json, go.mod, CMakeLists.txt */
+    char *ms = codeindex_search(ci2, "dependencies serde express", NULL, NULL, 10);
+    CHECK(ms && strstr(ms, "Cargo.toml") && strstr(ms, "serde") && strstr(ms, "package.json") && strstr(ms, "express"));
+    free(ms);
+    char *mo = codeindex_outline(ci2, "go.mod,CMakeLists.txt", 100);
+    CHECK(mo && strstr(mo, "klauspost/compress") && strstr(mo, "tsdb_bin"));
+    free(mo);
+
+    codeindex_free(ci2);
+    codeindex_clear_cache(d2, cdir2);
+    rmdir(cdir2);
+    unlink(pa); unlink(pb); unlink(papp); unlink(pcargo); unlink(ppkg); unlink(pgo); unlink(pcmake);
+    rmdir(suba); rmdir(subb); rmdir(d2);
 }
 
 int main(void) {

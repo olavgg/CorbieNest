@@ -7,12 +7,12 @@ Any coding agent — **Claude Code**, **Antigravity**, **pi**, Cursor, Codex, Op
 ## What it does
 
 - **Zero external dependencies in the core library** (`lib/codeindex/codeindex.c` + `lib/codeindex/codeindex.h`): plain C11 + POSIX + `-lm`.
-- **Language-aware structural scanners**: strips comments/strings and extracts symbols, line spans, signatures, doc comments, and imports for C/C++, Python, JavaScript/TypeScript, Rust, Go, Java/C#/Kotlin/Swift, Shell, Makefile, and Markdown.
-- **Cross-file call/reference graph & PageRank centrality**: builds same-language caller/callee edges (exact call-site line numbers, callable-only callees, test files folded separately) and ranks files/symbols by centrality.
-- **Identifier-split BM25 search**: splits `camelCase` and `snake_case`, demotes tests/docs/forward declarations unless asked for, and auto-inlines exact line-numbered source for short top hits (`<= 10` lines).
-- **Batched symbol inspection**: fetch up to **10** comma-separated symbols in a single call with exact line-numbered bodies, exact call-site lines for callers, and same-language callees.
-- **Incremental atomic local cache**: stores `<project-hash>.idx` locally (default `$XDG_CACHE_HOME/codeindex` or `~/.cache/codeindex`; Corbie Nest uses `~/.config/corbienest/index`), re-scanning only modified files on subsequent calls (~50–100 ms cold build on ~25k LOC, <5 ms warm).
-- **Pluggable hybrid embeddings (optional)**: supply a `ci_embed_fn` callback to fuse dense vectors with BM25 via Reciprocal Rank Fusion and persist content-hash-keyed `.emb` caches.
+- **Language-aware structural scanners**: strips comments/strings and extracts symbols, line spans, signatures, doc comments, and imports for C/C++, Python, JavaScript/TypeScript, Rust, Go, Java/C#/Kotlin/Swift, Shell, Makefile, Markdown, and build/dependency manifests (`package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod`, `CMakeLists.txt`, `requirements*.txt`).
+- **Import-aware cross-file call/reference graph & PageRank centrality**: resolves call targets by priority (same file → imported file → same directory/package → same language), tracks exact call-site line numbers with callable-only callees, folds test callers separately, and ranks files/symbols by centrality.
+- **Identifier-split BM25 search**: splits `camelCase` and `snake_case`, demotes tests/docs/manifests/forward declarations unless asked for, and auto-inlines exact line-numbered source for short top hits (`<= 8` lines).
+- **Batched symbol inspection & outlines**: fetch up to **10** comma-separated symbols in one `code_symbol` call (14 KB batch cap, optional `call_context` `±N`-line call-site snippets) or up to **6** comma-separated paths in one `code_outline` call.
+- **Incremental atomic local cache & O(1) file lookup**: stores `<project-hash>.idx` locally (default `$XDG_CACHE_HOME/codeindex` or `~/.cache/codeindex`; Corbie Nest uses `~/.config/corbienest/index`), re-scanning only modified files on subsequent calls (~50–100 ms cold build on ~25k LOC, <5 ms warm).
+- **Optional Phase 2 hybrid embeddings**: built into `codeindex` CLI & MCP (`--embed MODEL` or `CODEINDEX_EMBED` for Ollama `/api/embed` and OpenAI/Google `/embeddings`) and pluggable via `ci_embed_fn` in `libcodeindex.a`, fused with BM25 via Reciprocal Rank Fusion and cached in `<hash>.emb`.
 
 ---
 
@@ -153,9 +153,10 @@ In benchmarks, exposing index tools *without* brief guidance can cause models to
 codeindex [GLOBAL OPTIONS] <command> [args...]
 ```
 
-Global options (may appear before the command; `--root` and `--cache-dir` also work after `mcp`):
+Global options (may appear before the command; `--root`, `--cache-dir`, and `--embed` also work after `mcp`):
 - `-r, --root DIR` — workspace root (default `.`)
 - `--cache-dir DIR` — cache directory (default `$XDG_CACHE_HOME/codeindex` or `~/.cache/codeindex`)
+- `--embed MODEL` — enable Phase 2 hybrid BM25 + dense vector search (Ollama model like `nomic-embed-text`, `openai:text-embedding-3-small`, or `google:gemini-embedding-001`; can also be set via `CODEINDEX_EMBED` env var in MCP configs)
 
 Commands:
 - `codeindex map [SUBPATH] [--budget N]` — compact centrality-ranked repo map (default 2000 bytes)
@@ -164,8 +165,9 @@ Commands:
 - `codeindex symbol NAME[,NAME2...] [--file F] [--no-body] [--no-refs] [--call-context N]` — batch inspect up to 10 symbols (with optional `±N`-line call-site snippets)
 - `codeindex stats` — show indexed files, symbols, edges, terms, build time, and cache path/size
 - `codeindex refresh [--force]` — incrementally refresh (or force rebuild) the cache on disk
+- `codeindex embed-sync` — compute and persist `.emb` embeddings for `--embed MODEL`
 - `codeindex clear-cache` — remove cached `.idx` / `.emb` files for `--root`
-- `codeindex mcp` — run the JSON-RPC 2.0 MCP stdio server
+- `codeindex mcp [--allow-project-roots | --allow-any-root] [--embed MODEL]` — run the JSON-RPC 2.0 MCP stdio server
 
 ---
 
