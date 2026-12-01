@@ -91,9 +91,9 @@ GENERIC_TASKS = [
         "id": 1,
         "name": "performance-analysis",
         "prompt": (
-            "Perform a performance analysis of this repository. Identify the hottest execution paths and "
-            "the biggest potential bottlenecks (repeated I/O, quadratic loops, excessive allocations, blocking calls, "
-            "or contention) and suggest concrete optimizations. Cite exact files, symbols, and line numbers."
+            "Perform a concise performance analysis of this repository. Focus on the top 3-5 concrete "
+            "bottlenecks in the hottest execution paths (repeated I/O, quadratic loops, excessive allocations, "
+            "blocking calls, or contention) and suggest targeted optimizations. Cite exact files, symbols, and line numbers."
         ),
         "expect": [],
     },
@@ -101,8 +101,8 @@ GENERIC_TASKS = [
         "id": 2,
         "name": "build-analysis",
         "prompt": (
-            "Analyze the build, configuration, and packaging setup of this repository: build system, targets, "
-            "compiler/bundler flags, optional features, and any reproducibility or hygiene issues. "
+            "Concisely analyze the build, configuration, and packaging setup of this repository: build system, "
+            "key targets, compiler/bundler flags, optional features, and any reproducibility or hygiene issues. "
             "Cite exact build files and line numbers."
         ),
         "expect": [],
@@ -111,9 +111,9 @@ GENERIC_TASKS = [
         "id": 3,
         "name": "dependency-audit",
         "prompt": (
-            "Audit every external and vendored dependency in this repository based on repository files (no web search). "
-            "List where each dependency is declared or pinned, whether versions are locked or floating, and flag any "
-            "outdated, unpinned, duplicated, or risky dependencies with exact file:line citations."
+            "Concisely audit the external and vendored dependencies in this repository based on repository files "
+            "(no web search). List where each dependency is declared or pinned, whether versions are locked or "
+            "floating, and flag any outdated, unpinned, duplicated, or risky dependencies with exact file:line citations."
         ),
         "expect": [],
     },
@@ -121,9 +121,9 @@ GENERIC_TASKS = [
         "id": 4,
         "name": "test-coverage",
         "prompt": (
-            "Analyze the test suite and test coverage of this repository: how tests are organized and run, "
-            "which modules and behaviors are well tested, and where the biggest coverage gaps or untested "
-            "error paths are. Cite exact test and source files."
+            "Concisely analyze the test suite and test coverage of this repository: how tests are organized and run, "
+            "which modules are well tested, and the top 3-5 biggest coverage gaps or untested error paths. "
+            "Cite exact test and source files."
         ),
         "expect": [],
     },
@@ -131,7 +131,7 @@ GENERIC_TASKS = [
         "id": 5,
         "name": "architecture-flow",
         "prompt": (
-            "Trace the main entry point, core abstractions, and primary cross-module execution flow of this "
+            "Concisely trace the main entry point, core abstractions, and primary cross-module execution flow of this "
             "repository from startup to request/command completion. Cite exact files, symbols, and line numbers."
         ),
         "expect": [],
@@ -140,8 +140,8 @@ GENERIC_TASKS = [
         "id": 6,
         "name": "error-and-security",
         "prompt": (
-            "Audit error handling, input validation, and resource/security boundaries along the main execution paths "
-            "of this repository. Explain how failures and retries are handled and flag any gaps with exact file:line citations."
+            "Concisely audit error handling, input validation, and resource/security boundaries along the main "
+            "execution paths of this repository. Highlight the top 3-5 key guards or gaps with exact file:line citations."
         ),
         "expect": [],
     },
@@ -199,19 +199,14 @@ def prepare_workdir(repo_dir, strip_agents_md):
     return tmp, tmp
 
 
-def read_session_details(cfg_home, session_id):
-    """Extract cache_read/cache_write, tool-call histogram, and per-turn tool trace from the saved session JSON."""
-    if not session_id:
-        return 0, 0, {}, []
-    path = os.path.join(cfg_home, "corbienest", "sessions", f"{session_id}.json")
-    if not os.path.isfile(path):
-        return 0, 0, {}, []
+def _parse_session_file(path):
     try:
         data = json.load(open(path, encoding="utf-8"))
     except Exception:
-        return 0, 0, {}, []
+        return None
     cr = sum(int(u.get("cr", 0)) for u in (data.get("usage") or []))
     cw = sum(int(u.get("cw", 0)) for u in (data.get("usage") or []))
+    calls = sum(int(u.get("calls", 0)) for u in (data.get("usage") or []))
     if cr == 0:
         cr = int(data.get("cache_read", 0))
     tools = collections.Counter()
@@ -241,7 +236,39 @@ def read_session_details(cfg_home, session_id):
             turn_calls.append(f"{fn}({brief})" if brief else f"{fn}()")
         if turn_calls:
             trace.append(turn_calls)
-    return cr, cw, dict(tools), trace
+    return {
+        "cr": cr,
+        "cw": cw,
+        "prompt_tokens": int(data.get("prompt_tokens", 0)),
+        "eval_tokens": int(data.get("eval_tokens", 0)),
+        "model_calls": calls or len(trace),
+        "tool_calls": sum(tools.values()),
+        "tools": dict(tools),
+        "trace": trace,
+    }
+
+
+def read_session_details(cfg_home, session_id):
+    """Extract cache_read/cache_write, tool-call histogram, and per-turn tool trace from the saved session JSON."""
+    if not session_id:
+        return 0, 0, {}, []
+    path = os.path.join(cfg_home, "corbienest", "sessions", f"{session_id}.json")
+    info = _parse_session_file(path) if os.path.isfile(path) else None
+    if not info:
+        return 0, 0, {}, []
+    return info["cr"], info["cw"], info["tools"], info["trace"]
+
+
+def read_latest_session_partial(cfg_home):
+    """Read partial progress saved before a timeout from the isolated session directory."""
+    sdir = os.path.join(cfg_home, "corbienest", "sessions")
+    if not os.path.isdir(sdir):
+        return None
+    files = [os.path.join(sdir, f) for f in os.listdir(sdir) if f.endswith(".json")]
+    if not files:
+        return None
+    latest = max(files, key=os.path.getmtime)
+    return _parse_session_file(latest)
 
 
 def run_one(bin_path, workdir, model, effort, prompt, expect, extra_args, timeout_s):
@@ -269,12 +296,23 @@ def run_one(bin_path, workdir, model, effort, prompt, expect, extra_args, timeou
             p = subprocess.run(cmd, cwd=workdir, env=env, capture_output=True, text=True, timeout=timeout_s)
         except subprocess.TimeoutExpired:
             dt = time.monotonic() - t0
-            return {
+            partial = read_latest_session_partial(cfg)
+            msg = f"timed out after {timeout_s}s (increase with --timeout)"
+            res = {
                 "error": True,
                 "rc": 124,
-                "stderr": f"timed out after {timeout_s}s (increase with --timeout)",
+                "stderr": msg,
                 "duration_s": round(dt, 2),
             }
+            if partial:
+                res["stderr"] = (
+                    f"timed out after {timeout_s}s "
+                    f"(before timeout: prompt={partial['prompt_tokens']:,} calls={partial['model_calls']} "
+                    f"tools={partial['tool_calls']} [{fmt_tools(partial['tools'])}])"
+                )
+                res["partial"] = partial
+                res["trace"] = partial["trace"]
+            return res
         dt = time.monotonic() - t0
         out = p.stdout.strip()
         if p.returncode != 0 or not out:
@@ -424,13 +462,16 @@ def main():
         totals = {name: collections.Counter() for name, _ in arms}
 
         for t in tasks:
-            print(f"=== Task {t['id']}: {t['name']} ===")
+            print(f"=== Task {t['id']}: {t['name']} ===", flush=True)
             row = {"id": t["id"], "name": t["name"], "arms": {}}
             for arm_name, extra in arms:
                 r = run_one(bin_path, workdir, args.model, args.effort, t["prompt"], t["expect"], extra, args.timeout)
                 row["arms"][arm_name] = r
                 if r.get("error"):
-                    print(f"  {arm_name:<9} ERROR (rc={r.get('rc')}): {r.get('stderr', '')}")
+                    print(f"  {arm_name:<9} ERROR (rc={r.get('rc')}): {r.get('stderr', '')}", flush=True)
+                    if args.trace and r.get("trace"):
+                        for ti, tcalls in enumerate(r["trace"], 1):
+                            print(f"            T{ti}: {', '.join(tcalls)}", flush=True)
                     continue
                 for k in ("prompt_tokens", "eff_input_tokens", "eval_tokens", "total_tokens", "model_calls", "tool_calls", "hits", "expect_n"):
                     totals[arm_name][k] += r[k]
@@ -439,11 +480,12 @@ def main():
                 print(
                     f"  {arm_name:<9} prompt={r['prompt_tokens']:>7,} (eff={r['eff_input_tokens']:>6,}) "
                     f"out={r['eval_tokens']:>5,} calls={r['model_calls']:>2} tools={r['tool_calls']:>2} "
-                    f"acc={fmt_acc(r['hits'], r['expect_n']):>4} {r['duration_s']:>5.1f}s  [{fmt_tools(r['tools'])}]"
+                    f"acc={fmt_acc(r['hits'], r['expect_n']):>4} {r['duration_s']:>5.1f}s  [{fmt_tools(r['tools'])}]",
+                    flush=True,
                 )
                 if args.trace and r.get("trace"):
                     for ti, tcalls in enumerate(r["trace"], 1):
-                        print(f"            T{ti}: {', '.join(tcalls)}")
+                        print(f"            T{ti}: {', '.join(tcalls)}", flush=True)
             base = row["arms"].get("no-index", {})
             idxr = row["arms"].get("indexed", {})
             if not base.get("error") and not idxr.get("error"):
