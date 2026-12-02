@@ -6538,6 +6538,7 @@ static bool compact_conversation(bool resuming, const char *request) {
     if (!resuming) add_message("assistant", "Understood, I have the context from the summary. How should we continue?");
     sb_free(&b); free(ask); cJSON_Delete(reply);
     g_session.last_prompt_tokens = 0;   /* unknown until the next request; also stops auto-compact re-firing */
+    tools_read_cache_clear();
     g_stream_seen = cJSON_GetArraySize(g_messages);   /* the array is a new, shorter one: what follows is written, from here */
     printf(C_GREEN "✓ conversation compacted%s" C_RESET "\n", resuming ? " — continuing" : "");
     return true;

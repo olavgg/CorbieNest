@@ -2500,28 +2500,32 @@ char *ci_annotate_grep(const char *grep_out, size_t len, const char *single_file
         }
 
         bool is_single_file = (single_file_path != NULL && *single_file_path != '\0');
-        if (!is_single_file && run_len == 1) {
-            /* Single match in this file: keep compact 1-line format */
-            const idx_sym *encl = NULL;
-            if (ci >= 0 && cache[ci].ok) {
-                int best_span = 1 << 30;
-                for (int si = 0; si < cache[ci].f.n_syms; si++) {
-                    const idx_sym *s = &cache[ci].f.syms[si];
-                    if (lines[i].lineno >= s->line_start && lines[i].lineno <= s->line_end) {
-                        int span = s->line_end - s->line_start;
-                        if (span < best_span) { best_span = span; encl = s; }
+        if (!is_single_file && run_len <= 3) {
+            /* 1-3 matches in this file: keep explicit `path:line:` format on every line so models
+             * always see copyable `path:line` citations directly in grep output. */
+            for (int k = i; k < j; k++) {
+                if (out.len >= max_bytes) { truncated = true; break; }
+                const idx_sym *encl = NULL;
+                if (ci >= 0 && cache[ci].ok) {
+                    int best_span = 1 << 30;
+                    for (int si = 0; si < cache[ci].f.n_syms; si++) {
+                        const idx_sym *s = &cache[ci].f.syms[si];
+                        if (lines[k].lineno >= s->line_start && lines[k].lineno <= s->line_end) {
+                            int span = s->line_end - s->line_start;
+                            if (span < best_span) { best_span = span; encl = s; }
+                        }
                     }
                 }
+                sb_append(&out, dp, dl);
+                sb_printf(&out, ":%d:", lines[k].lineno);
+                if (encl) {
+                    sb_printf(&out, " [%s%s%s L%d-%d]: ",
+                              encl->parent ? encl->parent : "", encl->parent ? "." : "", encl->name,
+                              encl->line_start, encl->line_end);
+                }
+                grep_append_capped(&out, lines[k].text_s, lines[k].text_l, LINE_TEXT_CAP, true);
+                sb_putc(&out, '\n');
             }
-            sb_append(&out, dp, dl);
-            sb_printf(&out, ":%d:", lines[i].lineno);
-            if (encl) {
-                sb_printf(&out, " [%s%s%s L%d-%d]: ",
-                          encl->parent ? encl->parent : "", encl->parent ? "." : "", encl->name,
-                          encl->line_start, encl->line_end);
-            }
-            grep_append_capped(&out, lines[i].text_s, lines[i].text_l, LINE_TEXT_CAP, true);
-            sb_putc(&out, '\n');
         } else {
             /* Multiple matches in this file (or single-file grep): emit header once + deduplicated symbol headers.
              * On broad multi-file greps (>100 lines total), cap any single runaway file (>20 matches) to its

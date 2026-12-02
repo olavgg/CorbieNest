@@ -770,6 +770,7 @@ void   tools_todos_set(cJSON *list);   /* replaces it (takes the list); NULL cle
 void   tools_todo_render(sbuf *out);   /* the list as text: a header with the count, then a line a task */
 tool_status tools_execute(const char *name, cJSON *args, sbuf *out);
 void tools_reset_permissions(void);       /* forget the "always this session" answers */
+void tools_read_cache_clear(void);        /* forget deduplicated read_file entries (e.g. on compaction) */
 bool tools_exit_asked(void);              /* the model called the exit tool: end the program after this turn */
 void tools_exit_clear(void);
 /* Persistent per-project permission rules (kept in the config directory, one per line:

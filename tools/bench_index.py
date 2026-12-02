@@ -681,7 +681,7 @@ _CITE_EXTS = (
 )
 _RE_PATH_LINE = re.compile(
     rf"(?<![A-Za-z0-9_.-])(?P<path>/?(?:[A-Za-z0-9_.-]+/)*(?:[A-Za-z0-9_.-]+\.(?:{_CITE_EXTS})|Makefile|GNUmakefile|CMakeLists\.txt|Dockerfile|meson\.build))"
-    rf"(?:(?::|#)[Ll]?(?P<line>\d+)(?:-\s*[Ll]?(?P<end>\d+))?|\s+\(?(?:line|L)\s*(?P<line2>\d+)\)?)"
+    rf"(?:(?::|#)[Ll]?(?P<line>\d+)(?:-\s*[Ll]?(?P<end>\d+))?|\s+\(?(?:lines?|L)\s*(?P<line2>\d+)(?:[-–]\s*[Ll]?\d+)?\)?)"
 )
 _RE_FILE_MENTION = re.compile(
     rf"(?<![A-Za-z0-9_.-])(?P<path>/?(?:[A-Za-z0-9_.-]+/)+(?:[A-Za-z0-9_.-]+\.(?:{_CITE_EXTS})|Makefile|CMakeLists\.txt|meson\.build))"

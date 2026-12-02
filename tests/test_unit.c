@@ -4287,12 +4287,21 @@ static void test_codeindex_lib(void) {
     CHECK(fo && nsym_j >= 4 && strstr(fo, "Builder.public Engine build()") && strstr(fo, "Engine.public void flushAll()"));
     free(fo);
 
-    char graw[2048];
-    snprintf(graw, sizeof graw, "%s:20:        clampVal(42);\n%s:21:        clampVal(99);\n%s:1:package com.acme.core;\n", pf[8], pf[8], pf[8]);
+    /* 1-3 matches keep inline path:line: format; >=4 matches group under one header with deduplicated symbols */
+    char graw[3072];
+    snprintf(graw, sizeof graw, "%s:20:        clampVal(42);\n%s:1:package com.acme.core;\n", pf[8], pf[8]);
     char *gann = ci_annotate_grep(graw, strlen(graw), NULL, 8192);
+    CHECK(gann && strstr(gann, ":20: [Engine.flushAll L") && strstr(gann, "clampVal(42);") &&
+          strstr(gann, ":1:package com.acme.core;"));
+    free(gann);
+
+    snprintf(graw, sizeof graw,
+             "%s:20:        clampVal(42);\n%s:21:        clampVal(99);\n%s:22:        clampVal(7);\n%s:1:package com.acme.core;\n",
+             pf[8], pf[8], pf[8], pf[8]);
+    gann = ci_annotate_grep(graw, strlen(graw), NULL, 8192);
     CHECK(gann && strstr(gann, "[Engine.flushAll L") && strstr(gann, "clampVal(42);") &&
           strstr(gann, "clampVal(99);") && strstr(gann, "1: package com.acme.core;"));
-    /* Deduplicated symbol header: [Engine.flushAll L appears only once even for 2 matches in flushAll */
+    /* Deduplicated symbol header: [Engine.flushAll L appears only once even for 3 matches in flushAll */
     const char *first_hdr = gann ? strstr(gann, "[Engine.flushAll L") : NULL;
     CHECK(first_hdr && !strstr(first_hdr + 1, "[Engine.flushAll L"));
     free(gann);
@@ -4392,6 +4401,22 @@ static void test_codeindex_lib(void) {
     CHECK(tools_execute("read_file", rargs, &rout) == TOOL_OK);
     CHECK(strstr(rout.data, "[outline of") && strstr(rout.data, "helper_fn_89"));
     sb_free(&rout);
+    /* Session deduplication: identical unchanged >=2 KB outline returns compact stub until cache cleared */
+    sb_init(&rout);
+    CHECK(tools_execute("read_file", rargs, &rout) == TOOL_OK);
+    CHECK(strstr(rout.data, "[already read earlier in this session and unchanged"));
+    sb_free(&rout);
+    tools_read_cache_clear();
+    /* Offset without limit on a >320L remaining range defaults to a 250-line window (not 2000L) */
+    cJSON_AddNumberToObject(rargs, "offset", 100);
+    sb_init(&rout);
+    CHECK(tools_execute("read_file", rargs, &rout) == TOOL_OK);
+    CHECK(strstr(rout.data, "[showing lines 100-349;") && strstr(rout.data, "offset=350"));
+    sb_free(&rout);
+    cJSON_Delete(rargs);
+
+    rargs = cJSON_CreateObject();
+    cJSON_AddStringToObject(rargs, "path", bigp);
     cJSON_AddNumberToObject(rargs, "offset", 1);
     cJSON_AddNumberToObject(rargs, "limit", 12);
     sb_init(&rout);
@@ -4406,6 +4431,17 @@ static void test_codeindex_lib(void) {
     sbuf gout; sb_init(&gout);
     CHECK(tools_execute("grep", gargs, &gout) == TOOL_OK);
     CHECK(strstr(gout.data, "[helper_fn_89 L"));
+    sb_free(&gout);
+    cJSON_Delete(gargs);
+
+    /* Real git-repo directory grep (exercises git grep --untracked + :(exclude) pathspecs) */
+    gargs = cJSON_CreateObject();
+    cJSON_AddStringToObject(gargs, "pattern", "tools_read_cache_clear");
+    cJSON_AddStringToObject(gargs, "path", "src");
+    cJSON_AddStringToObject(gargs, "include", "*.c");
+    sb_init(&gout);
+    CHECK(tools_execute("grep", gargs, &gout) == TOOL_OK);
+    CHECK(strstr(gout.data, "src/tools.c:") && strstr(gout.data, "tools_read_cache_clear"));
     sb_free(&gout);
     cJSON_Delete(gargs);
     g_cfg.index = prev_idx;
