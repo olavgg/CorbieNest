@@ -822,7 +822,7 @@ static tool_status t_read_file(cJSON *args, sbuf *out) {
         if (len > 0 && d[len - 1] != '\n') total_lines++;
         if (total_lines > 800) {
             int nsyms = 0;
-            char *outline = idx_file_outline(path, d, len, 150, &nsyms);
+            char *outline = idx_file_outline(path, d, len, 400, &nsyms);
             if (outline) {
                 int ln = 0;
                 const char *s = d, *end = d + len;
@@ -976,7 +976,7 @@ static bool ld_is_ignored_dir(const char *name) {
     static const char *const IGN[] = {
         ".git", "node_modules", "build", "target", "dist", ".gradle", ".idea",
         ".venv", "venv", "__pycache__", ".next", ".cache", ".mvn", ".tox",
-        ".mypy_cache", ".pytest_cache", "coverage", ".corbienest", NULL
+        ".mypy_cache", ".pytest_cache", "coverage", ".corbienest", ".claude", ".worktrees", NULL
     };
     for (int i = 0; IGN[i]; i++) if (!strcmp(name, IGN[i])) return true;
     return false;
@@ -1583,7 +1583,7 @@ static tool_status t_grep(cJSON *args, sbuf *out) {
     sbuf cmd; sb_init(&cmd);
     sb_puts(&cmd, "grep -rnIE --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=.venv --exclude-dir=__pycache__ ");
     if (g_cfg.index)
-        sb_puts(&cmd, "--exclude-dir=build --exclude-dir=target --exclude-dir=dist --exclude-dir=.gradle --exclude-dir=.idea --exclude-dir=.next --exclude-dir=.cache ");
+        sb_puts(&cmd, "--exclude-dir=build --exclude-dir=target --exclude-dir=dist --exclude-dir=.gradle --exclude-dir=.idea --exclude-dir=.next --exclude-dir=.cache --exclude-dir=.claude --exclude-dir=.corbienest --exclude-dir=.worktrees ");
     if (inc && *inc) { sb_puts(&cmd, "--include="); sh_quote(&cmd, inc); sb_putc(&cmd, ' '); }
     sb_puts(&cmd, "-e "); sh_quote(&cmd, pat); sb_puts(&cmd, " -- ");
     char *p = tool_path(path); sh_quote(&cmd, p);

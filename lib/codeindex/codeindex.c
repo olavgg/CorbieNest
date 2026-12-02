@@ -2317,15 +2317,23 @@ char *ci_file_outline(const char *rel_path, const char *src, size_t len, int max
         free(f.rel);
         return NULL;
     }
-    if (max_syms <= 0) max_syms = 150;
+    if (max_syms <= 0) max_syms = 400;
     sbuf out; sb_init(&out);
     int shown = 0;
-    const size_t max_bytes = 6 * 1024;
+    const size_t max_bytes = 14 * 1024;
     for (int i = 0; i < f.n_syms && shown < max_syms && out.len < max_bytes; i++) {
         const idx_sym *s = &f.syms[i];
-        sb_printf(&out, "  %-7s L%-5d-%-5d %s%s%s\n",
-                  sym_kind_name(s->kind), s->line_start, s->line_end,
-                  s->parent ? s->parent : "", s->parent ? "." : "", s->sig);
+        const char *sig = s->sig ? s->sig : s->name;
+        size_t slen = strlen(sig);
+        if (slen > 88) {
+            sb_printf(&out, "  %-7s L%-5d-%-5d %s%s%.85s...\n",
+                      sym_kind_name(s->kind), s->line_start, s->line_end,
+                      s->parent ? s->parent : "", s->parent ? "." : "", sig);
+        } else {
+            sb_printf(&out, "  %-7s L%-5d-%-5d %s%s%s\n",
+                      sym_kind_name(s->kind), s->line_start, s->line_end,
+                      s->parent ? s->parent : "", s->parent ? "." : "", sig);
+        }
         shown++;
     }
     if (f.n_syms > shown)
@@ -3291,7 +3299,8 @@ static bool cache_load(repo_index *idx) {
 static bool skip_dir_name(const char *name) {
     static const char *SKIP[] = {
         ".", "..", ".git", ".hg", ".svn", ".gradle", ".idea", "node_modules", ".venv", "venv", "__pycache__",
-        "build", "dist", "target", "vendor", ".next", ".cache", "out", ".tox", ".mypy_cache", ".pytest_cache"
+        "build", "dist", "target", "vendor", ".next", ".cache", "out", ".tox", ".mypy_cache", ".pytest_cache",
+        ".claude", ".corbienest", ".worktrees"
     };
     for (size_t i = 0; i < sizeof SKIP / sizeof *SKIP; i++) if (!strcmp(name, SKIP[i])) return true;
     return false;

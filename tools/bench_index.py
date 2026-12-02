@@ -687,7 +687,10 @@ _RE_FILE_MENTION = re.compile(
     rf"(?<![A-Za-z0-9_.-])(?P<path>/?(?:[A-Za-z0-9_.-]+/)+(?:[A-Za-z0-9_.-]+\.(?:{_CITE_EXTS})|Makefile|CMakeLists\.txt|meson\.build))"
 )
 _RE_BACKTICK_IDENT = re.compile(r"`([A-Za-z_][A-Za-z0-9_]{3,63})(?:\(\))?`")
-_SKIP_WALK_DIRS = {".git", ".hg", ".svn", ".gradle", ".idea", "node_modules", ".venv", "venv", "__pycache__", "build", "target", "dist"}
+_SKIP_WALK_DIRS = {
+    ".git", ".hg", ".svn", ".gradle", ".idea", "node_modules", ".venv", "venv",
+    "__pycache__", "build", "target", "dist", ".claude", ".corbienest", ".worktrees",
+}
 
 
 def build_repo_file_index(repo_dir):
@@ -705,7 +708,12 @@ def build_repo_file_index(repo_dir):
     return {"root": abs_root, "rels": rel_set, "by_base": by_base, "lines": {}}
 
 
-def _resolve_repo_rel(ridx, raw_path):
+def _is_vendored_copy(rel):
+    parts = rel.split("/")
+    return any(p in ("vendor", "csrc", "third_party", "thirdparty") for p in parts[:-1])
+
+
+def _resolve_repo_rel(ridx, raw_path, known_rels=None):
     p = raw_path.strip().strip("`'\"()[]")
     if p.startswith("./"):
         p = p[2:]
@@ -728,6 +736,16 @@ def _resolve_repo_rel(ridx, raw_path):
     suffix_hits = [c for c in cands if c.endswith("/" + p) or c == p or p.endswith("/" + c)]
     if len(suffix_hits) == 1:
         return suffix_hits[0]
+    # If bare basename (no '/') matches a full path already explicitly cited in the same answer, use it
+    if "/" not in p and known_rels:
+        khits = [c for c in cands if c in known_rels]
+        if len(khits) == 1:
+            return khits[0]
+    # Otherwise, if exactly one candidate is non-vendored (e.g. src/volumes.c vs client/rust-sys/csrc/src/volumes.c)
+    if "/" not in p and cands:
+        primary = [c for c in cands if not _is_vendored_copy(c)]
+        if len(primary) == 1:
+            return primary[0]
     return None
 
 
@@ -760,6 +778,21 @@ def verify_citations(ridx, answer_text):
     files_cited = set()
     files_verified = set()
 
+    # Pre-collect explicitly qualified paths in the answer so bare basenames (e.g. `volumes.c:4723`
+    # after mentioning `src/volumes.c`) disambiguate cleanly against vendored mirrors.
+    known_rels = set()
+    for ans_line in answer_text.splitlines():
+        cl = re.sub(r"https?://\S+", "", ans_line).replace("file://", "")
+        for fm in _RE_FILE_MENTION.finditer(cl):
+            r = _resolve_repo_rel(ridx, fm.group("path"))
+            if r:
+                known_rels.add(r)
+        for pm in _RE_PATH_LINE.finditer(cl):
+            if "/" in pm.group("path"):
+                r = _resolve_repo_rel(ridx, pm.group("path"))
+                if r:
+                    known_rels.add(r)
+
     for ans_line in answer_text.splitlines():
         clean_line = re.sub(r"https?://\S+", "", ans_line).replace("file://", "")
         for m in _RE_PATH_LINE.finditer(clean_line):
@@ -771,7 +804,7 @@ def verify_citations(ridx, answer_text):
             seen_cites.add(key)
             total_cites += 1
             files_cited.add(raw_p)
-            rel = _resolve_repo_rel(ridx, raw_p)
+            rel = _resolve_repo_rel(ridx, raw_p, known_rels)
             if not rel:
                 bad.append(f"{raw_p}:{ln} (missing file)")
                 continue
