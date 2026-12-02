@@ -3866,13 +3866,13 @@ static void test_repo_index(void) {
         repo_index_stats(idx, &st);
         CHECK(st.files == 2 && st.symbols == 3);
 
-        /* End-to-end tool dispatch (code_outline, code_search, code_symbol) and tools_definitions toggle */
+        /* Zero extra code_* schemas in tools_definitions() (index upgrades read_file & grep in place) */
         bool idx_was = g_cfg.index;
         g_cfg.index = true;
         tools_index_set(idx);
         cJSON *defs = tools_definitions();
         char *dtxt = cJSON_PrintUnformatted(defs);
-        CHECK(strstr(dtxt, "\"code_outline\"") && strstr(dtxt, "\"code_search\"") && strstr(dtxt, "\"code_symbol\""));
+        CHECK(!strstr(dtxt, "\"code_outline\"") && !strstr(dtxt, "\"code_search\"") && !strstr(dtxt, "\"code_symbol\""));
         free(dtxt); cJSON_Delete(defs);
 
         cJSON *args = cJSON_CreateObject(); cJSON_AddStringToObject(args, "query", "guard thinking");
@@ -4280,6 +4280,65 @@ static void test_codeindex_lib(void) {
           strstr(to3, "Production files with test references") && strstr(to3, "Engine.java") &&
           strstr(to3, "Production files without detected test references") && strstr(to3, "Handlers.java"));
     free(to3);
+
+    /* Fast single-file ci_file_outline & ci_annotate_grep + zero-extra-tool smart read_file/grep */
+    int nsym_j = 0;
+    char *fo = ci_file_outline("Engine.java", j_engine, strlen(j_engine), 50, &nsym_j);
+    CHECK(fo && nsym_j >= 4 && strstr(fo, "Builder.public Engine build()") && strstr(fo, "Engine.public void flushAll()"));
+    free(fo);
+
+    char graw[2048];
+    snprintf(graw, sizeof graw, "%s:20:        clampVal(42);\n%s:1:package com.acme.core;\n", pf[8], pf[8]);
+    char *gann = ci_annotate_grep(graw, strlen(graw), NULL, 8192);
+    CHECK(gann && strstr(gann, "[Engine.flushAll L") && strstr(gann, "clampVal(42);") && strstr(gann, ":1:package com.acme.core;"));
+    free(gann);
+
+    /* Smart read_file (>250L code file) & zero extra code_* schemas in tools_definitions() */
+    char bigp[512];
+    snprintf(bigp, sizeof bigp, "%s/csrc/big.c", d3);
+    sbuf big; sb_init(&big);
+    sb_puts(&big, "/* header */\n");
+    for (int fni = 0; fni < 35; fni++) {
+        sb_printf(&big, "int helper_fn_%d(int x) {\n", fni);
+        for (int k = 0; k < 7; k++) sb_printf(&big, "    x += %d;\n", k);
+        sb_puts(&big, "    return x;\n}\n");
+    }
+    CHECK(write_whole_file(bigp, big.data, big.len) == 0);
+    sb_free(&big);
+
+    bool prev_idx = g_cfg.index;
+    g_cfg.index = true;
+    cJSON *tdefs = tools_definitions();
+    char *tdefs_s = cJSON_PrintUnformatted(tdefs);
+    CHECK(tdefs_s && strstr(tdefs_s, "\"read_file\"") && strstr(tdefs_s, "\"grep\"") &&
+          !strstr(tdefs_s, "\"code_outline\"") && !strstr(tdefs_s, "\"code_search\"") && !strstr(tdefs_s, "\"code_symbol\""));
+    free(tdefs_s);
+    cJSON_Delete(tdefs);
+
+    cJSON *rargs = cJSON_CreateObject();
+    cJSON_AddStringToObject(rargs, "path", bigp);
+    sbuf rout; sb_init(&rout);
+    CHECK(tools_execute("read_file", rargs, &rout) == TOOL_OK);
+    CHECK(strstr(rout.data, "[outline of") && strstr(rout.data, "helper_fn_34"));
+    sb_free(&rout);
+    cJSON_AddNumberToObject(rargs, "offset", 1);
+    cJSON_AddNumberToObject(rargs, "limit", 12);
+    sb_init(&rout);
+    CHECK(tools_execute("read_file", rargs, &rout) == TOOL_OK);
+    CHECK(!strstr(rout.data, "[outline of") && strstr(rout.data, "helper_fn_0"));
+    sb_free(&rout);
+    cJSON_Delete(rargs);
+
+    cJSON *gargs = cJSON_CreateObject();
+    cJSON_AddStringToObject(gargs, "pattern", "x \\+= 5");
+    cJSON_AddStringToObject(gargs, "path", bigp);
+    sbuf gout; sb_init(&gout);
+    CHECK(tools_execute("grep", gargs, &gout) == TOOL_OK);
+    CHECK(strstr(gout.data, "[helper_fn_0 L") && strstr(gout.data, "[helper_fn_34 L"));
+    sb_free(&gout);
+    cJSON_Delete(gargs);
+    g_cfg.index = prev_idx;
+    unlink(bigp);
 
     codeindex_free(ci3);
     codeindex_clear_cache(d3, cdir3);

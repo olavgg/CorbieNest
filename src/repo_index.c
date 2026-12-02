@@ -133,6 +133,14 @@ int idx_scan_summary(const char *rel_path, const char *src, size_t len, sbuf *ou
     return count;
 }
 
+char *idx_file_outline(const char *rel_path, const char *src, size_t len, int max_syms, int *sym_count_out) {
+    return ci_file_outline(rel_path, src, len, max_syms, sym_count_out);
+}
+
+char *idx_annotate_grep(const char *grep_out, size_t len, const char *single_file_path, size_t max_bytes) {
+    return ci_annotate_grep(grep_out, len, single_file_path, max_bytes);
+}
+
 int idx_rrf_merge(const int *bm25_ids, int n_bm25, const int *vec_ids, int n_vec, int k_rrf, int *out_ids, float *out_scores, int max_out) {
     return ci_rrf_merge(bm25_ids, n_bm25, vec_ids, n_vec, k_rrf, out_ids, out_scores, max_out);
 }

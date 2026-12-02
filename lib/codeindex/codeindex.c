@@ -2250,6 +2250,32 @@ static void extract_file_terms_and_uses(idx_file *f, const char *src, const char
     free(line_sym);
 }
 
+static void scan_file_syms_only(idx_file *f, const char *src, size_t len) {
+    file_clear_content(f);
+    f->lang = detect_lang(f->rel);
+    line_tab lt;
+    line_tab_build(&lt, src, len);
+    f->lines = lt.n_lines;
+    if (f->lang == LANG_OTHER) { free(lt.off); return; }
+
+    char *clean = strip_code(src, len, f->lang);
+    switch (f->lang) {
+        case LANG_C:        scan_c(f, src, clean, len, &lt); break;
+        case LANG_PY:       scan_py(f, src, clean, len, &lt); break;
+        case LANG_JS:       scan_js(f, src, clean, len, &lt); break;
+        case LANG_RUST:     scan_rust(f, src, clean, len, &lt); break;
+        case LANG_GO:       scan_go(f, src, clean, len, &lt); break;
+        case LANG_JAVA:     scan_java(f, src, clean, len, &lt); break;
+        case LANG_SH:       scan_sh(f, src, clean, len, &lt); break;
+        case LANG_MAKE:     scan_make(f, src, &lt); break;
+        case LANG_MD:       scan_md(f, src, &lt); break;
+        case LANG_MANIFEST: scan_manifest(f, src, &lt); break;
+        default: break;
+    }
+    free(clean);
+    free(lt.off);
+}
+
 static void scan_file_buffer(idx_file *f, const char *src, size_t len) {
     file_clear_content(f);
     f->lang = detect_lang(f->rel);
@@ -2275,6 +2301,144 @@ static void scan_file_buffer(idx_file *f, const char *src, size_t len) {
     extract_file_terms_and_uses(f, src, clean, len, &lt);
     free(clean);
     free(lt.off);
+}
+
+/* Fast single-file structural outline (no cross-file graph, <1 ms). Returns NULL if unsupported or <3 symbols. */
+char *ci_file_outline(const char *rel_path, const char *src, size_t len, int max_syms, int *sym_count_out) {
+    if (sym_count_out) *sym_count_out = 0;
+    if (!rel_path || !src || !len) return NULL;
+    if (detect_lang(rel_path) == LANG_OTHER) return NULL;
+    idx_file f; memset(&f, 0, sizeof f);
+    f.rel = xstrdup(rel_path);
+    scan_file_syms_only(&f, src, len);
+    if (sym_count_out) *sym_count_out = f.n_syms;
+    if (f.n_syms < 3) {
+        file_clear_content(&f);
+        free(f.rel);
+        return NULL;
+    }
+    if (max_syms <= 0) max_syms = 150;
+    sbuf out; sb_init(&out);
+    int shown = 0;
+    const size_t max_bytes = 6 * 1024;
+    for (int i = 0; i < f.n_syms && shown < max_syms && out.len < max_bytes; i++) {
+        const idx_sym *s = &f.syms[i];
+        sb_printf(&out, "  %-7s L%-5d-%-5d %s%s%s\n",
+                  sym_kind_name(s->kind), s->line_start, s->line_end,
+                  s->parent ? s->parent : "", s->parent ? "." : "", s->sig);
+        shown++;
+    }
+    if (f.n_syms > shown)
+        sb_printf(&out, "  ... +%d more symbols in this file\n", f.n_syms - shown);
+    file_clear_content(&f);
+    free(f.rel);
+    return sb_detach(&out);
+}
+
+/* Annotate raw `grep -rnIE` lines (`path:line:text` or single-file `line:text`) with `[enclosing_sym Lstart-Lend]`. */
+char *ci_annotate_grep(const char *grep_out, size_t len, const char *single_file_path, size_t max_bytes) {
+    if (!grep_out || !len) return NULL;
+    if (max_bytes < 1024) max_bytes = 32 * 1024;
+
+    typedef struct {
+        char     path[PATH_MAX];
+        idx_file f;
+        bool     ok;
+    } grep_file_cache;
+    enum { GFC_MAX = 64 };
+    grep_file_cache *cache = calloc(GFC_MAX, sizeof(grep_file_cache));
+    if (!cache) return NULL;
+    int n_cache = 0;
+
+    sbuf out; sb_init(&out);
+    const char *p = grep_out, *end = grep_out + len;
+    while (p < end && out.len < max_bytes) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
+
+        /* Parse either `path:digits:rest` or (when single_file_path != NULL) `digits:rest` */
+        const char *fpath_s = NULL; size_t fpath_l = 0;
+        int lineno = 0;
+        const char *colon_after_ln = NULL;
+
+        const char *c1 = memchr(p, ':', ll);
+        if (c1 && c1 > p) {
+            bool all_dig = true;
+            for (const char *q = p; q < c1; q++) if (!isdigit((unsigned char)*q)) { all_dig = false; break; }
+            if (all_dig && single_file_path && *single_file_path) {
+                fpath_s = single_file_path; fpath_l = strlen(single_file_path);
+                lineno = atoi(p);
+                colon_after_ln = c1;
+            } else {
+                const char *c2 = memchr(c1 + 1, ':', (size_t)((p + ll) - (c1 + 1)));
+                if (c2 && c2 > c1 + 1) {
+                    all_dig = true;
+                    for (const char *q = c1 + 1; q < c2; q++) if (!isdigit((unsigned char)*q)) { all_dig = false; break; }
+                    if (all_dig) {
+                        fpath_s = p; fpath_l = (size_t)(c1 - p);
+                        lineno = atoi(c1 + 1);
+                        colon_after_ln = c2;
+                    }
+                }
+            }
+        }
+
+        const idx_sym *encl = NULL;
+        if (fpath_s && fpath_l > 0 && fpath_l < PATH_MAX && lineno > 0 && colon_after_ln) {
+            char fp[PATH_MAX];
+            memcpy(fp, fpath_s, fpath_l); fp[fpath_l] = 0;
+            int ci = -1;
+            for (int k = 0; k < n_cache; k++) if (!strcmp(cache[k].path, fp)) { ci = k; break; }
+            if (ci < 0 && n_cache < GFC_MAX) {
+                ci = n_cache++;
+                snprintf(cache[ci].path, sizeof cache[ci].path, "%s", fp);
+                if (detect_lang(fp) != LANG_OTHER) {
+                    size_t flen = 0;
+                    char *buf = read_whole_file(fp, &flen, IDX_MAX_FILE_BYTES);
+                    if (buf) {
+                        bool bin = false;
+                        for (size_t k = 0; k < flen && k < 4096; k++) if (buf[k] == 0) { bin = true; break; }
+                        if (!bin) {
+                            cache[ci].f.rel = xstrdup(fp);
+                            scan_file_syms_only(&cache[ci].f, buf, flen);
+                            cache[ci].ok = cache[ci].f.n_syms > 0;
+                        }
+                        free(buf);
+                    }
+                }
+            }
+            if (ci >= 0 && cache[ci].ok) {
+                int best_span = 1 << 30;
+                for (int si = 0; si < cache[ci].f.n_syms; si++) {
+                    const idx_sym *s = &cache[ci].f.syms[si];
+                    if (lineno >= s->line_start && lineno <= s->line_end) {
+                        int span = s->line_end - s->line_start;
+                        if (span < best_span) { best_span = span; encl = s; }
+                    }
+                }
+            }
+        }
+
+        if (encl) {
+            /* Emit `prefix [Parent.name Lstart-Lend]: rest` */
+            sb_append(&out, p, (size_t)(colon_after_ln - p));
+            sb_printf(&out, " [%s%s%s L%d-%d]:",
+                      encl->parent ? encl->parent : "", encl->parent ? "." : "", encl->name,
+                      encl->line_start, encl->line_end);
+            sb_append(&out, colon_after_ln + 1, (size_t)((p + ll) - (colon_after_ln + 1)));
+        } else {
+            sb_append(&out, p, ll);
+        }
+        if (nl) sb_putc(&out, '\n');
+        p = nl ? nl + 1 : end;
+    }
+
+    for (int k = 0; k < n_cache; k++) {
+        file_clear_content(&cache[k].f);
+        free(cache[k].f.rel);
+    }
+    free(cache);
+    return sb_detach(&out);
 }
 
 /* Pure test entry point: scans one buffer and emits "kind:name:parent:start-end\n" lines */

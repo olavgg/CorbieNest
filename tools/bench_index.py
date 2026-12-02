@@ -33,11 +33,14 @@ import argparse
 import collections
 import json
 import os
+import random
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 
 CORBIENEST_TASKS = [
     {
@@ -353,6 +356,7 @@ def run_one(bin_path, workdir, model, effort, prompt, expect, extra_args, timeou
             "hits": hits,
             "expect_n": len(expect),
             "result_len": len(result_txt),
+            "result_text": result_txt,
         }
     finally:
         shutil.rmtree(cfg, ignore_errors=True)
@@ -665,7 +669,199 @@ def run_one_agy(agy_bin, plugin_name, workdir, model, effort, prompt, expect, en
         "hits": hits,
         "expect_n": len(expect),
         "result_len": len(result_txt),
+        "result_text": result_txt,
     }
+
+
+_CITE_EXTS = (
+    "c|h|cc|cpp|cxx|hpp|hh|hxx|java|kt|kts|cs|swift|py|pyi|js|jsx|ts|tsx|mjs|cjs|"
+    "go|rs|sh|bash|zsh|mk|md|json|toml|xml|gradle|yml|yaml|txt|properties|sql"
+)
+_RE_PATH_LINE = re.compile(
+    rf"(?<![A-Za-z0-9_./:-])(?P<path>(?:[A-Za-z0-9_.-]+/)*(?:[A-Za-z0-9_.-]+\.(?:{_CITE_EXTS})|Makefile|GNUmakefile|CMakeLists\.txt|Dockerfile|meson\.build))"
+    rf"(?::L?(?P<line>\d+)(?:-\s*L?(?P<end>\d+))?|\s+\(?(?:line|L)\s*(?P<line2>\d+)\)?)"
+)
+_RE_FILE_MENTION = re.compile(
+    rf"(?<![A-Za-z0-9_./:-])(?P<path>(?:[A-Za-z0-9_.-]+/)+(?:[A-Za-z0-9_.-]+\.(?:{_CITE_EXTS})|Makefile|CMakeLists\.txt|meson\.build))"
+)
+_RE_BACKTICK_IDENT = re.compile(r"`([A-Za-z_][A-Za-z0-9_]{3,63})(?:\(\))?`")
+_SKIP_WALK_DIRS = {".git", ".hg", ".svn", ".gradle", ".idea", "node_modules", ".venv", "venv", "__pycache__", "build", "target", "dist"}
+
+
+def build_repo_file_index(repo_dir):
+    """Map relative paths and unique basenames in repo_dir for fast citation verification."""
+    rel_set = set()
+    by_base = collections.defaultdict(list)
+    for root, dirs, files in os.walk(repo_dir):
+        dirs[:] = [d for d in dirs if d not in _SKIP_WALK_DIRS]
+        for fn in files:
+            full = os.path.join(root, fn)
+            rel = os.path.relpath(full, repo_dir).replace(os.sep, "/")
+            rel_set.add(rel)
+            by_base[fn].append(rel)
+    return {"root": repo_dir, "rels": rel_set, "by_base": by_base, "lines": {}}
+
+
+def _resolve_repo_rel(ridx, raw_path):
+    p = raw_path.strip().strip("`'\"()[]")
+    if p.startswith("./"):
+        p = p[2:]
+    root_pref = ridx["root"].rstrip("/") + "/"
+    if p.startswith(root_pref):
+        p = p[len(root_pref):]
+    if p in ridx["rels"]:
+        return p
+    # Suffix match (e.g. `src/query.c` or `TimeseriesService.java`)
+    base = os.path.basename(p)
+    cands = ridx["by_base"].get(base, [])
+    if len(cands) == 1:
+        return cands[0]
+    suffix_hits = [c for c in cands if c.endswith("/" + p) or c == p]
+    if len(suffix_hits) == 1:
+        return suffix_hits[0]
+    return None
+
+
+def _get_file_lines(ridx, rel):
+    if rel not in ridx["lines"]:
+        full = os.path.join(ridx["root"], rel)
+        try:
+            with open(full, "r", encoding="utf-8", errors="replace") as f:
+                ridx["lines"][rel] = f.read().splitlines()
+        except Exception:
+            ridx["lines"][rel] = []
+    return ridx["lines"][rel]
+
+
+def verify_citations(ridx, answer_text):
+    """Deterministically verify path:line citations, nearby backticked symbols, and real file coverage."""
+    if not answer_text:
+        return {
+            "citations_total": 0,
+            "citations_verified": 0,
+            "files_cited": 0,
+            "files_verified": 0,
+            "precision_pct": None,
+            "bad_citations": [],
+        }
+    total_cites = 0
+    ok_cites = 0
+    bad = []
+    seen_cites = set()
+    files_cited = set()
+    files_verified = set()
+
+    for ans_line in answer_text.splitlines():
+        if "http://" in ans_line or "https://" in ans_line:
+            clean_line = re.sub(r"https?://\S+", "", ans_line)
+        else:
+            clean_line = ans_line
+        for m in _RE_PATH_LINE.finditer(clean_line):
+            raw_p = m.group("path")
+            ln = int(m.group("line") or m.group("line2"))
+            key = (raw_p, ln)
+            if key in seen_cites:
+                continue
+            seen_cites.add(key)
+            total_cites += 1
+            files_cited.add(raw_p)
+            rel = _resolve_repo_rel(ridx, raw_p)
+            if not rel:
+                bad.append(f"{raw_p}:{ln} (missing file)")
+                continue
+            files_verified.add(rel)
+            lines = _get_file_lines(ridx, rel)
+            if ln < 1 or ln > len(lines):
+                bad.append(f"{rel}:{ln} (out of range, max {len(lines)})")
+                continue
+            # If nearby text (±80 chars) names backticked symbols beside this citation, verify at least one appears near ln
+            ctx_slice = clean_line[max(0, m.start() - 80):min(len(clean_line), m.end() + 80)]
+            nearby_syms = [
+                sm.group(1) for sm in _RE_BACKTICK_IDENT.finditer(ctx_slice)
+                if sm.group(1) not in ("true", "false", "null", "NULL", "void", "return", "TODO", "FIXME")
+            ]
+            if nearby_syms:
+                lo = max(0, ln - 16)
+                hi = min(len(lines), ln + 15)
+                window = "\n".join(lines[lo:hi])
+                if not any(sym in window for sym in nearby_syms):
+                    bad.append(f"{rel}:{ln} (symbol mismatch near line)")
+                    continue
+            ok_cites += 1
+
+        for fm in _RE_FILE_MENTION.finditer(clean_line):
+            raw_p = fm.group("path")
+            files_cited.add(raw_p)
+            rel = _resolve_repo_rel(ridx, raw_p)
+            if rel:
+                files_verified.add(rel)
+
+    prec = round(100.0 * ok_cites / total_cites, 1) if total_cites > 0 else None
+    return {
+        "citations_total": total_cites,
+        "citations_verified": ok_cites,
+        "files_cited": len(files_cited),
+        "files_verified": len(files_verified),
+        "precision_pct": prec,
+        "bad_citations": bad[:5],
+    }
+
+
+def run_blind_judge(judge_model, task_prompt, ans_base, verify_base, ans_idx, verify_idx):
+    """Blind randomized A/B LLM-as-judge via Ollama /api/chat (returns dict or None on error)."""
+    if not judge_model:
+        return None
+    swap = random.choice([False, True])
+    if swap:
+        a_txt, a_ver, b_txt, b_ver = ans_idx, verify_idx, ans_base, verify_base
+        map_arm = {"A": "indexed", "B": "no-index", "tie": "tie"}
+    else:
+        a_txt, a_ver, b_txt, b_ver = ans_base, verify_base, ans_idx, verify_idx
+        map_arm = {"A": "no-index", "B": "indexed", "tie": "tie"}
+
+    def _vsum(v):
+        if v["citations_total"] == 0:
+            return f"0 path:line citations ({v['files_verified']} verified files)"
+        return f"{v['citations_verified']}/{v['citations_total']} path:line citations verified ({v['precision_pct']}%) across {v['files_verified']} real files"
+
+    judge_prompt = (
+        "You are an impartial code-review judge comparing two blind answers (Answer A vs Answer B) to the same repository analysis task.\n"
+        "Score each answer 1-5 on accuracy, factual grounding, completeness, and concrete actionability, then pick a winner ('A', 'B', or 'tie').\n"
+        "Respond ONLY with valid JSON: {\"winner\": \"A\"|\"B\"|\"tie\", \"score_A\": 1-5, \"score_B\": 1-5, \"reason\": \"one concise sentence\"}.\n\n"
+        f"## Task\n{task_prompt}\n\n"
+        f"## Automated disk verification\n- Answer A: {_vsum(a_ver)}\n- Answer B: {_vsum(b_ver)}\n\n"
+        f"## Answer A\n{(a_txt or '')[:12000]}\n\n"
+        f"## Answer B\n{(b_txt or '')[:12000]}\n"
+    )
+    host = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+    if not host.startswith(("http://", "https://")):
+        host = "http://" + host
+    body = json.dumps({
+        "model": judge_model,
+        "stream": False,
+        "format": "json",
+        "messages": [{"role": "user", "content": judge_prompt}],
+    }).encode("utf-8")
+    req = urllib.request.Request(f"{host}/api/chat", data=body, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        content = (data.get("message") or {}).get("content") or ""
+        m = re.search(r"\{.*\}", content, re.S)
+        if not m:
+            return None
+        j = json.loads(m.group(0))
+        w = map_arm.get(str(j.get("winner", "tie")).strip(), "tie")
+        sa = int(j.get("score_A", 0))
+        sb = int(j.get("score_B", 0))
+        return {
+            "winner": w,
+            "score_no_index": sb if swap else sa,
+            "score_indexed": sa if swap else sb,
+            "reason": str(j.get("reason", "")).strip()[:200],
+        }
+    except Exception as e:
+        return {"error": str(e)}
 
 
 def fmt_pct(base, cur):
@@ -681,10 +877,18 @@ def fmt_tools(hist):
     return " ".join(f"{k}:{v}" for k, v in sorted(hist.items(), key=lambda kv: (-kv[1], kv[0])))
 
 
-def fmt_acc(hits, expect_n):
-    if expect_n <= 0:
-        return "n/a"
-    return f"{hits}/{expect_n}"
+def fmt_acc(hits, expect_n, cite_ok=0, cite_tot=0, files_ok=0):
+    if expect_n > 0:
+        base = f"{hits}/{expect_n}"
+        if cite_tot > 0:
+            return f"{base}({int(round(100.0 * cite_ok / cite_tot))}%)"
+        return base
+    if cite_tot > 0:
+        pct = int(round(100.0 * cite_ok / cite_tot))
+        return f"{pct}%/{files_ok}f"
+    if files_ok > 0:
+        return f"0c/{files_ok}f"
+    return "0%"
 
 
 def main():
@@ -710,6 +914,8 @@ def main():
     ap.add_argument("--expect", default="", help="Comma-separated expected symbols for --prompt accuracy check (optional)")
     ap.add_argument("--generic", action="store_true", help="Alias for --suite generic (the default)")
     ap.add_argument("--trace", action="store_true", help="Print per-turn tool calls for each arm")
+    ap.add_argument("--judge-model", default="", help="Optional Ollama model for blind randomized A/B quality judging")
+    ap.add_argument("--save-outputs", default="", help="Optional directory to save each arm's full markdown answer")
     ap.add_argument("--timeout", type=int, default=300, help="Per-run timeout in seconds (default: 300)")
     ap.add_argument("--json", dest="json_out", default="", help="Optional path to save full JSON results")
     args = ap.parse_args()
@@ -796,13 +1002,20 @@ def main():
             arms.append(("hybrid", ["--embed", args.embed]))
 
     workdir, cleanup = prepare_workdir(repo_path, args.no_agents_md)
+    repo_fidx = build_repo_file_index(workdir)
+    if args.save_outputs:
+        os.makedirs(args.save_outputs, exist_ok=True)
     try:
         print(f"Benchmark: agent={args.agent} model={args.model} effort={args.effort or 'default'} "
-              f"repo={repo_path} agents_md={'stripped' if args.no_agents_md else 'kept'}")
+              f"repo={repo_path} agents_md={'stripped' if args.no_agents_md else 'kept'}"
+              + (f" judge={args.judge_model}" if args.judge_model else ""))
         print(f"Arms: {', '.join(a[0] for a in arms)} | Tasks: {len(tasks)} ({task_source})\n")
 
         results = []
         totals = {name: collections.Counter() for name, _ in arms}
+        judge_wins = collections.Counter()
+        judge_scores = collections.Counter()
+        judge_n = 0
 
         for t in tasks:
             print(f"=== Task {t['id']}: {t['name']} ===", flush=True)
@@ -813,6 +1026,12 @@ def main():
                                     t["prompt"], t["expect"], extra, args.timeout, args.agy_data_dir)
                 else:
                     r = run_one(bin_path, workdir, args.model, args.effort, t["prompt"], t["expect"], extra, args.timeout)
+                if not r.get("error"):
+                    r["verify"] = verify_citations(repo_fidx, r.get("result_text", ""))
+                    if args.save_outputs:
+                        op = os.path.join(args.save_outputs, f"task{t['id']}_{t['name']}_{arm_name}.md")
+                        with open(op, "w", encoding="utf-8") as of:
+                            of.write(r.get("result_text", ""))
                 row["arms"][arm_name] = r
                 if r.get("error"):
                     print(f"  {arm_name:<9} ERROR (rc={r.get('rc')}): {r.get('stderr', '')}", flush=True)
@@ -820,48 +1039,74 @@ def main():
                         for ti, tcalls in enumerate(r["trace"], 1):
                             print(f"            T{ti}: {', '.join(tcalls)}", flush=True)
                     continue
+                v = r["verify"]
                 for k in ("prompt_tokens", "eff_input_tokens", "eval_tokens", "total_tokens", "model_calls", "tool_calls", "hits", "expect_n"):
                     totals[arm_name][k] += r[k]
+                totals[arm_name]["citations_verified"] += v["citations_verified"]
+                totals[arm_name]["citations_total"] += v["citations_total"]
+                totals[arm_name]["files_verified"] += v["files_verified"]
                 totals[arm_name]["ok"] += 1
                 totals[arm_name]["duration_ms"] += int(r["duration_s"] * 1000)
                 tool_note = fmt_tools(r["tools"])
                 hist_sum = sum(r["tools"].values())
                 if r["tool_calls"] > hist_sum:
                     tool_note += f" (compacted: +{r['tool_calls'] - hist_sum} earlier)"
+                acc_s = fmt_acc(r["hits"], r["expect_n"], v["citations_verified"], v["citations_total"], v["files_verified"])
                 print(
                     f"  {arm_name:<9} prompt={r['prompt_tokens']:>7,} (eff={r['eff_input_tokens']:>6,}) "
                     f"out={r['eval_tokens']:>5,} calls={r['model_calls']:>2} tools={r['tool_calls']:>2} "
-                    f"acc={fmt_acc(r['hits'], r['expect_n']):>4} {r['duration_s']:>5.1f}s  [{tool_note}]",
+                    f"acc={acc_s:>8} {r['duration_s']:>5.1f}s  [{tool_note}]",
                     flush=True,
                 )
+                if args.trace and v["bad_citations"]:
+                    print(f"            unverified: {', '.join(v['bad_citations'])}", flush=True)
                 if args.trace and r.get("trace"):
                     for ti, tcalls in enumerate(r["trace"], 1):
                         print(f"            T{ti}: {', '.join(tcalls)}", flush=True)
             base = row["arms"].get("no-index", {})
             idxr = row["arms"].get("indexed", {})
             if not base.get("error") and not idxr.get("error"):
+                bv, iv = base["verify"], idxr["verify"]
                 print(
                     f"  delta     prompt={fmt_pct(base['prompt_tokens'], idxr['prompt_tokens'])} "
                     f"eff_in={fmt_pct(base['eff_input_tokens'], idxr['eff_input_tokens'])} "
                     f"total={fmt_pct(base['total_tokens'], idxr['total_tokens'])} "
                     f"calls={fmt_pct(base['model_calls'], idxr['model_calls'])} "
-                    f"tools={fmt_pct(base['tool_calls'], idxr['tool_calls'])}"
+                    f"tools={fmt_pct(base['tool_calls'], idxr['tool_calls'])} "
+                    f"cites={bv['citations_verified']}/{bv['citations_total']}->{iv['citations_verified']}/{iv['citations_total']}"
                 )
+                if args.judge_model:
+                    jr = run_blind_judge(args.judge_model, t["prompt"],
+                                         base.get("result_text", ""), bv,
+                                         idxr.get("result_text", ""), iv)
+                    if jr:
+                        row["judge"] = jr
+                        if jr.get("error"):
+                            print(f"  judge     ERROR: {jr['error']}")
+                        else:
+                            judge_n += 1
+                            judge_wins[jr["winner"]] += 1
+                            judge_scores["no-index"] += jr["score_no_index"]
+                            judge_scores["indexed"] += jr["score_indexed"]
+                            print(
+                                f"  judge     winner={jr['winner']} "
+                                f"(no-index={jr['score_no_index']}/5, indexed={jr['score_indexed']}/5) — {jr['reason']}"
+                            )
             print()
             results.append(row)
 
         print("=== Summary (Aggregate Across Completed Tasks) ===")
-        hdr = f"{'arm':<10} {'ok':>5} {'prompt_tok':>11} {'eff_in_tok':>11} {'eval_tok':>9} {'total_tok':>11} {'calls':>6} {'tools':>6} {'acc':>7} {'time':>7}"
+        hdr = f"{'arm':<10} {'ok':>5} {'prompt_tok':>11} {'eff_in_tok':>11} {'eval_tok':>9} {'total_tok':>11} {'calls':>6} {'tools':>6} {'acc':>10} {'time':>7}"
         print(hdr)
         print("-" * len(hdr))
         for arm_name, _ in arms:
             c = totals[arm_name]
             ok_str = f"{c['ok']}/{len(tasks)}"
-            acc_str = fmt_acc(c["hits"], c["expect_n"])
+            acc_str = fmt_acc(c["hits"], c["expect_n"], c["citations_verified"], c["citations_total"], c["files_verified"])
             print(
                 f"{arm_name:<10} {ok_str:>5} {c['prompt_tokens']:>11,} {c['eff_input_tokens']:>11,} {c['eval_tokens']:>9,} "
                 f"{c['total_tokens']:>11,} {c['model_calls']:>6} {c['tool_calls']:>6} "
-                f"{acc_str:>7} {c['duration_ms']/1000.0:>6.1f}s"
+                f"{acc_str:>10} {c['duration_ms']/1000.0:>6.1f}s"
             )
         for arm_name, _ in arms[1:]:
             pb = collections.Counter()
@@ -875,17 +1120,32 @@ def main():
                     for k in ("prompt_tokens", "eff_input_tokens", "eval_tokens", "total_tokens", "model_calls", "tool_calls"):
                         pb[k] += rb[k]
                         pc[k] += rc[k]
+                    pb["c_ok"] += rb["verify"]["citations_verified"]
+                    pb["c_tot"] += rb["verify"]["citations_total"]
+                    pc["c_ok"] += rc["verify"]["citations_verified"]
+                    pc["c_tot"] += rc["verify"]["citations_total"]
             pair_str = f"{paired}/{len(tasks)}"
+            bp = (100.0 * pb["c_ok"] / pb["c_tot"]) if pb["c_tot"] else 0.0
+            cp = (100.0 * pc["c_ok"] / pc["c_tot"]) if pc["c_tot"] else 0.0
+            acc_delta = f"{cp - bp:+.1f}pp" if (pb["c_tot"] and pc["c_tot"]) else "n/a"
             print(
                 f"vs base    {pair_str:>5} {fmt_pct(pb['prompt_tokens'], pc['prompt_tokens']):>11} "
                 f"{fmt_pct(pb['eff_input_tokens'], pc['eff_input_tokens']):>11} "
                 f"{fmt_pct(pb['eval_tokens'], pc['eval_tokens']):>9} "
                 f"{fmt_pct(pb['total_tokens'], pc['total_tokens']):>11} "
                 f"{fmt_pct(pb['model_calls'], pc['model_calls']):>6} "
-                f"{fmt_pct(pb['tool_calls'], pc['tool_calls']):>6}   ({arm_name}, paired)"
+                f"{fmt_pct(pb['tool_calls'], pc['tool_calls']):>6} "
+                f"{acc_delta:>10}   ({arm_name}, paired)"
+            )
+        if judge_n > 0:
+            print(
+                f"\nBlind judge ({args.judge_model}, {judge_n} tasks): "
+                f"wins indexed={judge_wins['indexed']} no-index={judge_wins['no-index']} tie={judge_wins['tie']} | "
+                f"avg score indexed={judge_scores['indexed']/judge_n:.2f}/5 vs no-index={judge_scores['no-index']/judge_n:.2f}/5"
             )
 
         if args.json_out:
+            # Strip full result_text from JSON unless saved, or keep concise snippet
             with open(args.json_out, "w", encoding="utf-8") as f:
                 json.dump({
                     "agent": args.agent,
@@ -894,6 +1154,7 @@ def main():
                     "repo": repo_path,
                     "task_source": task_source,
                     "no_agents_md": args.no_agents_md,
+                    "judge_model": args.judge_model,
                     "results": results,
                 }, f, indent=2)
             print(f"\nSaved raw results to {args.json_out}")

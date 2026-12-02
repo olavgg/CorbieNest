@@ -48,8 +48,7 @@ void tools_index_set(repo_index *idx) { g_tools_idx = idx; }
 
 const char *tools_summary_line(void) {
     static char b[256];
-    snprintf(b, sizeof b, "read_file, write_file, edit_file, list_dir, grep, %sbash, bash_job, todo_write, %stask%s",
-             g_cfg.index ? "code_outline, code_search, code_symbol, " : "",
+    snprintf(b, sizeof b, "read_file, write_file, edit_file, list_dir, grep, bash, bash_job, todo_write, %stask%s",
              g_cfg.web ? "web_search, web_fetch, " : "",
              g_cfg.advisor ? ", advisor" : "");
     return b;
@@ -546,34 +545,6 @@ cJSON *tools_definitions(void) {
         "Search file contents recursively with a regular expression. Returns matching lines as path:line:text (at most 300 lines / 32 KB, so narrow the pattern, path or include glob rather than grepping broadly).",
         p, (const char*[]){"pattern", NULL}));
 
-    if (g_cfg.index) {
-        p = cJSON_CreateObject();
-        prop(p, "path", "string", "File or directory to outline (relative to working directory), \"tests\" for a one-shot repo-wide test-suite + tested/untested production coverage summary, or a comma-separated list of up to 6 paths (e.g. \"src/a.c,src/b.c\"). Defaults to \".\".");
-        prop(p, "max_lines", "integer", "Maximum symbol lines to return across all paths (default 120, max 400).");
-        cJSON_AddItemToArray(arr, mk_tool("code_outline",
-            "Show the structure of one or more files/directories (comma-separated, up to 6) with imports and exact line ranges, or pass path=\"tests\" for a one-shot test-coverage overview. Use before read_file on unfamiliar or large files.",
-            p, (const char*[]){NULL}));
-
-        p = cJSON_CreateObject();
-        prop(p, "query", "string", "Concept, natural-language terms, or symbol name (e.g. \"prompt cache invalidation\"). Skip this if you already know the exact symbol names — call code_symbol directly.");
-        prop(p, "kind", "string", "Optional symbol kind filter: func, method, type, enum, macro, var, section.");
-        prop(p, "path", "string", "Optional file or directory prefix to restrict results (e.g. \"src/\").");
-        prop(p, "limit", "integer", "Maximum matches to return (default 10, max 30).");
-        cJSON_AddItemToArray(arr, mk_tool("code_search",
-            "Ranked structural search across indexed symbols, signatures, comments, and bodies; automatically inlines exact line-numbered source for short top hits (<=16 lines).",
-            p, (const char*[]){"query", NULL}));
-
-        p = cJSON_CreateObject();
-        prop(p, "name", "string", "Symbol name (or Parent.name / Parent::name), or a comma-separated list of up to 10 names to fetch an entire call chain in one call.");
-        prop(p, "file", "string", "Optional file path substring to disambiguate duplicate symbol names.");
-        prop(p, "include_body", "boolean", "Include exact line-numbered source slice of each symbol (default true, identical to read_file — do not re-read the same function with read_file).");
-        prop(p, "include_refs", "boolean", "Include exact call-site lines for callers and same-language function callees (default true).");
-        prop(p, "call_context", "integer", "Optional +/- lines of source context around up to 5 top call sites (0-5, default 0). Use 2-3 when tracing callers to avoid follow-up read_file calls.");
-        cJSON_AddItemToArray(arr, mk_tool("code_symbol",
-            "Inspect one or more symbols (comma-separated, up to 10) in one call: returns exact line-numbered source bodies (fair-shared 14 KB batch cap), exact call-site lines (plus optional call_context snippets), and callees.",
-            p, (const char*[]){"name", NULL}));
-    }
-
     p = cJSON_CreateObject();
     prop(p, "command", "string", "The shell command to run (executed with /bin/sh -c). Use it for git, build tools, tests, package managers, find, etc.");
     prop(p, "timeout", "integer", "Optional timeout in seconds (default 120, max 600). Not used for a background command.");
@@ -837,8 +808,44 @@ static tool_status t_read_file(cJSON *args, sbuf *out) {
     if (!d) { sb_printf(out, "error: cannot read %s: %s", path, strerror(errno)); free(p); return TOOL_ERROR; }
     /* binary check */
     for (size_t i = 0; i < len && i < 4096; i++) if (d[i] == 0) { sb_printf(out, "error: %s appears to be a binary file", path); free(d); free(p); return TOOL_ERROR; }
+    bool has_offset = cJSON_GetObjectItemCaseSensitive(args, "offset") != NULL;
+    bool has_limit  = cJSON_GetObjectItemCaseSensitive(args, "limit") != NULL;
     int offset = jint(args, "offset", 1), limit = jint(args, "limit", 0);
     if (offset < 1) offset = 1;
+
+    /* Smart read_file (when index is on and no offset/limit was requested): for large code files (>250 lines),
+     * return the first 60 lines + a compact structural symbol outline with exact Lstart-Lend ranges instead of
+     * dumping up to 64 KB into the context window. Explicit offset/limit always returns exact raw lines. */
+    if (g_cfg.index && !has_offset && !has_limit) {
+        int total_lines = 0;
+        for (size_t i = 0; i < len; i++) if (d[i] == '\n') total_lines++;
+        if (len > 0 && d[len - 1] != '\n') total_lines++;
+        if (total_lines > 250) {
+            int nsyms = 0;
+            char *outline = idx_file_outline(path, d, len, 150, &nsyms);
+            if (outline) {
+                int ln = 0;
+                const char *s = d, *end = d + len;
+                while (s < end && ln < 60) {
+                    const char *e = memchr(s, '\n', (size_t)(end - s));
+                    size_t n = e ? (size_t)(e - s) : (size_t)(end - s);
+                    ln++;
+                    sb_printf(out, "%6d| ", ln);
+                    sb_append(out, s, n);
+                    sb_putc(out, '\n');
+                    if (!e) break;
+                    s = e + 1;
+                }
+                sb_printf(out, "\n[outline of %s (%d lines, %d symbols) — call read_file with offset/limit to read specific functions]:\n",
+                          path, total_lines, nsyms);
+                sb_puts(out, outline);
+                free(outline);
+                free(d); free(p);
+                return TOOL_OK;
+            }
+        }
+    }
+
     bool explicit_limit = limit > 0;
     if (!explicit_limit) limit = READ_LINES;
     int lineno = 0, emitted = 0;
@@ -1382,15 +1389,24 @@ static tool_status t_grep(cJSON *args, sbuf *out) {
     if (!*path) path = ".";
     sbuf cmd; sb_init(&cmd);
     sb_puts(&cmd, "grep -rnIE --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=.venv --exclude-dir=__pycache__ ");
+    if (g_cfg.index)
+        sb_puts(&cmd, "--exclude-dir=build --exclude-dir=target --exclude-dir=dist --exclude-dir=.gradle --exclude-dir=.idea --exclude-dir=.next --exclude-dir=.cache ");
     if (inc && *inc) { sb_puts(&cmd, "--include="); sh_quote(&cmd, inc); sb_putc(&cmd, ' '); }
     sb_puts(&cmd, "-e "); sh_quote(&cmd, pat); sb_puts(&cmd, " -- ");
-    char *p = tool_path(path); sh_quote(&cmd, p); free(p);
+    char *p = tool_path(path); sh_quote(&cmd, p);
     sb_puts(&cmd, " 2>/dev/null | head -n 300");
     sbuf o; sb_init(&o); bool intr;
     run_shell(cmd.data, 60, &o, &intr, OUT_CAP * 2, "running command", "running");
     cap_output(&o, OUT_CAP);
     if (!o.len) sb_printf(out, "No matches for /%s/ in %s", pat, path);
-    else { sb_append(out, o.data, o.len); }
+    else if (g_cfg.index) {
+        char *ann = idx_annotate_grep(o.data, o.len, is_file(p) ? p : NULL, OUT_CAP);
+        if (ann) { sb_puts(out, ann); free(ann); }
+        else sb_append(out, o.data, o.len);
+    } else {
+        sb_append(out, o.data, o.len);
+    }
+    free(p);
     sb_free(&o); sb_free(&cmd);
     return TOOL_OK;
 }

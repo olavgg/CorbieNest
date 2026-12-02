@@ -1203,6 +1203,8 @@ int         sym_kind_parse(const char *s);      /* -1 if unknown */
 int         idx_tokenize_code(const char *text, size_t len, char **out, int max);   /* camelCase/snake_case split lowercase tokens; caller frees each */
 bool        idx_gitignore_match(const char *rules, const char *rel_path, bool is_dir);
 int         idx_scan_summary(const char *rel_path, const char *src, size_t len, sbuf *out);   /* scans one in-memory buffer and writes "kind:name:parent:start-end\n" lines */
+char       *idx_file_outline(const char *rel_path, const char *src, size_t len, int max_syms, int *sym_count_out);
+char       *idx_annotate_grep(const char *grep_out, size_t len, const char *single_file_path, size_t max_bytes);
 int         idx_rrf_merge(const int *bm25_ids, int n_bm25, const int *vec_ids, int n_vec, int k_rrf, int *out_ids, float *out_scores, int max_out);
 
 #endif

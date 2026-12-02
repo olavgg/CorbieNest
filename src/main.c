@@ -1668,6 +1668,9 @@ static void load_repo_index(bool reopen, bool force) {
         repo_index_free(g_repo_index); g_repo_index = NULL;
         return;
     }
+    /* Smart read_file outlines and symbol-annotated grep parse files on demand (<1 ms/file),
+     * so normal startup does zero upfront repo walking unless explicitly forced (/index rebuild). */
+    if (!force && !g_repo_index) return;
     if (!g_repo_index || reopen) {
         tools_index_set(NULL);
         repo_index_free(g_repo_index);
@@ -1677,7 +1680,6 @@ static void load_repo_index(bool reopen, bool force) {
         repo_index_refresh(g_repo_index, force);
     }
     tools_index_set(g_repo_index);
-    if (g_repo_index && g_cfg.index_map) g_repo_map = repo_index_map(g_repo_index, NULL, 2048);
 }
 
 static bool parallel_runs_here(void);
@@ -1702,14 +1704,7 @@ static char *build_system_prompt(void) {
             "or what you are about to look at or do and why — and only then call the tools. A question is answered in words first; "
             "investigate afterwards only if the answer needs it. Do not go silent between tool calls: a short note when you change direction "
             "or learn something that matters. Skip the opener for a trivial one-step request where the tool call says it all.\n");
-        if (g_cfg.index) sb_puts(&b,
-            "- Explore efficiently with the repository index (keep exploration focused — aim for 2-5 turns total): if you already know symbol names (from project docs or the prompt), "
-            "skip code_search/grep and call code_symbol(name=\"fn1,fn2,...\") directly (up to 10 names in one call, fair-shared 14 KB cap; add call_context=2 when tracing callers) to get exact line-numbered bodies and call-site snippets in a single turn. "
-            "For test coverage audits, call code_outline(path=\"tests\") once (lists all test files repo-wide plus tested vs. untested production files from the call graph) alongside read_file on the build manifest. "
-            "For unfamiliar code, issue 1-2 parallel code_search calls (auto-inlines <=16-line bodies) or batched code_outline(path=\"a,b\"), then batch-fetch only the longer functions you need with code_symbol; "
-            "for build/dependency manifests (Makefile, CMakeLists.txt, meson.build, pom.xml, build.gradle, package.json, Cargo.toml, pyproject.toml, go.mod), use read_file directly. "
-            "For broad reviews (performance, security, architecture), inspect the top 5-10 concrete symbols and synthesize your answer — do NOT re-read/re-grep returned functions, do NOT spawn redundant sub-agents, and stop exploring once you have solid file:line evidence.\n");
-        else sb_puts(&b,
+        sb_puts(&b,
             "- Explore first: use list_dir / grep / read_file to understand relevant code before changing it.\n");
         sb_puts(&b,
             "- Batch independent calls: when you need several reads, searches or fetches that do not depend on each other's results, request them all in one reply rather than one per turn.\n"
@@ -1788,22 +1783,13 @@ static char *build_system_prompt(void) {
             "Keep the report under about ten lines. There is no report after a turn that only answered a question, or "
             "one that stops to ask the user something rather than finishing.\n");
     if (g_cfg.mode == MODE_PLAN)
-        sb_printf(&b, "\n# Plan mode (read-only)\n"
-            "The user has put you in plan mode. Explore the codebase with %sread_file, list_dir, grep and read-only shell commands, "
+        sb_puts(&b, "\n# Plan mode (read-only)\n"
+            "The user has put you in plan mode. Explore the codebase with read_file, list_dir, grep and read-only shell commands, "
             "then present a concrete implementation plan or answer as text: which files to change and how, the order of steps, and any risks or open questions. "
-            "Do NOT modify files in this mode — write_file and edit_file are unavailable. When the plan is approved the user will switch modes and ask you to implement it.\n",
-            g_cfg.index ? "code_symbol (batch up to 10 comma-separated names directly whenever you know symbol names), code_search (auto-inlines <=16-line bodies), code_outline (pass path=\"tests\" for one-shot test coverage), " : "");
+            "Do NOT modify files in this mode — write_file and edit_file are unavailable. When the plan is approved the user will switch modes and ask you to implement it.\n");
     if (g_model_tools && !g_cfg.no_tools) { char *sk = skills_prompt_section(); if (sk) { sb_puts(&b, sk); free(sk); } char *ag = agents_prompt_section(); if (ag) { sb_puts(&b, ag); free(ag); } }
     if (g_cfg.system_prompt && *g_cfg.system_prompt) sb_printf(&b, "\n# Additional instructions from the user\n%s\n", g_cfg.system_prompt);
     if (g_project_instructions) sb_puts(&b, g_project_instructions);
-    if (g_cfg.index && g_cfg.index_map && g_repo_map) {
-        /* When large project docs (e.g. a comprehensive AGENTS.md >= 16 KB) already describe the layout,
-         * skip repeating the 2 KB auto-generated map every turn to avoid prompt bloat. */
-        if (g_project_instructions && strlen(g_project_instructions) >= 16384)
-            sb_puts(&b, "\n\n# Repository index\nActive: call code_symbol(name=\"fn1,fn2,...\") directly for known symbols (exact bodies + call-site lines), code_outline(path=\"tests\") for test coverage, or code_search for unfamiliar areas.\n");
-        else
-            sb_printf(&b, "\n\n# Repository map (auto-indexed)\n%s", g_repo_map);
-    }
     if (g_memory) sb_printf(&b, "\n\n# Project memory (from " MEMORY_PATH ")\n"
         "Facts remembered from earlier sessions. Verify anything that names a file, function or flag before relying on it. "
         "You may edit this file with edit_file when the user asks you to remember or forget something; it is also refreshed automatically after each request.\n\n%s", g_memory);
@@ -3127,14 +3113,12 @@ static void subagent_setup(const agent_t *ag, const char *prompt, const char *sk
                    g_cfg.web ? ", and web_search/web_fetch for the documentation of external projects" : "");
     else sb_printf(&sp, "You are a sub-agent of Corbie Nest (corbienest), a terminal coding agent. The main agent delegated one self-contained task to you.\n"
                    "Working directory: %s\n"
-                   "You have read-only tools: read_file, list_dir, grep, %sbash (for read-only shell commands such as git log, find, wc; do not modify files, do not run interactive programs)%s. "
-                   "%s"
+                   "You have read-only tools: read_file, list_dir, grep, bash (for read-only shell commands such as git log, find, wc; do not modify files, do not run interactive programs)%s. "
                    "Batch independent calls: when you need several reads, searches or fetches that do not depend on each other's results, request them all in one reply rather than one per turn. "
                    "Do the research thoroughly, then finish with ONE final message: a clear, complete report with concrete file paths, line numbers and code snippets where useful — "
                    "the main agent sees only that final message, nothing else you did. Do not ask questions; make reasonable assumptions and state them.",
-                   g_cwd, g_cfg.index ? "code_outline, code_search, code_symbol, " : "",
-                   g_cfg.web ? " and web_search/web_fetch for the documentation of external projects" : "",
-                   g_cfg.index ? "Prefer batched code_symbol (up to 10 names), code_outline (pass path=\"tests\" for coverage), and code_search before broad grep or reading whole large files. " : "");
+                   g_cwd,
+                   g_cfg.web ? " and web_search/web_fetch for the documentation of external projects" : "");
     if (ag) sb_printf(&sp, "\n\nYour role (from %s):\n%s", ag->path, ag->body);
     if (skills_text) sb_puts(&sp, skills_text);
     if (g_project_instructions) sb_puts(&sp, g_project_instructions);
@@ -6491,7 +6475,7 @@ static void cmd_status(void) {
         printf(C_BOLD "index      " C_RESET "on · %d files · %d symbols · %d refs · repo map %s", st.files, st.symbols, st.edges, g_cfg.index_map ? "on" : "off");
         if (g_cfg.index_embed && *g_cfg.index_embed) printf(" · embed %s (%d vecs)", g_cfg.index_embed, st.embed_count);
         printf("\n");
-    } else printf(C_BOLD "index      " C_RESET "%s\n", g_cfg.index ? "on (empty)" : "off");
+    } else printf(C_BOLD "index      " C_RESET "%s\n", g_cfg.index ? "on · smart read_file (>250L outlines) + symbol-annotated grep" : "off");
     printf(C_BOLD "memory     " C_RESET "%s%s\n", g_cfg.memory ? "on" : "off", g_memory ? " · " MEMORY_PATH " loaded" : "");
     if (g_session_id[0]) printf(C_BOLD "session    " C_RESET "%s · resume later with: corbienest --resume %s\n", g_session_id, g_session_id);
     else printf(C_BOLD "session    " C_RESET "(nothing saved yet)\n");
@@ -6712,8 +6696,12 @@ static void cmd_banner(void);
 
 static void cmd_index(const char *arg) {
     if (!arg || !*arg || !strcmp(arg, "status")) {
-        if (!g_cfg.index) { printf("index: off" C_DIM " — /index on to enable code_outline, code_search and code_symbol" C_RESET "\n"); return; }
-        if (!g_repo_index) load_repo_index(false, false);
+        if (!g_cfg.index) { printf("index: off" C_DIM " — /index on to enable smart read_file outlines and symbol-annotated grep" C_RESET "\n"); return; }
+        if (!g_repo_index) {
+            printf(C_BOLD "index" C_RESET "  on · smart read_file (>250L outlines) + symbol-annotated grep (on-demand, 0 ms startup)\n");
+            printf(C_DIM "  /index rebuild | on | off | clear" C_RESET "\n");
+            return;
+        }
         idx_stats st; repo_index_stats(g_repo_index, &st);
         printf(C_BOLD "repository index" C_RESET "  %d files · %d symbols · %d reference edges · %d search terms\n",
                st.files, st.symbols, st.edges, st.terms);

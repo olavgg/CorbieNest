@@ -92,6 +92,11 @@ int         ci_sym_kind_parse(const char *s);                          /* -1 if 
 int         ci_tokenize_code(const char *text, size_t len, char **out, int max); /* caller frees each */
 bool        ci_gitignore_match(const char *rules, const char *rel_path, bool is_dir);
 char       *ci_scan_summary(const char *rel_path, const char *src, size_t len, int *count_out);
+/* Fast single-file structural helpers (zero upfront repo walk, <1 ms per file):
+ * - ci_file_outline: compact symbol outline of one file buffer (returns NULL if <3 symbols or unsupported lang)
+ * - ci_annotate_grep: annotate `path:line:text` (or single-file `line:text`) grep lines with `[enclosing_sym Lstart-Lend]` */
+char       *ci_file_outline(const char *rel_path, const char *src, size_t len, int max_syms, int *sym_count_out);
+char       *ci_annotate_grep(const char *grep_out, size_t len, const char *single_file_path, size_t max_bytes);
 int         ci_rrf_merge(const int *bm25_ids, int n_bm25, const int *vec_ids, int n_vec,
                          int k_rrf, int *out_ids, float *out_scores, int max_out);
 
