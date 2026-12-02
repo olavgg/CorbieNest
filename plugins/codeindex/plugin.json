@@ -1,0 +1,13 @@
+{
+  "name": "codeindex",
+  "version": "0.1.0",
+  "author": {
+    "name": "The Corbie Nest authors",
+    "url": "https://github.com/olavgg/CorbieNest"
+  },
+  "homepage": "https://github.com/olavgg/CorbieNest/blob/main/docs/codeindex.md",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/olavgg/CorbieNest"
+  }
+}

@@ -173,6 +173,19 @@ char *copy_path_map(const char *p, const char *from, const char *to) {
 int is_dir(const char *path) { struct stat st; return stat(path, &st) == 0 && S_ISDIR(st.st_mode); }
 int is_file(const char *path) { struct stat st; return stat(path, &st) == 0 && S_ISREG(st.st_mode); }
 
+/* glob: * and ** match any text (a / too), ? one character; the whole of s has to match. */
+bool glob_match(const char *p, const char *s) {
+    const char *star = NULL, *mark = NULL;   /* the last * in p, and the point in s it has taken up to */
+    while (*s) {
+        if (*p == '*') { while (*p == '*') p++; star = p; mark = s; continue; }
+        if (*p && (*p == '?' || *p == *s)) { p++; s++; continue; }
+        if (!star) return false;
+        p = star; s = ++mark;   /* the last * takes one character more */
+    }
+    while (*p == '*') p++;
+    return !*p;
+}
+
 /* ---------- finding the file a half-typed name means (@file, /cd) ----------
  * A name is rarely typed from the directory it lives in, so what is typed is taken as a hint
  * rather than as a path: "@term" finds src/term.c. The tree below the directory typed so far
@@ -473,6 +486,7 @@ void config_load(void) {
         else if (!strcmp(k, "show_search")) g_cfg.show_search = atoi(v) != 0;
         else if (!strcmp(k, "show_edit")) g_cfg.show_edit = atoi(v) != 0;
         else if (!strcmp(k, "show_write")) g_cfg.show_write = atoi(v) != 0;
+        else if (!strcmp(k, "show_index")) g_cfg.show_index = atoi(v) != 0;
         else if (!strcmp(k, "ui")) { free(g_cfg.ui); g_cfg.ui = !strcmp(v, "notcurses") ? xstrdup("notcurses") : NULL; }
         else if (!strcmp(k, "theme")) {   /* a name no theme has is said, and the default is used */
             if (theme_set(v)) { free(g_cfg.theme); g_cfg.theme = xstrdup(v); }
@@ -482,6 +496,9 @@ void config_load(void) {
         else if (!strcmp(k, "mode")) { int m = mode_parse(v); if (m >= 0) { g_cfg.mode = m; g_mode_saved = m; } }
         else if (!strcmp(k, "memory")) g_cfg.memory = atoi(v) != 0;
         else if (!strcmp(k, "web")) g_cfg.web = atoi(v) != 0;
+        else if (!strcmp(k, "index")) g_cfg.index = atoi(v) != 0;
+        else if (!strcmp(k, "index_map")) g_cfg.index_map = atoi(v) != 0;
+        else if (!strcmp(k, "index_embed")) { free(g_cfg.index_embed); g_cfg.index_embed = *v ? xstrdup(v) : NULL; }
         else if (!strcmp(k, "sandbox")) g_cfg.sandbox = !strcmp(v, "bwrap") || atoi(v) != 0;
         else if (!strcmp(k, "search_url")) { free(g_cfg.search_url); g_cfg.search_url = *v ? xstrdup(v) : NULL; }
         else if (!strcmp(k, "max_iters")) { int n = atoi(v); if (n > 0) g_cfg.max_iters = n; }
@@ -559,10 +576,14 @@ static void config_text(sbuf *bp) {
     sb_printf(&b, "show_search=%d\n", g_cfg.show_search ? 1 : 0);
     sb_printf(&b, "show_edit=%d\n", g_cfg.show_edit ? 1 : 0);
     sb_printf(&b, "show_write=%d\n", g_cfg.show_write ? 1 : 0);
+    sb_printf(&b, "show_index=%d\n", g_cfg.show_index ? 1 : 0);
     sb_printf(&b, "mode=%s\n", mode_name(g_mode_saved));
     sb_printf(&b, "max_iters=%d\n", g_cfg.max_iters);
     sb_printf(&b, "memory=%d\n", g_cfg.memory ? 1 : 0);
     sb_printf(&b, "web=%d\n", g_cfg.web ? 1 : 0);
+    sb_printf(&b, "index=%d\n", g_cfg.index ? 1 : 0);
+    sb_printf(&b, "index_map=%d\n", g_cfg.index_map ? 1 : 0);
+    if (g_cfg.index_embed && *g_cfg.index_embed) sb_printf(&b, "index_embed=%s\n", g_cfg.index_embed);
     sb_printf(&b, "sandbox=%s\n", g_cfg.sandbox ? "bwrap" : "off");
     if (g_cfg.search_url) sb_printf(&b, "search_url=%s\n", g_cfg.search_url);
     sb_printf(&b, "memory_every=%d\n", g_cfg.memory_every);

@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <math.h>
 #include "../src/common.h"
+#include "../lib/codeindex/codeindex.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -3613,6 +3614,857 @@ static void test_worktree(void) {
     snprintf(cmd, sizeof cmd, "rm -rf %s", base); CHECK(system(cmd) == 0);
 }
 
+/* ---------- semantic repository intelligence (repo_index.c) ---------- */
+static void test_repo_index(void) {
+    /* 1. Identifier-aware code tokenizer */
+    {
+        char *toks[32];
+        const char *s = "guardThinking HTTPClient shrink_context v2_parseJSON";
+        int n = idx_tokenize_code(s, strlen(s), toks, 32);
+        CHECK(n >= 8);
+        bool has_guard = false, has_thinking = false, has_http = false, has_client = false, has_shrink = false, has_context = false, has_json = false;
+        for (int i = 0; i < n; i++) {
+            if (!strcmp(toks[i], "guard")) has_guard = true;
+            if (!strcmp(toks[i], "thinking")) has_thinking = true;
+            if (!strcmp(toks[i], "http")) has_http = true;
+            if (!strcmp(toks[i], "client")) has_client = true;
+            if (!strcmp(toks[i], "shrink")) has_shrink = true;
+            if (!strcmp(toks[i], "context")) has_context = true;
+            if (!strcmp(toks[i], "json")) has_json = true;
+            free(toks[i]);
+        }
+        CHECK(has_guard && has_thinking && has_http && has_client && has_shrink && has_context && has_json);
+    }
+
+    /* 2. .gitignore matcher */
+    {
+        const char *rules = "# comment\n*.o\n!keep.o\nbuild/\n/root.log\n";
+        CHECK(idx_gitignore_match(rules, "src/main.o", false));
+        CHECK(!idx_gitignore_match(rules, "keep.o", false));
+        CHECK(idx_gitignore_match(rules, "build", true));
+        CHECK(idx_gitignore_match(rules, "build/out.c", false));
+        CHECK(idx_gitignore_match(rules, "root.log", false));
+        CHECK(!idx_gitignore_match(rules, "sub/root.log", false));
+        CHECK(!idx_gitignore_match(rules, "src/main.c", false));
+    }
+
+    /* 3. Multi-language structural scanners */
+    {
+        sbuf out; sb_init(&out);
+        const char *csrc =
+            "#include \"foo.h\"\n"
+            "#define MAX_BUF 64\n"
+            "/* void fake_in_comment(void) { } */\n"
+            "typedef struct { int x; } Point;\n"
+            "enum Color { RED, BLUE };\n"
+            "// Computes distance\n"
+            "static int calc_dist(Point a) {\n"
+            "    const char *s = \"int fake_in_string() { }\";\n"
+            "    return a.x;\n"
+            "}\n";
+        CHECK(idx_scan_summary("geom.c", csrc, strlen(csrc), &out) == 4);
+        CHECK(strstr(out.data, "macro:MAX_BUF::2-2\n"));
+        CHECK(strstr(out.data, "type:Point::4-4\n"));
+        CHECK(strstr(out.data, "enum:Color::5-5\n"));
+        CHECK(strstr(out.data, "func:calc_dist::7-10\n"));
+        CHECK(!strstr(out.data, "fake_in_comment") && !strstr(out.data, "fake_in_string"));
+        sb_free(&out);
+
+        sb_init(&out);
+        const char *pysrc =
+            "import os\n"
+            "class Engine:\n"
+            "    \"\"\"Core engine.\"\"\"\n"
+            "    def start(self):\n"
+            "        return 1\n"
+            "    async def stop(self):\n"
+            "        return 0\n"
+            "def helper():\n"
+            "    # def fake(): pass\n"
+            "    return Engine()\n";
+        CHECK(idx_scan_summary("engine.py", pysrc, strlen(pysrc), &out) == 4);
+        CHECK(strstr(out.data, "type:Engine::2-7\n"));
+        CHECK(strstr(out.data, "method:start:Engine:4-5\n"));
+        CHECK(strstr(out.data, "method:stop:Engine:6-7\n"));
+        CHECK(strstr(out.data, "func:helper::8-10\n"));
+        CHECK(!strstr(out.data, "fake"));
+        sb_free(&out);
+
+        sb_init(&out);
+        const char *tssrc =
+            "import { x } from './x';\n"
+            "export interface Config {\n"
+            "  port: number;\n"
+            "}\n"
+            "export class Server {\n"
+            "  listen(port: number) {\n"
+            "    return port;\n"
+            "  }\n"
+            "}\n"
+            "export const buildApp = (cfg: Config) => {\n"
+            "  return new Server();\n"
+            "};\n";
+        CHECK(idx_scan_summary("srv.ts", tssrc, strlen(tssrc), &out) == 4);
+        CHECK(strstr(out.data, "type:Config::2-4\n"));
+        CHECK(strstr(out.data, "type:Server::5-9\n"));
+        CHECK(strstr(out.data, "method:listen:Server:6-8\n"));
+        CHECK(strstr(out.data, "func:buildApp::10-12\n"));
+        sb_free(&out);
+
+        sb_init(&out);
+        const char *rssrc =
+            "use std::io;\n"
+            "pub struct Cache<'a> { data: &'a str }\n"
+            "impl<'a> Cache<'a> {\n"
+            "    pub fn get(&self) -> &'a str {\n"
+            "        self.data\n"
+            "    }\n"
+            "}\n"
+            "pub fn init_cache() {\n"
+            "}\n";
+        CHECK(idx_scan_summary("cache.rs", rssrc, strlen(rssrc), &out) == 3);
+        CHECK(strstr(out.data, "type:Cache::2-2\n"));
+        CHECK(strstr(out.data, "method:get:Cache:4-6\n"));
+        CHECK(strstr(out.data, "func:init_cache::8-9\n"));
+        sb_free(&out);
+
+        sb_init(&out);
+        const char *gosrc =
+            "package main\n"
+            "type Router struct { n int }\n"
+            "func (r *Router) Serve() {\n"
+            "    println(r.n)\n"
+            "}\n"
+            "func main() {\n"
+            "}\n";
+        CHECK(idx_scan_summary("main.go", gosrc, strlen(gosrc), &out) == 3);
+        CHECK(strstr(out.data, "type:Router::2-2\n"));
+        CHECK(strstr(out.data, "method:Serve:Router:3-5\n"));
+        CHECK(strstr(out.data, "func:main::6-7\n"));
+        sb_free(&out);
+
+        sb_init(&out);
+        const char *mdsrc =
+            "# Title\n"
+            "intro\n"
+            "```sh\n"
+            "# not a heading\n"
+            "```\n"
+            "## Usage\n"
+            "details\n";
+        CHECK(idx_scan_summary("README.md", mdsrc, strlen(mdsrc), &out) == 2);
+        CHECK(strstr(out.data, "section:Title::1-7\n"));
+        CHECK(strstr(out.data, "section:Usage::6-7\n"));
+        CHECK(!strstr(out.data, "not a heading"));
+        sb_free(&out);
+    }
+
+    /* 4. Full multi-file repo: graph, PageRank, BM25, body slices, dirty refresh, atomic cache & tools */
+    {
+        char tmpl[] = "/tmp/corbie_idx_XXXXXX";
+        char *dir = mkdtemp(tmpl);
+        CHECK(dir != NULL);
+        if (!dir) return;
+
+        char p[512];
+        snprintf(p, sizeof p, "%s/.gitignore", dir);
+        CHECK(write_whole_file(p, "ignored.c\n", 10) == 0);
+        snprintf(p, sizeof p, "%s/ignored.c", dir);
+        CHECK(write_whole_file(p, "void ignored_fn(void) {}\n", 25) == 0);
+        snprintf(p, sizeof p, "%s/bin.c", dir);
+        CHECK(write_whole_file(p, "abc\0def", 7) == 0);
+
+        snprintf(p, sizeof p, "%s/core.c", dir);
+        const char *core =
+            "// Invalidates prompt cache thinking signatures when prefix changes\n"
+            "int guardThinkingCache(int version) {\n"
+            "    return version + 1;\n"
+            "}\n"
+            "int unusedLeaf(void) {\n"
+            "    return 42;\n"
+            "}\n";
+        CHECK(write_whole_file(p, core, strlen(core)) == 0);
+
+        snprintf(p, sizeof p, "%s/app.c", dir);
+        const char *app =
+            "#include \"core.h\"\n"
+            "int handleRequest(int v) {\n"
+            "    return guardThinkingCache(v);\n"
+            "}\n"
+            "int dispatchTurn(int v) {\n"
+            "    return handleRequest(v) + guardThinkingCache(v);\n"
+            "}\n";
+        CHECK(write_whole_file(p, app, strlen(app)) == 0);
+
+        repo_index_clear_cache(dir);
+        repo_index *idx = repo_index_open(dir);
+        CHECK(idx != NULL);
+        idx_stats st; repo_index_stats(idx, &st);
+        CHECK(st.files == 2 && st.symbols == 4 && st.edges >= 3);
+        CHECK(st.cache_bytes > 0);
+
+        /* Repo map includes core.c & app.c, excludes ignored.c & bin.c */
+        char *map = repo_index_map(idx, NULL, 2048);
+        CHECK(map && strstr(map, "core.c") && strstr(map, "app.c") && !strstr(map, "ignored.c") && !strstr(map, "bin.c"));
+        free(map);
+
+        /* Outline on single file and batched comma-separated files */
+        sbuf out; sb_init(&out);
+        repo_index_outline(idx, "app.c", 100, &out);
+        CHECK(strstr(out.data, "imports: core.h") && strstr(out.data, "handleRequest") && strstr(out.data, "dispatchTurn"));
+        sb_free(&out);
+
+        sb_init(&out);
+        repo_index_outline(idx, "core.c, app.c", 100, &out);
+        CHECK(strstr(out.data, "guardThinkingCache") && strstr(out.data, "handleRequest") && strstr(out.data, "dispatchTurn"));
+        sb_free(&out);
+
+        /* Semantic / identifier-split BM25 search (auto-inlines <=8-line bodies without duplicating signature) */
+        sb_init(&out);
+        repo_index_search(idx, "prompt cache thinking signature", NULL, NULL, 5, &out);
+        CHECK(strstr(out.data, "1. guardThinkingCache"));
+        CHECK(strstr(out.data, "callers:") && strstr(out.data, "handleRequest"));
+        CHECK(strstr(out.data, "     2| int guardThinkingCache(int version) {"));
+        CHECK(!strstr(out.data, "\n   int guardThinkingCache(int version)\n"));
+        sb_free(&out);
+
+        /* Symbol inspection: body slice + exact call-site lines + optional call_context snippets */
+        sb_init(&out);
+        repo_index_symbol_ex(idx, "guardThinkingCache", NULL, true, true, 1, &out);
+        CHECK(strstr(out.data, "core.c:2-4"));
+        CHECK(strstr(out.data, "callers:") && strstr(out.data, "handleRequest (app.c:3)") && strstr(out.data, "dispatchTurn (app.c:6)"));
+        CHECK(strstr(out.data, "call site handleRequest (app.c:3):") && strstr(out.data, "     3|     return guardThinkingCache(v);"));
+        CHECK(strstr(out.data, "     2| int guardThinkingCache(int version) {"));
+        CHECK(strstr(out.data, "     4| }"));
+        sb_free(&out);
+
+        /* Incremental dirty refresh after editing core.c */
+        const char *core2 =
+            "\n\n// Shifted down two lines\n"
+            "int guardThinkingCache(int version) {\n"
+            "    return version + 99;\n"
+            "}\n";
+        snprintf(p, sizeof p, "%s/core.c", dir);
+        CHECK(write_whole_file(p, core2, strlen(core2)) == 0);
+        repo_index_mark_dirty(idx, p);
+        sb_init(&out);
+        repo_index_symbol(idx, "guardThinkingCache", NULL, true, false, &out);
+        CHECK(strstr(out.data, "core.c:4-6") && strstr(out.data, "version + 99"));
+        sb_free(&out);
+
+        /* Cache persistence round-trip: reopen reloads cleanly */
+        repo_index_free(idx);
+        idx = repo_index_open(dir);
+        CHECK(idx != NULL);
+        repo_index_stats(idx, &st);
+        CHECK(st.files == 2 && st.symbols == 3);
+        /* Corrupt cache safely falls back to rescan */
+        CHECK(write_whole_file(st.cache_path, "BAD!", 4) == 0);
+        repo_index_free(idx);
+        idx = repo_index_open(dir);
+        CHECK(idx != NULL);
+        repo_index_stats(idx, &st);
+        CHECK(st.files == 2 && st.symbols == 3);
+
+        /* Zero extra code_* schemas in tools_definitions() (index upgrades read_file & grep in place) */
+        bool idx_was = g_cfg.index;
+        g_cfg.index = true;
+        tools_index_set(idx);
+        cJSON *defs = tools_definitions();
+        char *dtxt = cJSON_PrintUnformatted(defs);
+        CHECK(!strstr(dtxt, "\"code_outline\"") && !strstr(dtxt, "\"code_search\"") && !strstr(dtxt, "\"code_symbol\""));
+        free(dtxt); cJSON_Delete(defs);
+
+        cJSON *args = cJSON_CreateObject(); cJSON_AddStringToObject(args, "query", "guard thinking");
+        sb_init(&out);
+        CHECK(tools_execute("code_search", args, &out) == TOOL_OK && strstr(out.data, "guardThinkingCache"));
+        sb_free(&out); cJSON_Delete(args);
+
+        args = cJSON_CreateObject(); cJSON_AddStringToObject(args, "name", "dispatchTurn");
+        sb_init(&out);
+        CHECK(tools_execute("code_symbol", args, &out) == TOOL_OK && strstr(out.data, "callees:") && strstr(out.data, "guardThinkingCache"));
+        sb_free(&out); cJSON_Delete(args);
+
+        /* Batched comma-separated code_symbol lookup returns multiple definitions in one call */
+        args = cJSON_CreateObject(); cJSON_AddStringToObject(args, "name", "guardThinkingCache, handleRequest");
+        sb_init(&out);
+        CHECK(tools_execute("code_symbol", args, &out) == TOOL_OK && strstr(out.data, "guardThinkingCache [func]") && strstr(out.data, "handleRequest [func]"));
+        sb_free(&out); cJSON_Delete(args);
+
+        /* One-line .c definition beats .h prototype, and cross-language .py symbols do not pollute C callees */
+        snprintf(p, sizeof p, "%s/core.h", dir);
+        const char *hdr = "void resetTier(void);\n#define COLOR_RED 1\n";
+        CHECK(write_whole_file(p, hdr, strlen(hdr)) == 0);
+        snprintf(p, sizeof p, "%s/tier.c", dir);
+        const char *tierc =
+            "#include \"core.h\"\n"
+            "void resetTier(void) { int info = COLOR_RED; (void)info; }\n"
+            "void useTier(void) { resetTier(); }\n";
+        CHECK(write_whole_file(p, tierc, strlen(tierc)) == 0);
+        snprintf(p, sizeof p, "%s/helper.py", dir);
+        const char *py = "def info():\n    return 1\n";
+        CHECK(write_whole_file(p, py, strlen(py)) == 0);
+        repo_index_refresh(idx, true);
+        sb_init(&out);
+        repo_index_symbol(idx, "resetTier", NULL, false, true, &out);
+        CHECK(strstr(out.data, "tier.c:2-2") && !strstr(out.data, "core.h:1-1"));
+        CHECK(strstr(out.data, "useTier (tier.c:3)"));
+        CHECK(!strstr(out.data, "helper.py") && !strstr(out.data, "COLOR_RED"));
+        sb_free(&out);
+
+        g_cfg.index = false;
+        defs = tools_definitions();
+        dtxt = cJSON_PrintUnformatted(defs);
+        CHECK(!strstr(dtxt, "\"code_outline\"") && !strstr(dtxt, "\"code_search\"") && !strstr(dtxt, "\"code_symbol\""));
+        free(dtxt); cJSON_Delete(defs);
+        tools_index_set(NULL);
+        g_cfg.index = idx_was;
+
+        repo_index_free(idx);
+        repo_index_clear_cache(dir);
+        char cmd[600]; snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
+        CHECK(system(cmd) == 0);
+    }
+
+    /* 5. Phase 2: Reciprocal Rank Fusion (idx_rrf_merge) and embedding parsers */
+    {
+        int bm25[] = { 10, 20, 30 };
+        int vec[]  = { 30, 40, 10, 50 };
+        int out_ids[8]; float out_sc[8];
+        int n = idx_rrf_merge(bm25, 3, vec, 4, 60, out_ids, out_sc, 8);
+        CHECK(n == 5);
+        /* 10 (rank 0 + rank 2) and 30 (rank 2 + rank 0) both beat single-list items 20/40 (rank 1) which beat 50 (rank 3) */
+        CHECK((out_ids[0] == 10 && out_ids[1] == 30) || (out_ids[0] == 30 && out_ids[1] == 10));
+        CHECK(out_sc[0] > out_sc[2] && out_sc[2] >= out_sc[3] && out_sc[3] > out_sc[4] && out_ids[4] == 50);
+        CHECK(idx_rrf_merge(NULL, 0, vec, 2, 60, out_ids, NULL, 1) == 1 && out_ids[0] == 30);
+
+        float *vecs = NULL; int dim = 0; char err[256];
+        CHECK(ollama_embed_parse("{\"embeddings\":[[3,4],[0,5]]}", 2, &vecs, &dim, err, sizeof err) == 0);
+        CHECK(dim == 2 && vecs != NULL);
+        CHECK(vecs[0] > 0.59f && vecs[0] < 0.61f && vecs[1] > 0.79f && vecs[1] < 0.81f);   /* L2 normalized [0.6, 0.8] */
+        CHECK(vecs[2] == 0.0f && vecs[3] > 0.99f && vecs[3] < 1.01f);                      /* L2 normalized [0.0, 1.0] */
+        free(vecs);
+        CHECK(ollama_embed_parse("{\"error\":\"model not found\"}", 1, &vecs, &dim, err, sizeof err) != 0 && strstr(err, "model not found"));
+        CHECK(ollama_embed_parse("{\"embeddings\":[[1,2]]}", 2, &vecs, &dim, err, sizeof err) != 0);
+
+        /* OpenAI /embeddings parser respects out-of-order "index" */
+        CHECK(provider_embed_parse("{\"data\":[{\"index\":1,\"embedding\":[0,2]},{\"index\":0,\"embedding\":[3,4]}]}", 2, &vecs, &dim, err, sizeof err) == 0);
+        CHECK(dim == 2 && vecs[0] > 0.59f && vecs[0] < 0.61f && vecs[2] == 0.0f && vecs[3] > 0.99f);
+        free(vecs);
+        CHECK(provider_embed_parse("{\"data\":[{\"index\":0,\"embedding\":[1]},{\"index\":0,\"embedding\":[2]}]}", 2, &vecs, &dim, err, sizeof err) != 0);
+        const char *one = "hello";
+        CHECK(provider_embed("anthropic:claude-opus-5", &one, 1, &vecs, &dim, err, sizeof err) != 0 && strstr(err, "embeddings"));
+    }
+}
+
+static int mock_ci_embed(const char *model, const char *const *inputs, int n,
+                         float **vecs_out, int *dim_out, char *err, size_t err_n, void *ud) {
+    (void)model; (void)err; (void)err_n;
+    int *calls = (int *)ud;
+    if (calls) (*calls)++;
+    *dim_out = 2;
+    float *v = calloc((size_t)n * 2, sizeof(float));
+    for (int i = 0; i < n; i++) {
+        if (strstr(inputs[i], "verifyBearerJwt") || strstr(inputs[i], "user login authentication")) {
+            v[i * 2] = 1.0f; v[i * 2 + 1] = 0.0f;
+        } else {
+            v[i * 2] = 0.0f; v[i * 2 + 1] = 1.0f;
+        }
+    }
+    *vecs_out = v;
+    return 0;
+}
+
+static void test_codeindex_lib(void) {
+    char tpl[] = "/tmp/cilib_XXXXXX";
+    char *dir = mkdtemp(tpl);
+    CHECK(dir != NULL);
+    if (!dir) return;
+    char cdir[512], p[512];
+    snprintf(cdir, sizeof cdir, "%s/.cache", dir);
+    snprintf(p, sizeof p, "%s/auth.ts", dir);
+    const char *ts =
+        "export function verifyBearerJwt(tok: string): boolean {\n"
+        "  return tok.startsWith(\"eyJ\");\n"
+        "}\n"
+        "export function renderFooter(): string { return \"ok\"; }\n";
+    CHECK(write_whole_file(p, ts, strlen(ts)) == 0);
+
+    int embed_calls = 0;
+    ci_options opts = {
+        .cache_dir = cdir,
+        .embed_model = "mock-embed",
+        .embed_fn = mock_ci_embed,
+        .embed_ud = &embed_calls,
+    };
+    codeindex *ci = codeindex_open(dir, &opts);
+    CHECK(ci != NULL);
+    int nw = 0, re = 0; char err[128] = "";
+    CHECK(codeindex_embed_sync(ci, "mock-embed", &nw, &re, err, sizeof err) == 0);
+    CHECK(nw == 2 && re == 0 && embed_calls == 1);
+
+    /* Zero-lexical-overlap hybrid search finds verifyBearerJwt via callback */
+    char *sr = codeindex_search(ci, "user login authentication", NULL, NULL, 5);
+    CHECK(sr && strstr(sr, "hybrid BM25 + embeddings") && strstr(sr, "1. verifyBearerJwt"));
+    free(sr);
+
+    /* Direct map, outline, symbol, stats */
+    char *mp = codeindex_map(ci, NULL, 1024);
+    CHECK(mp && strstr(mp, "auth.ts"));
+    free(mp);
+    char *sy = codeindex_symbol(ci, "verifyBearerJwt,renderFooter", NULL, true, false);
+    CHECK(sy && strstr(sy, "verifyBearerJwt [func]") && strstr(sy, "renderFooter [func]"));
+    free(sy);
+    ci_stats st; codeindex_stats(ci, &st);
+    CHECK(st.files == 1 && st.symbols == 2 && st.embed_count == 2 && strstr(st.cache_path, cdir));
+
+    codeindex_free(ci);
+    codeindex_clear_cache(dir, cdir);
+    rmdir(cdir);
+    unlink(p);
+    rmdir(dir);
+
+    /* Tier 2: import-aware call-graph disambiguation + manifest indexing */
+    char tpl2[] = "/tmp/cilib2_XXXXXX";
+    char *d2 = mkdtemp(tpl2);
+    CHECK(d2 != NULL);
+    if (!d2) return;
+    char pa[512], pb[512], suba[512], subb[512], papp[512], pcargo[512], ppkg[512], pgo[512], pcmake[512], cdir2[512];
+    snprintf(cdir2, sizeof cdir2, "%s/.cache", d2);
+    snprintf(suba, sizeof suba, "%s/pkg_a", d2); mkdir_p(suba);
+    snprintf(subb, sizeof subb, "%s/pkg_b", d2); mkdir_p(subb);
+    snprintf(pa, sizeof pa, "%s/pkg_a/store.ts", d2);
+    snprintf(pb, sizeof pb, "%s/pkg_b/store.ts", d2);
+    snprintf(papp, sizeof papp, "%s/app.ts", d2);
+    snprintf(pcargo, sizeof pcargo, "%s/Cargo.toml", d2);
+    snprintf(ppkg, sizeof ppkg, "%s/package.json", d2);
+    snprintf(pgo, sizeof pgo, "%s/go.mod", d2);
+    snprintf(pcmake, sizeof pcmake, "%s/CMakeLists.txt", d2);
+
+    const char *st_src = "export function flush() {\n  return 1;\n}\n";
+    const char *app_src = "import { flush } from './pkg_b/store';\nexport function runApp() {\n  return flush();\n}\n";
+    const char *cargo_src = "[package]\nname = \"tsdb\"\nversion = \"0.2.0\"\n[dependencies]\nserde = \"1.0.210\"\ntokio = { version = \"1.40\" }\n";
+    const char *pkg_src = "{\n  \"name\": \"web\",\n  \"version\": \"1.0.0\",\n  \"scripts\": {\n    \"build\": \"tsc\"\n  },\n  \"dependencies\": {\n    \"express\": \"^4.19.2\"\n  }\n}\n";
+    const char *go_src = "module example.com/tsdb\n\ngo 1.23\n\nrequire (\n\tgithub.com/klauspost/compress v1.17.9\n)\n";
+    const char *cmake_src = "project(tsdb)\nfind_package(ZLIB REQUIRED)\nadd_executable(tsdb_bin main.c)\n";
+
+    CHECK(write_whole_file(pa, st_src, strlen(st_src)) == 0);
+    CHECK(write_whole_file(pb, st_src, strlen(st_src)) == 0);
+    CHECK(write_whole_file(papp, app_src, strlen(app_src)) == 0);
+    CHECK(write_whole_file(pcargo, cargo_src, strlen(cargo_src)) == 0);
+    CHECK(write_whole_file(ppkg, pkg_src, strlen(pkg_src)) == 0);
+    CHECK(write_whole_file(pgo, go_src, strlen(go_src)) == 0);
+    CHECK(write_whole_file(pcmake, cmake_src, strlen(cmake_src)) == 0);
+
+    ci_options opts2 = { .cache_dir = cdir2 };
+    codeindex *ci2 = codeindex_open(d2, &opts2);
+    CHECK(ci2 != NULL);
+    /* Import-aware graph resolves flush() in app.ts to pkg_b/store.ts, NOT pkg_a/store.ts */
+    char *sb_b = codeindex_symbol(ci2, "flush", "pkg_b/store.ts", false, true);
+    char *sb_a = codeindex_symbol(ci2, "flush", "pkg_a/store.ts", false, true);
+    CHECK(sb_b && strstr(sb_b, "runApp (app.ts:3)"));
+    CHECK(sb_a && !strstr(sb_a, "runApp"));
+    free(sb_b); free(sb_a);
+
+    /* Manifest search & outline across Cargo.toml, package.json, go.mod, CMakeLists.txt */
+    char *ms = codeindex_search(ci2, "dependencies serde express", NULL, NULL, 10);
+    CHECK(ms && strstr(ms, "Cargo.toml") && strstr(ms, "serde") && strstr(ms, "package.json") && strstr(ms, "express"));
+    free(ms);
+    char *mo = codeindex_outline(ci2, "go.mod,CMakeLists.txt", 100);
+    CHECK(mo && strstr(mo, "klauspost/compress") && strstr(mo, "tsdb_bin"));
+    free(mo);
+
+    codeindex_free(ci2);
+    codeindex_clear_cache(d2, cdir2);
+    rmdir(cdir2);
+    unlink(pa); unlink(pb); unlink(papp); unlink(pcargo); unlink(ppkg); unlink(pgo); unlink(pcmake);
+    rmdir(suba); rmdir(subb); rmdir(d2);
+
+    /* C & Java optimizations: C extern "C", fn-ptr typedef, globals, static linkage, meson/Makefile vars;
+     * Java nested classes, interfaces, enum methods, Javadoc over @Annotations, import static / wildcard,
+     * qualified Parent.method callers, pom.xml & build.gradle.kts manifests. */
+    char tpl3[] = "/tmp/cilib3_XXXXXX";
+    char *d3 = mkdtemp(tpl3);
+    CHECK(d3 != NULL);
+    if (!d3) return;
+    char d3_c[512], d3_ja[512], d3_jb[512], d3_jt[512], cdir3[512];
+    snprintf(cdir3, sizeof cdir3, "%s/.cache", d3);
+    snprintf(d3_c, sizeof d3_c, "%s/csrc", d3); mkdir_p(d3_c);
+    snprintf(d3_ja, sizeof d3_ja, "%s/src/main/java/com/acme/core", d3); mkdir_p(d3_ja);
+    snprintf(d3_jb, sizeof d3_jb, "%s/src/main/java/com/acme/other", d3); mkdir_p(d3_jb);
+    snprintf(d3_jt, sizeof d3_jt, "%s/src/test/java/com/acme/core", d3); mkdir_p(d3_jt);
+
+    char pf[14][512];
+    snprintf(pf[0], sizeof pf[0], "%s/csrc/api.h", d3);
+    snprintf(pf[1], sizeof pf[1], "%s/csrc/a.c", d3);
+    snprintf(pf[2], sizeof pf[2], "%s/csrc/b.c", d3);
+    snprintf(pf[3], sizeof pf[3], "%s/meson.build", d3);
+    snprintf(pf[4], sizeof pf[4], "%s/Makefile", d3);
+    snprintf(pf[5], sizeof pf[5], "%s/src/main/java/com/acme/core/Storage.java", d3);
+    snprintf(pf[6], sizeof pf[6], "%s/src/main/java/com/acme/core/MathUtil.java", d3);
+    snprintf(pf[7], sizeof pf[7], "%s/src/main/java/com/acme/other/MathUtil.java", d3);
+    snprintf(pf[8], sizeof pf[8], "%s/src/main/java/com/acme/core/Engine.java", d3);
+    snprintf(pf[9], sizeof pf[9], "%s/src/main/java/com/acme/core/Handlers.java", d3);
+    snprintf(pf[10], sizeof pf[10], "%s/src/test/java/com/acme/core/EngineTest.java", d3);
+    snprintf(pf[11], sizeof pf[11], "%s/pom.xml", d3);
+    snprintf(pf[12], sizeof pf[12], "%s/build.gradle.kts", d3);
+
+    const char *c_hdr =
+        "#ifdef __cplusplus\nextern \"C\" {\n#endif\n"
+        "typedef int (*event_cb)(void *ctx, int code);\n"
+        "int process_batch(\n"
+        "    int count,\n"
+        "    event_cb cb);\n"
+        "#ifdef __cplusplus\n}\n#endif\n";
+    const char *c_a =
+        "#include \"api.h\"\n"
+        "static const struct { int id; const char *tag; } ROUTE_TABLE[] = { { 1, \"a\" } };\n"
+        "/**\n * Internal private helper for unit A.\n */\n"
+        "static int local_step(int x) { return x + ROUTE_TABLE[0]; }\n"
+        "int process_batch(int count, event_cb cb) {\n"
+        "    return cb ? cb(0, local_step(count)) : local_step(count);\n"
+        "}\n";
+    const char *c_b =
+        "#include \"api.h\"\n"
+        "int run_other(void) {\n"
+        "    return process_batch(1, 0) + local_step(2);\n"
+        "}\n";
+    const char *meson_src =
+        "project('fastdb', 'c')\n"
+        "zdep = dependency('zlib')\n"
+        "executable('fastdb_cli', 'csrc/a.c', dependencies: [zdep])\n";
+    const char *make_src =
+        "CC = gcc\n"
+        "CFLAGS = -O2 -Wall\n"
+        "LDFLAGS = -lz\n"
+        "all:\n\t$(CC) $(CFLAGS) csrc/a.c\n";
+    const char *j_iface =
+        "package com.acme.core;\n"
+        "import java.io.IOException;\n"
+        "public interface Storage {\n"
+        "    void flushAll()\n"
+        "        throws IOException;\n"
+        "}\n";
+    const char *j_math_core =
+        "package com.acme.core;\n"
+        "public class MathUtil {\n"
+        "    public static int clampVal(int v) { return v < 0 ? 0 : v; }\n"
+        "}\n";
+    const char *j_math_other =
+        "package com.acme.other;\n"
+        "public class MathUtil {\n"
+        "    public static int clampVal(int v) { return v; }\n"
+        "}\n";
+    const char *j_engine =
+        "package com.acme.core;\n"
+        "import static com.acme.core.MathUtil.clampVal;\n"
+        "import java.io.IOException;\n"
+        "public class Engine implements Storage {\n"
+        "    public static class Builder {\n"
+        "        public Engine build() { return new Engine(); }\n"
+        "    }\n"
+        "    public enum State {\n"
+        "        READY(1),\n"
+        "        STOPPED(2);\n"
+        "        public int code() { return 1; }\n"
+        "    }\n"
+        "    /**\n"
+        "     * Flushes pending segments to disk safely.\n"
+        "     * @throws IOException on I/O failure\n"
+        "     */\n"
+        "    @Override\n"
+        "    @SuppressWarnings(\"unused\")\n"
+        "    public void flushAll()\n"
+        "        throws IOException {\n"
+        "        clampVal(42);\n"
+        "    }\n"
+        "}\n";
+    const char *j_handlers =
+        "package com.acme.core;\n"
+        "public class Handlers {\n"
+        "    public static void auditLog(String m) {}\n"
+        "    public static class OrderHandler {\n"
+        "        public void handle() { auditLog(\"order\"); }\n"
+        "    }\n"
+        "    public static class PaymentHandler {\n"
+        "        public void handle() { auditLog(\"pay\"); }\n"
+        "    }\n"
+        "}\n";
+    const char *j_test =
+        "package com.acme.core;\n"
+        "public class EngineTest {\n"
+        "    void testFlush() throws Exception { new Engine().flushAll(); }\n"
+        "}\n";
+    const char *pom_src =
+        "<project>\n"
+        "  <groupId>com.acme</groupId>\n"
+        "  <artifactId>acme-db</artifactId>\n"
+        "  <version>1.2.3</version>\n"
+        "  <dependencies>\n"
+        "    <dependency>\n"
+        "      <groupId>com.fasterxml.jackson.core</groupId>\n"
+        "      <artifactId>jackson-databind</artifactId>\n"
+        "      <version>2.17.2</version>\n"
+        "    </dependency>\n"
+        "  </dependencies>\n"
+        "</project>\n";
+    const char *gradle_src =
+        "plugins {\n"
+        "    id(\"org.springframework.boot\") version \"3.3.0\"\n"
+        "}\n"
+        "dependencies {\n"
+        "    implementation(\"io.netty:netty-all:4.1.112.Final\")\n"
+        "}\n";
+
+    const char *srcs[13] = {
+        c_hdr, c_a, c_b, meson_src, make_src,
+        j_iface, j_math_core, j_math_other, j_engine, j_handlers, j_test, pom_src, gradle_src
+    };
+    for (int i = 0; i < 13; i++) CHECK(write_whole_file(pf[i], srcs[i], strlen(srcs[i])) == 0);
+
+    ci_options opts3 = { .cache_dir = cdir3 };
+    codeindex *ci3 = codeindex_open(d3, &opts3);
+    CHECK(ci3 != NULL);
+
+    /* C checks: fn-ptr typedef + extern "C" prototype + global table + static internal linkage + meson/Makefile */
+    char *co = codeindex_outline(ci3, "csrc/api.h,csrc/a.c,Makefile,meson.build", 100);
+    CHECK(co && strstr(co, "event_cb") && strstr(co, "process_batch") && strstr(co, "ROUTE_TABLE") &&
+          strstr(co, "CFLAGS") && strstr(co, "fastdb_cli"));
+    free(co);
+
+    char *cs_loc = codeindex_symbol(ci3, "local_step", "csrc/a.c", false, true);
+    CHECK(cs_loc && strstr(cs_loc, "process_batch (csrc/a.c:") && !strstr(cs_loc, "run_other") &&
+          strstr(cs_loc, "Internal private helper"));
+    free(cs_loc);
+
+    /* Multi-line header prototype is demoted below .c definition in search */
+    char *cs_pb = codeindex_search(ci3, "process_batch", NULL, NULL, 5);
+    CHECK(cs_pb && strstr(cs_pb, "csrc/a.c") && !strstr(cs_pb, "csrc/api.h"));
+    free(cs_pb);
+
+    /* Java checks: interface method, nested class Builder.build, enum method State.code (and NOT enum constants), Javadoc over @Override */
+    char *jo = codeindex_outline(ci3, "src/main/java/com/acme/core/Storage.java,src/main/java/com/acme/core/Engine.java", 100);
+    CHECK(jo && strstr(jo, "Storage.void flushAll()") && strstr(jo, "Builder.public Engine build()") &&
+          strstr(jo, "State.public int code()") && strstr(jo, "Engine.public void flushAll()") &&
+          strstr(jo, "throws IOException") && !strstr(jo, "READY") && !strstr(jo, "STOPPED"));
+    free(jo);
+
+    char *jf = codeindex_symbol(ci3, "Engine.flushAll", NULL, false, true);
+    CHECK(jf && strstr(jf, "Flushes pending segments") && strstr(jf, "(1 in tests)"));
+    free(jf);
+
+    /* Java import static resolution: Engine.flushAll -> core/MathUtil.clampVal, NOT other/MathUtil */
+    char *jc_core = codeindex_symbol(ci3, "clampVal", "com/acme/core/MathUtil.java", false, true);
+    char *jc_other = codeindex_symbol(ci3, "clampVal", "com/acme/other/MathUtil.java", false, true);
+    CHECK(jc_core && strstr(jc_core, "Engine.flushAll"));
+    CHECK(jc_other && !strstr(jc_other, "Engine.flushAll"));
+    free(jc_core); free(jc_other);
+
+    /* Qualified Parent.method callers: both OrderHandler.handle and PaymentHandler.handle preserved */
+    char *jaud = codeindex_symbol(ci3, "auditLog", NULL, false, true);
+    CHECK(jaud && strstr(jaud, "OrderHandler.handle") && strstr(jaud, "PaymentHandler.handle"));
+    free(jaud);
+
+    /* Java Maven & Gradle manifests */
+    char *jm = codeindex_search(ci3, "maven gradle dependencies jackson netty", NULL, NULL, 10);
+    CHECK(jm && strstr(jm, "pom.xml") && strstr(jm, "jackson-databind") &&
+          strstr(jm, "build.gradle.kts") && strstr(jm, "netty-all"));
+    free(jm);
+
+    /* Root code_map Dirs/Test summary + one-shot code_outline("tests") coverage overview */
+    char *cm3 = codeindex_map(ci3, NULL, 2000);
+    CHECK(cm3 && strstr(cm3, "Dirs:") && strstr(cm3, "Test files: 1"));
+    free(cm3);
+    char *to3 = codeindex_outline(ci3, "tests", 100);
+    CHECK(to3 && strstr(to3, "EngineTest.java") &&
+          strstr(to3, "Production files with test references") && strstr(to3, "Engine.java") &&
+          strstr(to3, "Production files without detected test references") && strstr(to3, "Handlers.java"));
+    free(to3);
+
+    /* Fast single-file ci_file_outline & ci_annotate_grep + zero-extra-tool smart read_file/grep */
+    int nsym_j = 0;
+    char *fo = ci_file_outline("Engine.java", j_engine, strlen(j_engine), 50, &nsym_j);
+    CHECK(fo && nsym_j >= 4 && strstr(fo, "Builder.public Engine build()") && strstr(fo, "Engine.public void flushAll()"));
+    free(fo);
+
+    /* 1-3 matches keep inline path:line: format; >=4 matches group under one header with deduplicated symbols */
+    char graw[3072];
+    snprintf(graw, sizeof graw, "%s:20:        clampVal(42);\n%s:1:package com.acme.core;\n", pf[8], pf[8]);
+    char *gann = ci_annotate_grep(graw, strlen(graw), NULL, 8192);
+    CHECK(gann && strstr(gann, ":20: [Engine.flushAll L") && strstr(gann, "clampVal(42);") &&
+          strstr(gann, ":1:package com.acme.core;"));
+    free(gann);
+
+    snprintf(graw, sizeof graw,
+             "%s:20:        clampVal(42);\n%s:21:        clampVal(99);\n%s:22:        clampVal(7);\n%s:1:package com.acme.core;\n",
+             pf[8], pf[8], pf[8], pf[8]);
+    gann = ci_annotate_grep(graw, strlen(graw), NULL, 8192);
+    CHECK(gann && strstr(gann, "[Engine.flushAll L") && strstr(gann, "clampVal(42);") &&
+          strstr(gann, "clampVal(99);") && strstr(gann, "1: package com.acme.core;"));
+    /* Deduplicated symbol header: [Engine.flushAll L appears only once even for 3 matches in flushAll */
+    const char *first_hdr = gann ? strstr(gann, "[Engine.flushAll L") : NULL;
+    CHECK(first_hdr && !strstr(first_hdr + 1, "[Engine.flushAll L"));
+    free(gann);
+
+    /* Huge single minified line is capped at 220 chars and never hides subsequent matches */
+    sbuf mraw; sb_init(&mraw);
+    sb_printf(&mraw, "%s:1:", pf[8]);
+    for (int k = 0; k < 400; k++) sb_putc(&mraw, 'x');
+    sb_printf(&mraw, "\n%s:20:        clampVal(42);\n", pf[8]);
+    char *mann = ci_annotate_grep(mraw.data, mraw.len, NULL, 8192);
+    CHECK(mann && strstr(mann, "...[+") && strstr(mann, "clampVal(42);"));
+    free(mann);
+    sb_free(&mraw);
+
+    /* Smart read_file (>800L code file) & zero extra code_* schemas in tools_definitions() */
+    char bigp[512];
+    snprintf(bigp, sizeof bigp, "%s/csrc/big.c", d3);
+    sbuf big; sb_init(&big);
+    sb_puts(&big, "/* header */\n");
+    for (int fni = 0; fni < 90; fni++) {
+        sb_printf(&big, "int helper_fn_%d(int x) {\n", fni);
+        for (int k = 0; k < 7; k++) sb_printf(&big, "    x += %d;\n", k);
+        sb_puts(&big, "    return x;\n}\n");
+    }
+    CHECK(write_whole_file(bigp, big.data, big.len) == 0);
+    sb_free(&big);
+
+    bool prev_idx = g_cfg.index;
+    g_cfg.index = true;
+    cJSON *tdefs = tools_definitions();
+    char *tdefs_s = cJSON_PrintUnformatted(tdefs);
+    CHECK(tdefs_s && strstr(tdefs_s, "\"read_file\"") && strstr(tdefs_s, "\"grep\"") &&
+          !strstr(tdefs_s, "\"code_outline\"") && !strstr(tdefs_s, "\"code_search\"") && !strstr(tdefs_s, "\"code_symbol\""));
+    free(tdefs_s);
+    cJSON_Delete(tdefs);
+
+    /* Smart list_dir: file/test counts, small-dir inline listing, single-child chain collapsing */
+    cJSON *largs = cJSON_CreateObject();
+    cJSON_AddStringToObject(largs, "path", d3);
+    sbuf lout; sb_init(&lout);
+    CHECK(tools_execute("list_dir", largs, &lout) == TOOL_OK);
+    CHECK(strstr(lout.data, "csrc/") && strstr(lout.data, "big.c") && strstr(lout.data, "1 test"));
+    sb_free(&lout);
+    cJSON_Delete(largs);
+    char srcd[512]; snprintf(srcd, sizeof srcd, "%s/src", d3);
+    largs = cJSON_CreateObject();
+    cJSON_AddStringToObject(largs, "path", srcd);
+    sb_init(&lout);
+    CHECK(tools_execute("list_dir", largs, &lout) == TOOL_OK);
+    CHECK(strstr(lout.data, "main/java/com/acme/") && strstr(lout.data, "test/java/com/acme/core/"));
+    sb_free(&lout);
+    cJSON_Delete(largs);
+    /* Target single-child auto-descent: list_dir(src/main) descends to src/main/java/com/acme/ */
+    char maind[512]; snprintf(maind, sizeof maind, "%s/src/main", d3);
+    largs = cJSON_CreateObject();
+    cJSON_AddStringToObject(largs, "path", maind);
+    sb_init(&lout);
+    CHECK(tools_execute("list_dir", largs, &lout) == TOOL_OK);
+    CHECK(strstr(lout.data, "main/java/com/acme/") && strstr(lout.data, "core/") && strstr(lout.data, "other/"));
+    sb_free(&lout);
+    cJSON_Delete(largs);
+
+    /* Huge non-code file (>800L) caps un-ranged read_file to 160L; explicit offset/limit reads verbatim */
+    char lockp[512]; snprintf(lockp, sizeof lockp, "%s/big.lock", d3);
+    sbuf lkf; sb_init(&lkf);
+    for (int k = 1; k <= 900; k++) sb_printf(&lkf, "entry_%d = \"1.0.%d\"\n", k, k);
+    CHECK(write_whole_file(lockp, lkf.data, lkf.len) == 0);
+    sb_free(&lkf);
+    cJSON *lkr = cJSON_CreateObject();
+    cJSON_AddStringToObject(lkr, "path", lockp);
+    sbuf lkout; sb_init(&lkout);
+    CHECK(tools_execute("read_file", lkr, &lkout) == TOOL_OK);
+    CHECK(strstr(lkout.data, "[large non-code file") && strstr(lkout.data, "entry_160") && !strstr(lkout.data, "entry_500"));
+    sb_free(&lkout);
+    cJSON_AddNumberToObject(lkr, "offset", 890);
+    cJSON_AddNumberToObject(lkr, "limit", 15);
+    sb_init(&lkout);
+    CHECK(tools_execute("read_file", lkr, &lkout) == TOOL_OK);
+    CHECK(strstr(lkout.data, "entry_900") && !strstr(lkout.data, "[large non-code file"));
+    sb_free(&lkout);
+    cJSON_Delete(lkr);
+    unlink(lockp);
+
+    /* Broad multi-file grep (>100 lines total) caps runaway file (>20 matches) to first 12 + summary */
+    sbuf braw; sb_init(&braw);
+    for (int k = 1; k <= 35; k++) sb_printf(&braw, "noisy.c:%d:    match_line_%d();\n", k, k);
+    for (int k = 1; k <= 80; k++) sb_printf(&braw, "other_%d.c:5:    hit();\n", k);
+    char *bann = ci_annotate_grep(braw.data, braw.len, NULL, 32768);
+    CHECK(bann && strstr(bann, "match_line_12()") && !strstr(bann, "match_line_30()") &&
+          strstr(bann, "+23 more matches in this file") && strstr(bann, "other_80.c:5:hit();"));
+    free(bann);
+    sb_free(&braw);
+
+    cJSON *rargs = cJSON_CreateObject();
+    cJSON_AddStringToObject(rargs, "path", bigp);
+    sbuf rout; sb_init(&rout);
+    CHECK(tools_execute("read_file", rargs, &rout) == TOOL_OK);
+    CHECK(strstr(rout.data, "[outline of") && strstr(rout.data, "helper_fn_89"));
+    sb_free(&rout);
+    /* Session deduplication: identical unchanged >=2 KB outline returns compact stub until cache cleared */
+    sb_init(&rout);
+    CHECK(tools_execute("read_file", rargs, &rout) == TOOL_OK);
+    CHECK(strstr(rout.data, "[already read earlier in this session and unchanged"));
+    sb_free(&rout);
+    tools_read_cache_clear();
+    /* Offset without limit on a >320L remaining range defaults to a 250-line window (not 2000L) */
+    cJSON_AddNumberToObject(rargs, "offset", 100);
+    sb_init(&rout);
+    CHECK(tools_execute("read_file", rargs, &rout) == TOOL_OK);
+    CHECK(strstr(rout.data, "[showing lines 100-349;") && strstr(rout.data, "offset=350"));
+    sb_free(&rout);
+    cJSON_Delete(rargs);
+
+    rargs = cJSON_CreateObject();
+    cJSON_AddStringToObject(rargs, "path", bigp);
+    cJSON_AddNumberToObject(rargs, "offset", 1);
+    cJSON_AddNumberToObject(rargs, "limit", 12);
+    sb_init(&rout);
+    CHECK(tools_execute("read_file", rargs, &rout) == TOOL_OK);
+    CHECK(!strstr(rout.data, "[outline of") && strstr(rout.data, "helper_fn_0"));
+    sb_free(&rout);
+    cJSON_Delete(rargs);
+
+    cJSON *gargs = cJSON_CreateObject();
+    cJSON_AddStringToObject(gargs, "pattern", "helper_fn_89");
+    cJSON_AddStringToObject(gargs, "path", bigp);
+    sbuf gout; sb_init(&gout);
+    CHECK(tools_execute("grep", gargs, &gout) == TOOL_OK);
+    CHECK(strstr(gout.data, "[helper_fn_89 L"));
+    sb_free(&gout);
+    cJSON_Delete(gargs);
+
+    /* Real git-repo directory grep (exercises git grep --untracked + :(exclude) pathspecs) */
+    gargs = cJSON_CreateObject();
+    cJSON_AddStringToObject(gargs, "pattern", "tools_read_cache_clear");
+    cJSON_AddStringToObject(gargs, "path", "src");
+    cJSON_AddStringToObject(gargs, "include", "*.c");
+    sb_init(&gout);
+    CHECK(tools_execute("grep", gargs, &gout) == TOOL_OK);
+    CHECK(strstr(gout.data, "src/tools.c:") && strstr(gout.data, "tools_read_cache_clear"));
+    sb_free(&gout);
+    cJSON_Delete(gargs);
+    g_cfg.index = prev_idx;
+    unlink(bigp);
+
+    codeindex_free(ci3);
+    codeindex_clear_cache(d3, cdir3);
+    rmdir(cdir3);
+    for (int i = 0; i < 13; i++) unlink(pf[i]);
+    rmdir(d3_c); rmdir(d3_ja); rmdir(d3_jb); rmdir(d3_jt);
+    char tmpd[512];
+    snprintf(tmpd, sizeof tmpd, "%s/src/main/java/com/acme", d3); rmdir(tmpd);
+    snprintf(tmpd, sizeof tmpd, "%s/src/main/java/com", d3); rmdir(tmpd);
+    snprintf(tmpd, sizeof tmpd, "%s/src/main/java", d3); rmdir(tmpd);
+    snprintf(tmpd, sizeof tmpd, "%s/src/main", d3); rmdir(tmpd);
+    snprintf(tmpd, sizeof tmpd, "%s/src/test/java/com/acme", d3); rmdir(tmpd);
+    snprintf(tmpd, sizeof tmpd, "%s/src/test/java/com", d3); rmdir(tmpd);
+    snprintf(tmpd, sizeof tmpd, "%s/src/test/java", d3); rmdir(tmpd);
+    snprintf(tmpd, sizeof tmpd, "%s/src/test", d3); rmdir(tmpd);
+    snprintf(tmpd, sizeof tmpd, "%s/src", d3); rmdir(tmpd);
+    rmdir(d3);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     memset(&g_cfg, 0, sizeof g_cfg);
@@ -3622,7 +4474,7 @@ int main(void) {
         { "text_tool_calls", test_text_tool_calls }, { "tools", test_tools }, { "write preview", test_write_preview }, { "fold head", test_fold_head }, { "scrollback spill", test_sb_spill }, { "modes", test_modes },
         { "close button", test_close_x }, { "queue", test_queue }, { "skills", test_skills }, { "files", test_files }, { "http", test_http },
         { "web", test_web }, { "model_info", test_model_info }, { "transcript", test_transcript },
-        { "config merge", test_config_merge }, { "effort", test_effort }, { "suggest", test_suggest }, { "advisor", test_advisor }, { "provider", test_provider }, { "cc stream", test_cc_stream }, { "hosts", test_hosts }, { "base64", test_base64 }, { "gzip round trip", test_gzip_round_trip }, { "gzip verdicts", test_gzip_judge }, { "gzip setting", test_gzip_setting }, { "service tier", test_service_tier }, { "orchestrate", test_orchestrate }, { "workflow", test_workflow }, { "goal", test_goal }, { "agent log", test_agent_log }, { "strip", test_strip }, { "paste", test_paste }, { "paste more", test_paste_more }, { "wellformed", test_wellformed }, { "copy key", test_copy_key }, { "notcurses pure", test_nc_pure }, { "word wrap", test_wrap }, { "menu rows", test_menu_rows }, { "themes", test_theme }, { "title", test_title }, { "worktree", test_worktree },
+        { "config merge", test_config_merge }, { "effort", test_effort }, { "suggest", test_suggest }, { "advisor", test_advisor }, { "provider", test_provider }, { "cc stream", test_cc_stream }, { "hosts", test_hosts }, { "base64", test_base64 }, { "gzip round trip", test_gzip_round_trip }, { "gzip verdicts", test_gzip_judge }, { "gzip setting", test_gzip_setting }, { "service tier", test_service_tier }, { "orchestrate", test_orchestrate }, { "workflow", test_workflow }, { "goal", test_goal }, { "agent log", test_agent_log }, { "strip", test_strip }, { "paste", test_paste }, { "paste more", test_paste_more }, { "wellformed", test_wellformed }, { "copy key", test_copy_key }, { "notcurses pure", test_nc_pure }, { "word wrap", test_wrap }, { "menu rows", test_menu_rows }, { "themes", test_theme }, { "title", test_title }, { "worktree", test_worktree }, { "repo index", test_repo_index }, { "codeindex lib", test_codeindex_lib },
     };
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
         int before = g_fail;

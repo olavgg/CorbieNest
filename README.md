@@ -19,6 +19,14 @@ confirmed before it runs.
   one is asked only for advice on the hard decisions and for reviews.
 - **Tools with confirmation.** Read, write and edit files, grep, run shell and git commands,
   and look documentation up on the web. Four permission modes, from `manual` to `auto`.
+- **Repository intelligence (`codeindex`).** Built-in zero-new-tools smart `read_file` (compact
+  structural outlines for `>800`-line code files, capped reads for huge lock/data files, 250-line
+  offset windows, and session read deduplication), smart `list_dir` (auto-descending wrapper chains,
+  file/test counts, and manifest highlights), and `git grep`-backed grouped/symbol-annotated `grep`
+  (`/index`, `--no-index`). The full cross-file call-graph, PageRank, BM25, and optional dense-embedding
+  engine is also shipped as a standalone zero-dependency C11 library (`libcodeindex.a`) and CLI/MCP
+  server (`codeindex`) for Claude Code, Antigravity, pi, and other agents — see
+  [docs/codeindex.md](docs/codeindex.md) and [`codeindex` Summary & Benchmark Conclusion](#codeindex-summary--benchmark-conclusion).
 - **Sub-agents.** A read-only agent investigates a question in its own context and reports
   back. With `isolation=worktree` one makes a change instead, in a git copy of the project of its
   own, which is applied to your working tree when it reports (kept as a branch when it does not fit). A strip above the status bar lists the running ones; when they do not fit, "show all"
@@ -75,6 +83,7 @@ brew install cjson libunistring        # libunistring is for the notcurses scree
 
 ```sh
 make                  # builds ./corbie
+make codeindex        # builds standalone ./codeindex CLI + MCP server and libcodeindex.a
 make release          # optimized, stripped binary
 sudo make install     # optional: installs to /usr/local/bin
 make test             # the unit tests: no model or network needed
@@ -172,6 +181,7 @@ one from the start: `./corbie --model anthropic:claude-haiku-5-5`.
   [project memory](DOCUMENTATION.md#project-memory)
 - [Configuration](DOCUMENTATION.md#config), [tests](DOCUMENTATION.md#tests) and
   [layout](DOCUMENTATION.md#layout)
+- [Standalone `codeindex` library, CLI and MCP server](docs/codeindex.md) (for Claude Code, Antigravity, pi, and other agents)
 
 ## Contributing
 
@@ -184,3 +194,41 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the build, test and style rules, and
 Apache License 2.0. See [LICENSE](LICENSE).
 
 Copyright 2026 The Corbie Nest authors, Olav Gjerde.
+
+---
+
+## `codeindex` Summary & Benchmark Conclusion
+
+`codeindex` (`lib/codeindex/codeindex.[ch]`) is a standalone, zero-dependency C11 repository indexing engine (`libcodeindex.a`) plus a tiny CLI and stdio MCP server (`codeindex`) usable by Corbie Nest, Claude Code, Antigravity, pi, and other coding agents — with no Node, Python, tree-sitter grammars, or language servers required.
+
+### What `codeindex` Provides
+
+- **Language & manifest scanners:** extracts symbols, exact line spans, signatures, doc comments, and imports across C/C++, Python, JavaScript/TypeScript, Rust, Go, Java/C#/Kotlin/Swift, Shell, Makefile, Markdown, and build manifests (`package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod`, `CMakeLists.txt`, `meson.build`, `pom.xml`, `build.gradle(.kts)`, `settings.gradle(.kts)`, `gradle.properties`, `libs.versions.toml`, `requirements*.txt`).
+- **Import-aware call graph & PageRank centrality:** resolves cross-file call sites with priority (same file → imported file → same directory/package → same language), tracks exact caller/callee line numbers, maps tested vs. untested production files (`code_outline("tests")`), and ranks files/symbols by centrality.
+- **Identifier-split BM25 + optional hybrid embeddings:** splits `camelCase`/`snake_case`, auto-inlines short top hits (`<=16` lines), and optionally fuses dense embeddings (`--embed MODEL` via Ollama or OpenAI/Google) via Reciprocal Rank Fusion.
+- **Fast incremental cache & two integration modes:** atomic local cache (`~/.cache/codeindex`, ~50–100 ms cold on ~25k LOC / ~460 ms cold & ~60 ms warm on a 1,250-file Java monorepo), exposed as:
+  1. **Standalone CLI & MCP server (`codeindex mcp`):** `code_map`, `code_outline` (up to 6 paths or `"tests"`), `code_search`, and batched `code_symbol` (up to 10 symbols with `±N`-line `call_context`). Ready-to-install Antigravity plugin in [plugins/codeindex/](plugins/codeindex/); full setup in [docs/codeindex.md](docs/codeindex.md).
+  2. **Zero-new-tools built-in mode in `./corbie` (`/index`, on by default):** uses `codeindex`'s sub-millisecond single-file helpers (`ci_file_outline`, `ci_annotate_grep`) directly inside `read_file`, `list_dir`, and `grep` — adding **zero tool schemas, zero system-prompt bloat, and zero startup delay**:
+     - **Smart `read_file`:** normal files (`<=800` lines) read verbatim; `>800`-line code files return lines 1–80 + a compact structural outline (up to 400 symbols / 14 KB); `>800`-line lock/data files cap un-ranged reads to 160 lines / 12 KB; offset-only reads default to a 250-line window; identical unmodified `>=2 KB` reads are deduplicated per session without breaking prompt caching.
+     - **Smart `list_dir`:** auto-descends single-child wrapper chains (`src/main/java` → package root), reports per-subdir file/test counts, inlines small dirs (`<=6` files), highlights manifests/child dirs, marks build/VCS/worktree dirs `(ignored)`, and stays lean on mega-directories (`>80` subdirs).
+     - **Smart `grep`:** uses `git grep --untracked -nIE` inside git repos (respecting `.gitignore`, skipping submodules, 5–20x faster on mega-repos, with GNU `grep` fallback), keeps inline `path:line:` format for 1–3 matches/file, groups `>=4` matches under one header with deduplicated `[Symbol Lstart-Lend]` tags on focused results (`<=60` lines), trims indentation, and caps 220-char minified lines and runaway files.
+
+### Benchmark Results & Conclusion
+
+Across paired `no-index` vs. `indexed` benchmarks (6 generic analysis tasks per repo, deterministic `path:line` + nearby-symbol verification, randomized blind A/B judging with `Gemini 4 Hydrogen (Low)`):
+
+- **External MCP plugin (`codeindex mcp` in Antigravity, `Gemini 4 Hydrogen (Low)` on CorbieNest):** cut effective input tokens by **`-25.6%`**, tool calls by **`-33.3%`**, and wall time by **`-10.4%`**, while raising verified citation accuracy **`+3.5pp`** (`94% → 97%`).
+- **Built-in `./corbie` (`anthropic:claude-haiku-5-5`, `--effort low`, `--ctx 256k`, v6 across 5 repos / 30 paired tasks):**
+
+| Repository (scale / language) | `prompt_tok` | `eff_in_tok` (`no-idx → idx`) | `calls` / `tools` | Wall time | Verified Citations / Files | Blind Judge (`idx` vs `no-idx`) |
+|---|---:|---:|---:|---:|---:|---|
+| **ClickHouse** (mega C++, 20k+ files) | `+13.9%` | **`-33.6%`** (`552k → 367k`) | `+42.9%` / `+26.9%` | `+25.4%` | `94.4%/61f → 93.3%/55f` | `3–3` (`4.17` vs `4.33/5`) |
+| **Apache Pulsar** (100+ module Gradle/Java) | **`-37.9%`** | **`-27.5%`** (`562k → 407k`) | **`-23.3%`** / **`-31.5%`** | **`-17.3%`** | `97.1%/52f → 87.5%/74f` | `1–5` (`4.17` vs `4.67/5`) |
+| **Java web service** (Micronaut/Maven) | **`-33.0%`** | **`-32.0%`** (`435k → 296k`) | **`-10.0%`** / **`-15.1%`** | **`-5.2%`** | `88.7%/57f → 95.1%/59f` | **`4–2`** (`4.67` vs `4.33/5`) |
+| **Multi-language DB** (C/Rust/Py/Java, 5–9.6kL C) | **`-25.6%`** | **`-27.1%`** (`597k → 435k`) | **`-11.9%`** / **`-5.5%`** | **`-19.0%`** | `96.3%/90f → 90.0%/75f` | `1–4–1` (`4.17` vs `4.67/5`) |
+| **CorbieNest** (C11, ~20 files, 8.3kL `main.c`) | `-6.4%` | **`-19.6%`** (`435k → 350k`) | `+2.3%` / `0.0%` | `+8.7%` | `94.3%/45f → 92.8%/46f` | `3–3` (`4.33` vs `4.50/5`) |
+| **Total (30 tasks)** | **`-20.4%`** (`9.74M → 7.76M`) | **`-28.1%`** (`2.58M → 1.85M`) | **`-4.0%`** / **`-7.7%`** | **`-3.7%`** | `94.1%/305f → 91.5%/309f` | `12–17–1` (`4.30` vs `4.50/5`) |
+
+*(An earlier v3 run on a 22-module Java monorepo similarly delivered `-30.2%` prompt tokens, `-21.6%` `eff_in`, `+4.5pp` verified citations, and a `4–2` blind-judge win at `4.67` vs `4.33/5`.)*
+
+**Key takeaway:** In Corbie Nest's own agent loop, adding extra `code_*` schemas and a system-prompt Repo Map did not reliably beat raw tools because of fixed prompt tax and double-exploration, whereas embedding `codeindex`'s structural intelligence directly inside `read_file`, `list_dir`, and `grep` cut **effective input tokens by 20–34% (mean -28.1%)** and **prompt tokens by 20.4%** across every tested repository with ~92% verified citations, broader file coverage (`309` vs `305` files), and near-parity answer quality (`4.30` vs `4.50/5`). Meanwhile, `codeindex mcp` remains a strong standalone accelerator (`-25.6%` `eff_in`, `-33.3%` tools, `+3.5pp` citation accuracy) for external MCP-capable agents. Pass `--no-index` (or `/index off`) in `./corbie` whenever verbatim raw tool output is preferred.

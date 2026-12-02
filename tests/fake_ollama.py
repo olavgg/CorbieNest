@@ -548,6 +548,18 @@ def script(model, messages, req):
             yield chunk(model, tool_calls=[{"function": {"name": "write_file", "arguments": {"path": "score", "content": "5\n"}}}])
         yield chunk(model, done=True)
         return
+    if "TOOL_EMBED" in text:
+        yield chunk(model, tool_calls=[
+            {"function": {"name": "code_search", "arguments": {"query": "user login authentication"}}}])
+        yield chunk(model, done=True)
+        return
+    if "TOOL_INDEX" in text:
+        yield chunk(model, tool_calls=[
+            {"function": {"name": "code_search", "arguments": {"query": "prompt cache thinking"}}},
+            {"function": {"name": "code_symbol", "arguments": {"name": "guardThinkingCache"}}},
+            {"function": {"name": "code_outline", "arguments": {"path": "core.c"}}}])
+        yield chunk(model, done=True)
+        return
     if "TOOL_BASH" in text:
         yield chunk(model, "Running it.")
         yield chunk(model, tool_calls=[{"function": {"name": "bash", "arguments": {"command": "echo hello-from-tool"}}}])
@@ -698,6 +710,12 @@ class H(BaseHTTPRequestHandler):
         PROVIDER_LOG.append({"provider": prov, "path": self.path, "headers": hdrs, "body": req})
         if self._provider_auth(prov): return
         model = req.get("model", "")
+        if rest == "/embeddings":
+            if prov == "anthropic": return self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": "Not found"}})
+            inputs = req.get("input") or []
+            if isinstance(inputs, str): inputs = [inputs]
+            data = [{"object": "embedding", "index": i, "embedding": _fake_embed_vec(str(t))} for i, t in enumerate(inputs)]
+            return self._json(200, {"object": "list", "model": model, "data": data})
         if model not in PROVIDER_MODELS[prov]:
             return self._json(404, {"error": {"message": f"The model '{model}' does not exist"}})
         if prov == "anthropic":
@@ -925,6 +943,11 @@ class H(BaseHTTPRequestHandler):
         model = req.get("model", "")
         prov, rest = self._provider()
         if prov: return self._provider_post(prov, rest, req)
+        if self.path == "/api/embed":
+            if model == "missing-embed": return self._json(404, {"error": f"model '{model}' not found"})
+            inputs = req.get("input") or []
+            if isinstance(inputs, str): inputs = [inputs]
+            return self._json(200, {"model": model, "embeddings": [_fake_embed_vec(str(t)) for t in inputs]})
         if self.path == "/api/show":
             entry = next((m for m in MODELS if m["name"] == model), None) or CLOUD.get(model)
             if not entry: return self._json(404, {"error": f"model '{model}' not found"})
@@ -986,6 +1009,14 @@ class H(BaseHTTPRequestHandler):
             self.wfile.write(b"0\r\n\r\n"); self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             pass   # client interrupted (Ctrl-C) — expected
+
+def _fake_embed_vec(text):
+    """Deterministic 4D concept vector for testing hybrid BM25 + dense vector retrieval."""
+    t = text.lower()
+    a = sum(1.0 for w in ("auth", "jwt", "bearer", "token", "oauth", "login", "verify") if w in t)
+    b = sum(1.0 for w in ("cache", "prompt", "thinking", "signature", "prefix", "guard") if w in t)
+    c = sum(1.0 for w in ("http", "curl", "socket", "retry", "timeout", "tls") if w in t)
+    return [a, b, c, 0.1]
 
 def serve(port, certfile=None, keyfile=None):
     srv = ThreadingHTTPServer(("127.0.0.1", port), H)   # several workers call at once

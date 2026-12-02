@@ -39,13 +39,42 @@ bool tools_no_confirm = false;   /* set by the caller for user-typed "!cmd": no 
 /* The same "don't ask again" answers given inside a copy of the project (a sub-agent's or a /goal candidate's worktree):
  * kept apart, so an "always" given for a scratch copy never carries to the main agent's writes in the user's tree. */
 static bool g_copy_write = false, g_copy_edit = false, g_copy_bash = false, g_copy_fetch = false, g_copy_mcp = false;
+typedef struct {
+    char   path[PATH_MAX];
+    int    offset;
+    int    limit;
+    bool   has_offset;
+    bool   has_limit;
+    time_t mtime;
+    off_t  size;
+    int    line_from;
+    int    line_to;
+    size_t out_bytes;
+    bool   is_outline;
+    bool   used;
+} rf_cache_ent;
+enum { RF_CACHE_MAX = 32 };
+static rf_cache_ent g_rf_cache[RF_CACHE_MAX];
+static int g_rf_cache_next = 0;
+
+void tools_read_cache_clear(void) {
+    memset(g_rf_cache, 0, sizeof g_rf_cache);
+    g_rf_cache_next = 0;
+}
+
 void tools_reset_permissions(void) {
     g_always_write = g_always_edit = g_always_bash = g_always_fetch = g_always_mcp = false;
     g_copy_write = g_copy_edit = g_copy_bash = g_copy_fetch = g_copy_mcp = false;
+    tools_read_cache_clear();
 }
+static repo_index *g_tools_idx = NULL;
+void tools_index_set(repo_index *idx) { g_tools_idx = idx; }
+
 const char *tools_summary_line(void) {
-    static char b[160];
-    snprintf(b, sizeof b, "read_file, write_file, edit_file, list_dir, grep, bash, bash_job, todo_write, %stask%s", g_cfg.web ? "web_search, web_fetch, " : "", g_cfg.advisor ? ", advisor" : "");
+    static char b[256];
+    snprintf(b, sizeof b, "read_file, write_file, edit_file, list_dir, grep, bash, bash_job, todo_write, %stask%s",
+             g_cfg.web ? "web_search, web_fetch, " : "",
+             g_cfg.advisor ? ", advisor" : "");
     return b;
 }
 
@@ -170,18 +199,7 @@ static bool fetch_rule_matches(const char *rule, const char *url) {
     return !strcmp(rule + 6, host);
 }
 
-/* glob: * and ** match any text (a / too), ? one character; the whole of s has to match. */
-bool glob_match(const char *p, const char *s) {
-    const char *star = NULL, *mark = NULL;   /* the last * in p, and the point in s it has taken up to */
-    while (*s) {
-        if (*p == '*') { while (*p == '*') p++; star = p; mark = s; continue; }
-        if (*p && (*p == '?' || *p == *s)) { p++; s++; continue; }
-        if (!star) return false;
-        p = star; s = ++mark;   /* the last * takes one character more */
-    }
-    while (*p == '*') p++;
-    return !*p;
-}
+/* glob_match() lives in util.c (shared with repo_index.c). */
 
 /* A bash deny/ask pattern against a command: the whole command, or any one of its parts. The parts are split at ; | &
  * and newlines (so "cd x && rm y" has an "rm y" in it), a leading NAME=value is dropped, and a path in front of the
@@ -804,20 +822,151 @@ static int confirm(const char *what, int kind, bool *always_flag, const char *cm
 }
 
 /* ---------- read_file ---------- */
+static const rf_cache_ent *rf_cache_find(const char *realp, int offset, int limit,
+                                         bool has_offset, bool has_limit,
+                                         time_t mtime, off_t size) {
+    for (int i = 0; i < RF_CACHE_MAX; i++) {
+        const rf_cache_ent *e = &g_rf_cache[i];
+        if (!e->used) continue;
+        if (e->offset == offset && e->limit == limit &&
+            e->has_offset == has_offset && e->has_limit == has_limit &&
+            e->mtime == mtime && e->size == size &&
+            strcmp(e->path, realp) == 0)
+            return e;
+    }
+    return NULL;
+}
+
+static void rf_cache_put(const char *realp, int offset, int limit,
+                         bool has_offset, bool has_limit,
+                         time_t mtime, off_t size,
+                         int line_from, int line_to, size_t out_bytes, bool is_outline) {
+    if (out_bytes < 2048) return;   /* tiny reads are cheap; only dedup >=2 KB responses */
+    rf_cache_ent *e = &g_rf_cache[g_rf_cache_next % RF_CACHE_MAX];
+    g_rf_cache_next = (g_rf_cache_next + 1) % RF_CACHE_MAX;
+    memset(e, 0, sizeof *e);
+    snprintf(e->path, sizeof e->path, "%s", realp);
+    e->offset = offset;
+    e->limit = limit;
+    e->has_offset = has_offset;
+    e->has_limit = has_limit;
+    e->mtime = mtime;
+    e->size = size;
+    e->line_from = line_from;
+    e->line_to = line_to;
+    e->out_bytes = out_bytes;
+    e->is_outline = is_outline;
+    e->used = true;
+}
+
 static tool_status t_read_file(cJSON *args, sbuf *out) {
     const char *path = jstr(args, "path", NULL);
     if (!path) { sb_puts(out, "error: missing 'path'"); return TOOL_ERROR; }
     char *p = tool_path(path);
     if (is_dir(p)) { sb_printf(out, "error: %s is a directory (use list_dir)", path); free(p); return TOOL_ERROR; }
+    bool has_offset = cJSON_GetObjectItemCaseSensitive(args, "offset") != NULL;
+    bool has_limit  = cJSON_GetObjectItemCaseSensitive(args, "limit") != NULL;
+    int offset = jint(args, "offset", 1), limit = jint(args, "limit", 0);
+    if (offset < 1) offset = 1;
+
+    /* Session read_file deduplication (when index is on): avoid re-injecting identical unmodified
+     * >=2 KB outlines or slices into context; invalidated on write/edit/bash/compaction. */
+    char realp[PATH_MAX] = "";
+    struct stat rf_st;
+    bool have_rf_st = false;
+    if (g_cfg.index && stat(p, &rf_st) == 0 && S_ISREG(rf_st.st_mode)) {
+        have_rf_st = true;
+        if (!realpath(p, realp)) snprintf(realp, sizeof realp, "%.4095s", p);
+        const rf_cache_ent *hit = rf_cache_find(realp, offset, limit, has_offset, has_limit,
+                                                rf_st.st_mtime, rf_st.st_size);
+        if (hit) {
+            if (hit->is_outline) {
+                sb_printf(out, "[already read earlier in this session and unchanged: outline of %s (%zu bytes) — refer to the outline above and pass offset/limit to inspect specific symbols]\n",
+                          path, hit->out_bytes);
+            } else {
+                sb_printf(out, "[already read earlier in this session and unchanged: %s lines %d-%d (%zu bytes) — refer to the previous read_file output above or pass a different offset/limit]\n",
+                          path, hit->line_from, hit->line_to, hit->out_bytes);
+            }
+            free(p);
+            return TOOL_OK;
+        }
+    }
+
     size_t len = 0;
     char *d = read_whole_file(p, &len, READ_FILE_MAX);
     if (!d) { sb_printf(out, "error: cannot read %s: %s", path, strerror(errno)); free(p); return TOOL_ERROR; }
     /* binary check */
     for (size_t i = 0; i < len && i < 4096; i++) if (d[i] == 0) { sb_printf(out, "error: %s appears to be a binary file", path); free(d); free(p); return TOOL_ERROR; }
-    int offset = jint(args, "offset", 1), limit = jint(args, "limit", 0);
-    if (offset < 1) offset = 1;
+
+    int total_lines = 0;
+    if (g_cfg.index) {
+        for (size_t i = 0; i < len; i++) if (d[i] == '\n') total_lines++;
+        if (len > 0 && d[len - 1] != '\n') total_lines++;
+    }
+
+    /* Smart read_file (when index is on and no offset/limit was requested): only for genuinely huge code files
+     * (>800 lines, where raw read_file would dump 30-64 KB or truncate), return lines 1-80 + a compact structural
+     * symbol outline with exact Lstart-Lend ranges. Normal files (<=800L) and explicit offset/limit read verbatim. */
+    if (g_cfg.index && !has_offset && !has_limit && total_lines > 800) {
+        int nsyms = 0;
+        char *outline = idx_file_outline(path, d, len, 400, &nsyms);
+        if (outline) {
+            size_t start_o = out->len;
+            int ln = 0;
+            const char *s = d, *end = d + len;
+            while (s < end && ln < 80) {
+                const char *e = memchr(s, '\n', (size_t)(end - s));
+                size_t n = e ? (size_t)(e - s) : (size_t)(end - s);
+                ln++;
+                sb_printf(out, "%6d| ", ln);
+                sb_append(out, s, n);
+                sb_putc(out, '\n');
+                if (!e) break;
+                s = e + 1;
+            }
+            sb_printf(out, "\n[outline of %s (%d lines, %d symbols) — call read_file(path, offset=START, limit=LEN) to inspect any symbol body before citing details]:\n",
+                      path, total_lines, nsyms);
+            sb_puts(out, outline);
+            if (have_rf_st)
+                rf_cache_put(realp, offset, limit, has_offset, has_limit,
+                             rf_st.st_mtime, rf_st.st_size, 1, total_lines, out->len - start_o, true);
+            free(outline);
+            free(d); free(p);
+            return TOOL_OK;
+        }
+        /* Huge non-code/lock/data file (>800L, no structural symbols): cap un-ranged read to
+         * first 160 lines / 12 KB instead of dumping 64 KB of package-lock/Cargo.lock/JSON. */
+        int ln = 0;
+        size_t start_o = out->len;
+        const char *s = d, *end = d + len;
+        while (s < end && ln < 160) {
+            const char *e = memchr(s, '\n', (size_t)(end - s));
+            size_t n = e ? (size_t)(e - s) : (size_t)(end - s);
+            if (ln > 0 && out->len - start_o + n > 12 * 1024) break;
+            ln++;
+            sb_printf(out, "%6d| ", ln);
+            sb_append(out, s, n);
+            sb_putc(out, '\n');
+            if (!e) break;
+            s = e + 1;
+        }
+        sb_printf(out, "\n[large non-code file %s (%d lines, %zu KB) — showing lines 1-%d; use grep(pattern, path=...) or read_file(path, offset=%d, limit=...) to inspect further]\n",
+                  path, total_lines, (len + 512) / 1024, ln, ln + 1);
+        if (have_rf_st)
+            rf_cache_put(realp, offset, limit, has_offset, has_limit,
+                         rf_st.st_mtime, rf_st.st_size, 1, ln, out->len - start_o, false);
+        free(d); free(p);
+        return TOOL_OK;
+    }
+
     bool explicit_limit = limit > 0;
-    if (!explicit_limit) limit = READ_LINES;
+    int eff_limit = limit;
+    if (!explicit_limit) {
+        /* When index is on and offset is given without limit on a large remaining range (>320L),
+         * default to a focused 250-line window instead of dumping 2000 lines / 64 KB. */
+        if (g_cfg.index && has_offset && total_lines - offset + 1 > 320) eff_limit = 250;
+        else eff_limit = READ_LINES;
+    }
     int lineno = 0, emitted = 0;
     bool capped = false;   /* stopped early: default line limit or byte cap reached with more of the file left */
     size_t start = out->len;
@@ -827,7 +976,7 @@ static tool_status t_read_file(cJSON *args, sbuf *out) {
         size_t n = e ? (size_t)(e - s) : (size_t)(end - s);
         lineno++;
         if (lineno >= offset) {
-            if (emitted >= limit) { capped = !explicit_limit; break; }   /* the model asked for exactly this many */
+            if (emitted >= eff_limit) { capped = !explicit_limit; break; }   /* the model asked for exactly this many */
             if (emitted > 0 && out->len - start + n > READ_CAP) { capped = true; break; }
             sb_printf(out, "%6d| ", lineno);
             sb_append(out, s, n);
@@ -840,6 +989,9 @@ static tool_status t_read_file(cJSON *args, sbuf *out) {
     if (emitted == 0) sb_printf(out, "(no lines in range; file has %d lines)\n", lineno);
     else if (capped) sb_printf(out, "\n[showing lines %d-%d; more follows: call read_file again with offset=%d]\n", offset, lineno - 1, lineno);
     else if (len >= READ_FILE_MAX) sb_printf(out, "\n[file is larger than %d MB; only the beginning was read]\n", READ_FILE_MAX / (1024 * 1024));
+    if (have_rf_st && emitted > 0)
+        rf_cache_put(realp, offset, limit, has_offset, has_limit,
+                     rf_st.st_mtime, rf_st.st_size, offset, offset + emitted - 1, out->len - start, false);
     free(d); free(p);
     return TOOL_OK;
 }
@@ -874,6 +1026,8 @@ static tool_status t_write_file(cJSON *args, sbuf *out) {
     free(dir);
     ckpt_save(p);
     if (write_whole_file(p, content, strlen(content)) != 0) { sb_printf(out, "error: cannot write %s: %s", path, strerror(errno)); free(p); return TOOL_ERROR; }
+    tools_read_cache_clear();
+    if (g_tools_idx && !g_tool_root) repo_index_mark_dirty(g_tools_idx, p);
     int lines = 0; for (const char *c = content; *c; c++) if (*c == '\n') lines++;
     sb_printf(out, "Wrote %zu bytes (%d lines) to %s", strlen(content), lines, path);
     if (g_tool_root && tools_copy_wrote) tools_copy_wrote(p);
@@ -928,6 +1082,8 @@ static tool_status t_edit_file(cJSON *args, sbuf *out) {
     }
     ckpt_save(p);
     if (write_whole_file(p, nb.data ? nb.data : "", nb.len) != 0) { sb_printf(out, "error: cannot write %s: %s", path, strerror(errno)); sb_free(&nb); free(d); free(p); return TOOL_ERROR; }
+    tools_read_cache_clear();
+    if (g_tools_idx && !g_tool_root) repo_index_mark_dirty(g_tools_idx, p);
     sb_printf(out, "Edited %s: %d replacement%s made.", path, occ, occ == 1 ? "" : "s");
     if (g_tool_root && tools_copy_wrote) tools_copy_wrote(p);
     sb_free(&nb); free(d); free(p);
@@ -936,10 +1092,221 @@ static tool_status t_edit_file(cJSON *args, sbuf *out) {
 
 /* ---------- list_dir ---------- */
 static int cmp_str(const void *a, const void *b) { return strcmp(*(char* const*)a, *(char* const*)b); }
+
+/* Smart list_dir helpers (used when g_cfg.index is on): collapse single-child directory chains
+ * (e.g. src/main/java/com/acme/), count files & tests while skipping build/VCS noise, inline
+ * small subdirectories (<=6 files), and highlight key manifests/Dockerfiles/workflows/static dirs. */
+static bool ld_is_ignored_dir(const char *name) {
+    static const char *const IGN[] = {
+        ".git", "node_modules", "build", "target", "dist", ".gradle", ".idea",
+        ".venv", "venv", "__pycache__", ".next", ".cache", ".tox",
+        ".mypy_cache", ".pytest_cache", "coverage", ".corbienest", ".claude", ".worktrees", NULL
+    };
+    for (int i = 0; IGN[i]; i++) if (!strcmp(name, IGN[i])) return true;
+    return false;
+}
+
+static bool ld_ends_with(const char *s, const char *suf) {
+    size_t ls = strlen(s), lf = strlen(suf);
+    return ls >= lf && strcmp(s + ls - lf, suf) == 0;
+}
+
+static bool ld_is_test_path(const char *rel, const char *base) {
+    if (strstr(rel, "/test/") || strstr(rel, "/tests/") ||
+        !strncmp(rel, "test/", 5) || !strncmp(rel, "tests/", 6)) return true;
+    if (!strncmp(base, "test_", 5) || !strncmp(base, "Test", 4)) return true;
+    return ld_ends_with(base, "Test.java") || ld_ends_with(base, "Tests.java") ||
+           ld_ends_with(base, "IT.java") || ld_ends_with(base, "Test.kt") ||
+           ld_ends_with(base, "_test.go") || ld_ends_with(base, "_test.c") ||
+           ld_ends_with(base, "_test.py") || ld_ends_with(base, ".test.ts") ||
+           ld_ends_with(base, ".test.js") || ld_ends_with(base, ".spec.ts") ||
+           ld_ends_with(base, ".spec.js");
+}
+
+static bool ld_is_key_file(const char *rel, const char *base) {
+    static const char *const EXACT[] = {
+        "Makefile", "CMakeLists.txt", "meson.build", "build.gradle", "build.gradle.kts",
+        "settings.gradle", "settings.gradle.kts", "gradle.properties", "gradle-wrapper.properties",
+        "libs.versions.toml", "pom.xml", "package.json", "Cargo.toml", "go.mod",
+        "pyproject.toml", "setup.py", "requirements.txt", "Dockerfile", "Containerfile",
+        "AGENTS.md", "CLAUDE.md", NULL
+    };
+    for (int i = 0; EXACT[i]; i++) if (!strcmp(base, EXACT[i])) return true;
+    if (ld_ends_with(base, ".gradle") || ld_ends_with(base, ".gradle.kts")) return true;
+    if (!strncmp(base, "Dockerfile.", 11)) return true;
+    if (!strncmp(base, "docker-compose", 14) && (ld_ends_with(base, ".yml") || ld_ends_with(base, ".yaml"))) return true;
+    if (!strncmp(base, "requirements", 12) && ld_ends_with(base, ".txt")) return true;
+    if (strstr(rel, "workflows/") && (ld_ends_with(base, ".yml") || ld_ends_with(base, ".yaml"))) return true;
+    return false;
+}
+
+static bool ld_is_vendor_dir(const char *base) {
+    return !strcmp(base, "vendor") || !strcmp(base, "third_party") ||
+           !strcmp(base, "thirdparty") || !strcmp(base, "static");
+}
+
+enum { LD_SMALL_MAX = 6, LD_KEY_MAX = 4, LD_CHILD_DIR_MAX = 8, LD_SUBDIR_BUDGET = 1500, LD_TOTAL_BUDGET = 12000 };
+
+typedef struct {
+    int  n_files;
+    int  n_tests;
+    int  visited;
+    bool truncated;
+    bool has_vendor;
+    int  n_small;
+    char small[LD_SMALL_MAX][160];
+    int  n_keys;
+    char keys[LD_KEY_MAX][160];
+    int  n_child_dirs;
+    int  total_child_dirs;
+    char child_dirs[LD_CHILD_DIR_MAX][64];
+} ld_stats;
+
+static void ld_add_key(ld_stats *st, const char *rel) {
+    if (st->n_keys >= LD_KEY_MAX) return;
+    for (int i = 0; i < st->n_keys; i++) if (!strcmp(st->keys[i], rel)) return;
+    snprintf(st->keys[st->n_keys++], sizeof st->keys[0], "%.159s", rel);
+}
+
+static void ld_walk(const char *abs_dir, const char *rel_prefix, int depth, ld_stats *st, int *total_budget) {
+    if (depth > 10 || st->visited >= LD_SUBDIR_BUDGET || *total_budget <= 0) {
+        st->truncated = true;
+        return;
+    }
+    DIR *d = opendir(abs_dir);
+    if (!d) return;
+    char **ents = NULL; int n = 0, cap = 0;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        if (n == cap) { cap = cap ? cap * 2 : 32; ents = xrealloc(ents, sizeof(char*) * (size_t)cap); }
+        ents[n++] = xstrdup(de->d_name);
+    }
+    closedir(d);
+    if (n > 1) qsort(ents, (size_t)n, sizeof(char*), cmp_str);
+
+    for (int i = 0; i < n; i++) {
+        if (st->visited >= LD_SUBDIR_BUDGET || *total_budget <= 0) { st->truncated = true; break; }
+        st->visited++;
+        (*total_budget)--;
+        char full[4096], rel[512];
+        snprintf(full, sizeof full, "%s/%s", abs_dir, ents[i]);
+        if (rel_prefix && *rel_prefix) snprintf(rel, sizeof rel, "%s/%s", rel_prefix, ents[i]);
+        else snprintf(rel, sizeof rel, "%s", ents[i]);
+
+        struct stat sb;
+        if (lstat(full, &sb) != 0 || S_ISLNK(sb.st_mode)) continue;
+        if (S_ISDIR(sb.st_mode)) {
+            if (ld_is_ignored_dir(ents[i])) continue;
+            if (depth == 0) {
+                st->total_child_dirs++;
+                if (st->n_child_dirs < LD_CHILD_DIR_MAX)
+                    snprintf(st->child_dirs[st->n_child_dirs++], sizeof st->child_dirs[0], "%.63s", ents[i]);
+            }
+            if (depth >= 1 && !st->has_vendor && ld_is_vendor_dir(ents[i])) {
+                char vrel[160];
+                snprintf(vrel, sizeof vrel, "%.158s/", rel);
+                ld_add_key(st, vrel);
+                st->has_vendor = true;
+            }
+            ld_walk(full, rel, depth + 1, st, total_budget);
+        } else if (S_ISREG(sb.st_mode)) {
+            st->n_files++;
+            if (ld_is_test_path(rel, ents[i])) st->n_tests++;
+            if (st->n_small < LD_SMALL_MAX)
+                snprintf(st->small[st->n_small++], sizeof st->small[0], "%.159s", rel);
+            if (ld_is_key_file(rel, ents[i]))
+                ld_add_key(st, rel);
+        }
+    }
+    for (int i = 0; i < n; i++) free(ents[i]);
+    free(ents);
+}
+
+/* Follow single-child non-ignored directory chains (up to 8 levels) so e.g. `src/` becomes `src/main/java/com/acme/`. */
+static void ld_collapse_chain(const char *parent_abs, const char *first_name,
+                              char *out_rel, size_t out_rel_sz,
+                              char *out_abs, size_t out_abs_sz) {
+    snprintf(out_rel, out_rel_sz, "%s", first_name);
+    snprintf(out_abs, out_abs_sz, "%s/%s", parent_abs, first_name);
+    for (int hop = 0; hop < 8; hop++) {
+        DIR *d = opendir(out_abs);
+        if (!d) break;
+        char only[256] = "";
+        int count = 0;
+        struct dirent *de;
+        while ((de = readdir(d))) {
+            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+            if (ld_is_ignored_dir(de->d_name)) continue;
+            count++;
+            if (count == 1) snprintf(only, sizeof only, "%s", de->d_name);
+            else break;
+        }
+        closedir(d);
+        if (count != 1 || !only[0]) break;
+        size_t rl = strlen(out_rel), al = strlen(out_abs), ol = strlen(only);
+        if (rl + 1 + ol + 1 >= out_rel_sz || al + 1 + ol + 1 >= out_abs_sz) break;
+        char next_abs[4096];
+        if (al + 1 + ol + 1 >= sizeof next_abs) break;
+        memcpy(next_abs, out_abs, al);
+        next_abs[al] = '/';
+        memcpy(next_abs + al + 1, only, ol + 1);
+        struct stat sb;
+        if (lstat(next_abs, &sb) != 0 || !S_ISDIR(sb.st_mode) || S_ISLNK(sb.st_mode)) break;
+        out_rel[rl] = '/';
+        memcpy(out_rel + rl + 1, only, ol + 1);
+        memcpy(out_abs, next_abs, al + 1 + ol + 1);
+    }
+}
+
 static tool_status t_list_dir(cJSON *args, sbuf *out) {
     const char *path = jstr(args, "path", ".");
     if (!*path) path = ".";
     char *p = tool_path(path);
+    char disp_path[4096];
+    snprintf(disp_path, sizeof disp_path, "%.4095s", path);
+    /* When index is on and the target directory itself is a single-child wrapper chain (e.g.
+     * `list_dir("src/main/java")` -> `src/main/java/ai/intellistream/hms/`), auto-descend up to 8 hops
+     * so one call reveals the real packages/files instead of returning a single nested path. */
+    if (g_cfg.index) {
+        char cur_abs[4096];
+        snprintf(cur_abs, sizeof cur_abs, "%.4095s", p);
+        for (int hop = 0; hop < 8; hop++) {
+            DIR *td = opendir(cur_abs);
+            if (!td) break;
+            char only[256] = "";
+            int count = 0;
+            struct dirent *de;
+            while ((de = readdir(td))) {
+                if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+                if (ld_is_ignored_dir(de->d_name)) continue;
+                count++;
+                if (count == 1) snprintf(only, sizeof only, "%s", de->d_name);
+                else break;
+            }
+            closedir(td);
+            if (count != 1 || !only[0]) break;
+            size_t al = strlen(cur_abs), ol = strlen(only), dl = strlen(disp_path);
+            if (al + 1 + ol + 1 >= sizeof cur_abs || dl + 1 + ol + 1 >= sizeof disp_path) break;
+            char next_abs[4096];
+            memcpy(next_abs, cur_abs, al);
+            next_abs[al] = '/';
+            memcpy(next_abs + al + 1, only, ol + 1);
+            struct stat sb;
+            if (lstat(next_abs, &sb) != 0 || !S_ISDIR(sb.st_mode) || S_ISLNK(sb.st_mode)) break;
+            memcpy(cur_abs, next_abs, al + 1 + ol + 1);
+            if (dl > 0 && disp_path[dl - 1] == '/') {
+                memcpy(disp_path + dl, only, ol + 1);
+            } else {
+                disp_path[dl] = '/';
+                memcpy(disp_path + dl + 1, only, ol + 1);
+            }
+        }
+        if (strcmp(cur_abs, p) != 0) {
+            free(p);
+            p = xstrdup(cur_abs);
+        }
+    }
     DIR *d = opendir(p);
     if (!d) { sb_printf(out, "error: cannot open %s: %s", path, strerror(errno)); free(p); return TOOL_ERROR; }
     char **names = NULL; int n = 0, cap = 0;
@@ -951,13 +1318,70 @@ static tool_status t_list_dir(cJSON *args, sbuf *out) {
     }
     closedir(d);
     qsort(names, (size_t)n, sizeof(char*), cmp_str);
-    sb_printf(out, "%s/ (%d entries)\n", path, n);
+    sb_printf(out, "%s/ (%d entries)\n", disp_path, n);
+    /* Mega-directory guard: if a directory has >80 non-ignored subdirectories (e.g. ClickHouse/contrib/
+     * with 300+ submodules), skip recursive ld_walk() summaries to keep output lean and instant. */
+    int n_subdirs = 0;
+    if (g_cfg.index) {
+        for (int i = 0; i < n && i < MAX_ENTRIES && n_subdirs <= 80; i++) {
+            if (ld_is_ignored_dir(names[i])) continue;
+            char full[4096]; snprintf(full, sizeof full, "%s/%s", p, names[i]);
+            struct stat st;
+            if (lstat(full, &st) == 0 && S_ISDIR(st.st_mode)) n_subdirs++;
+        }
+    }
+    bool smart_walk = (g_cfg.index && n_subdirs <= 80);
+    int total_budget = LD_TOTAL_BUDGET;
     for (int i = 0; i < n && i < MAX_ENTRIES; i++) {
         char full[4096]; snprintf(full, sizeof full, "%s/%s", p, names[i]);
         struct stat st;
         if (lstat(full, &st) == 0) {
-            if (S_ISDIR(st.st_mode)) sb_printf(out, "  %s/\n", names[i]);
-            else if (S_ISLNK(st.st_mode)) sb_printf(out, "  %s@\n", names[i]);
+            if (S_ISDIR(st.st_mode)) {
+                if (!g_cfg.index) {
+                    sb_printf(out, "  %s/\n", names[i]);
+                } else if (ld_is_ignored_dir(names[i])) {
+                    sb_printf(out, "  %s/  (ignored)\n", names[i]);
+                } else if (!smart_walk) {
+                    sb_printf(out, "  %s/\n", names[i]);
+                } else {
+                    char crel[512], cabs[4096];
+                    ld_collapse_chain(p, names[i], crel, sizeof crel, cabs, sizeof cabs);
+                    ld_stats ls; memset(&ls, 0, sizeof ls);
+                    ld_walk(cabs, "", 0, &ls, &total_budget);
+                    if (ls.n_files == 0) {
+                        sb_printf(out, "  %s/  (empty)\n", crel);
+                    } else if (!ls.truncated && ls.n_files <= LD_SMALL_MAX) {
+                        sb_printf(out, "  %s/  (%d %s", crel, ls.n_files, ls.n_files == 1 ? "file" : "files");
+                        if (ls.n_tests > 0) sb_printf(out, ", %d %s", ls.n_tests, ls.n_tests == 1 ? "test" : "tests");
+                        sb_puts(out, ": ");
+                        for (int k = 0; k < ls.n_small; k++) {
+                            if (k > 0) sb_puts(out, ", ");
+                            sb_puts(out, ls.small[k]);
+                        }
+                        sb_puts(out, ")\n");
+                    } else {
+                        sb_printf(out, "  %s/  (%d%s files", crel, ls.n_files, ls.truncated ? "+" : "");
+                        if (ls.n_tests > 0) sb_printf(out, ", %d %s", ls.n_tests, ls.n_tests == 1 ? "test" : "tests");
+                        if (ls.n_keys > 0) {
+                            sb_puts(out, " | ");
+                            for (int k = 0; k < ls.n_keys; k++) {
+                                if (k > 0) sb_puts(out, ", ");
+                                sb_puts(out, ls.keys[k]);
+                            }
+                        }
+                        if (ls.total_child_dirs >= 2) {
+                            sb_puts(out, " | dirs: ");
+                            for (int k = 0; k < ls.n_child_dirs; k++) {
+                                if (k > 0) sb_puts(out, ", ");
+                                sb_printf(out, "%s/", ls.child_dirs[k]);
+                            }
+                            if (ls.total_child_dirs > ls.n_child_dirs)
+                                sb_printf(out, " +%d", ls.total_child_dirs - ls.n_child_dirs);
+                        }
+                        sb_puts(out, ")\n");
+                    }
+                }
+            } else if (S_ISLNK(st.st_mode)) sb_printf(out, "  %s@\n", names[i]);
             else sb_printf(out, "  %s  (%lld bytes)\n", names[i], (long long)st.st_size);
         } else sb_printf(out, "  %s\n", names[i]);
     }
@@ -1328,10 +1752,11 @@ static tool_status t_bash(cJSON *args, sbuf *out) {
             if (!said) { said = true; printf("  " C_YELLOW "sandbox off" C_RESET C_DIM " — %s" C_RESET "\n", g_sandbox_why); }
         } else if (getcwd(cwd, sizeof cwd)) { sbx = sandbox_command(cwd, cmd); run = sbx; }
     }
-    if (bg) { tool_status st = bg_start(run, out); free(sbx); return st; }
+    if (bg) { tools_read_cache_clear(); tool_status st = bg_start(run, out); free(sbx); return st; }
     sbuf o; sb_init(&o);
     bool intr = false;
     int rc = run_shell(run, timeout, &o, &intr, OUT_CAP * 2, "running command", "running");
+    tools_read_cache_clear();
     free(sbx);
     cap_output(&o, OUT_CAP);
     if (rc == 124) sb_printf(out, "(command timed out after %ds and was killed)\n", timeout);
@@ -1349,23 +1774,107 @@ static void sh_quote(sbuf *b, const char *s) {
     for (; *s; s++) { if (*s == '\'') sb_puts(b, "'\\''"); else sb_putc(b, *s); }
     sb_putc(b, '\'');
 }
+/* Find nearest enclosing .git directory or file (submodule/worktree) up to 16 parent levels. */
+static bool grep_find_git_root(const char *start_dir, char *out, size_t out_sz) {
+    char cur[PATH_MAX];
+    if (!realpath(start_dir, cur)) return false;
+    for (int up = 0; up < 16; up++) {
+        char probe[PATH_MAX + 8];
+        snprintf(probe, sizeof probe, "%s/.git", cur);
+        if (access(probe, F_OK) == 0) {
+            snprintf(out, out_sz, "%s", cur);
+            return true;
+        }
+        char *sl = strrchr(cur, '/');
+        if (!sl || sl == cur) break;
+        *sl = '\0';
+    }
+    return false;
+}
+
 static tool_status t_grep(cJSON *args, sbuf *out) {
     const char *pat = jstr(args, "pattern", NULL);
     const char *path = jstr(args, "path", ".");
     const char *inc = jstr(args, "include", NULL);
     if (!pat || !*pat) { sb_puts(out, "error: missing 'pattern'"); return TOOL_ERROR; }
     if (!*path) path = ".";
+    char *p = tool_path(path);
+    bool p_is_file = is_file(p);
     sbuf cmd; sb_init(&cmd);
-    sb_puts(&cmd, "grep -rnIE --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=.venv --exclude-dir=__pycache__ ");
-    if (inc && *inc) { sb_puts(&cmd, "--include="); sh_quote(&cmd, inc); sb_putc(&cmd, ' '); }
-    sb_puts(&cmd, "-e "); sh_quote(&cmd, pat); sb_puts(&cmd, " -- ");
-    char *p = tool_path(path); sh_quote(&cmd, p); free(p);
-    sb_puts(&cmd, " 2>/dev/null | head -n 300");
+
+    /* When index is on and searching a directory inside the current git repo (not a separate submodule),
+     * use `git grep --untracked -nIE`: respects .gitignore, skips git submodules (e.g. ClickHouse/contrib/),
+     * includes new untracked files, returns sorted paths, and runs 5-20x faster on large repos. */
+    bool use_git_grep = false;
+    char rel_p[PATH_MAX] = ".";
+    if (g_cfg.index && !p_is_file && is_dir(p)) {
+        char cwd[PATH_MAX], real_p[PATH_MAX], g_cwd[PATH_MAX], g_p[PATH_MAX];
+        if (getcwd(cwd, sizeof cwd) && realpath(p, real_p) &&
+            grep_find_git_root(cwd, g_cwd, sizeof g_cwd) &&
+            grep_find_git_root(real_p, g_p, sizeof g_p) &&
+            strcmp(g_cwd, g_p) == 0) {
+            size_t cl = strlen(cwd);
+            if (strcmp(real_p, cwd) == 0) {
+                snprintf(rel_p, sizeof rel_p, ".");
+                use_git_grep = true;
+            } else if (strncmp(real_p, cwd, cl) == 0 && real_p[cl] == '/') {
+                snprintf(rel_p, sizeof rel_p, "%s", real_p + cl + 1);
+                use_git_grep = true;
+            }
+        }
+    }
+
+    if (use_git_grep) {
+        sb_puts(&cmd, "{ git grep --untracked -nIE --no-color -e ");
+        sh_quote(&cmd, pat);
+        sb_puts(&cmd, " -- ");
+        if (inc && *inc) {
+            sbuf ps; sb_init(&ps);
+            if (!strcmp(rel_p, ".")) sb_printf(&ps, ":(glob)**/%s", inc);
+            else sb_printf(&ps, ":(glob)%s/**/%s", rel_p, inc);
+            sh_quote(&cmd, ps.data);
+            sb_free(&ps);
+        } else {
+            sh_quote(&cmd, rel_p);
+        }
+        static const char *const GG_EXCL[] = {
+            ".claude", ".corbienest", ".worktrees", "build", "target", "dist",
+            ".gradle", ".idea", "node_modules", ".venv", "__pycache__", NULL
+        };
+        for (int i = 0; GG_EXCL[i]; i++) {
+            size_t el = strlen(GG_EXCL[i]);
+            if (strncmp(rel_p, GG_EXCL[i], el) == 0 && (rel_p[el] == '\0' || rel_p[el] == '/')) continue;
+            sb_printf(&cmd, " ':(exclude)%s'", GG_EXCL[i]);
+        }
+        /* Safety net: if git grep errors (exit >= 2, e.g. unsupported glob), fall back to GNU grep. */
+        sb_puts(&cmd, " 2>/dev/null; if [ $? -ge 2 ]; then grep -rnIE --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=.venv --exclude-dir=__pycache__ --exclude-dir=build --exclude-dir=target --exclude-dir=dist --exclude-dir=.gradle --exclude-dir=.idea --exclude-dir=.next --exclude-dir=.cache --exclude-dir=.claude --exclude-dir=.corbienest --exclude-dir=.worktrees ");
+        if (inc && *inc) { sb_puts(&cmd, "--include="); sh_quote(&cmd, inc); sb_putc(&cmd, ' '); }
+        sb_puts(&cmd, "-e "); sh_quote(&cmd, pat); sb_puts(&cmd, " -- ");
+        sh_quote(&cmd, p);
+        sb_puts(&cmd, " 2>/dev/null; fi; } | head -n 300");
+    } else {
+        sb_puts(&cmd, "grep -rnIE --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=.venv --exclude-dir=__pycache__ ");
+        if (g_cfg.index)
+            sb_puts(&cmd, "--exclude-dir=build --exclude-dir=target --exclude-dir=dist --exclude-dir=.gradle --exclude-dir=.idea --exclude-dir=.next --exclude-dir=.cache --exclude-dir=.claude --exclude-dir=.corbienest --exclude-dir=.worktrees ");
+        if (inc && *inc) { sb_puts(&cmd, "--include="); sh_quote(&cmd, inc); sb_putc(&cmd, ' '); }
+        sb_puts(&cmd, "-e "); sh_quote(&cmd, pat); sb_puts(&cmd, " -- ");
+        sh_quote(&cmd, p);
+        sb_puts(&cmd, " 2>/dev/null | head -n 300");
+    }
     sbuf o; sb_init(&o); bool intr;
-    run_shell(cmd.data, 60, &o, &intr, OUT_CAP * 2, "running command", "running");
-    cap_output(&o, OUT_CAP);
+    run_shell(cmd.data, 60, &o, &intr, g_cfg.index ? OUT_CAP * 4 : OUT_CAP * 2, "running command", "running");
     if (!o.len) sb_printf(out, "No matches for /%s/ in %s", pat, path);
-    else { sb_append(out, o.data, o.len); }
+    else if (g_cfg.index) {
+        /* Format BEFORE cap_output so one huge minified JS/JSON line gets line-capped to 220 chars
+         * instead of truncating all subsequent matches, and multi-match files share one header. */
+        char *ann = idx_annotate_grep(o.data, o.len, p_is_file ? p : NULL, OUT_CAP);
+        if (ann) { sb_puts(out, ann); free(ann); }
+        else { cap_output(&o, OUT_CAP); sb_append(out, o.data, o.len); }
+    } else {
+        cap_output(&o, OUT_CAP);
+        sb_append(out, o.data, o.len);
+    }
+    free(p);
     sb_free(&o); sb_free(&cmd);
     return TOOL_OK;
 }
@@ -1672,6 +2181,59 @@ static tool_status t_exit(sbuf *out) {
     return TOOL_OK;
 }
 
+/* ---------- code_outline / code_search / code_symbol (semantic repo index) ---------- */
+static repo_index *active_index(bool *owned) {
+    *owned = false;
+    if (!g_cfg.index) return NULL;
+    if (g_tool_root) {   /* inside a scratch worktree copy: query the copy itself without polluting the main index */
+        repo_index *tmp = repo_index_open(".");
+        if (tmp) *owned = true;
+        return tmp;
+    }
+    if (!g_tools_idx) g_tools_idx = repo_index_open(".");
+    return g_tools_idx;
+}
+static void release_index(repo_index *idx, bool owned) {
+    if (!owned || !idx) return;
+    repo_index_free(idx);
+    repo_index_clear_cache(".");
+}
+
+static tool_status t_code_outline(cJSON *args, sbuf *out) {
+    if (!g_cfg.index) { sb_puts(out, "error: repository index is off (/index on to enable)"); return TOOL_ERROR; }
+    bool owned = false;
+    repo_index *idx = active_index(&owned);
+    if (!idx) { sb_puts(out, "error: could not open repository index"); return TOOL_ERROR; }
+    repo_index_outline(idx, jstr(args, "path", "."), jint(args, "max_lines", 120), out);
+    release_index(idx, owned);
+    return TOOL_OK;
+}
+
+static tool_status t_code_search(cJSON *args, sbuf *out) {
+    if (!g_cfg.index) { sb_puts(out, "error: repository index is off (/index on to enable)"); return TOOL_ERROR; }
+    const char *q = jstr(args, "query", NULL);
+    if (!q || !*q) { sb_puts(out, "error: missing 'query'"); return TOOL_ERROR; }
+    bool owned = false;
+    repo_index *idx = active_index(&owned);
+    if (!idx) { sb_puts(out, "error: could not open repository index"); return TOOL_ERROR; }
+    repo_index_search(idx, q, jstr(args, "kind", NULL), jstr(args, "path", NULL), jint(args, "limit", 10), out);
+    release_index(idx, owned);
+    return TOOL_OK;
+}
+
+static tool_status t_code_symbol(cJSON *args, sbuf *out) {
+    if (!g_cfg.index) { sb_puts(out, "error: repository index is off (/index on to enable)"); return TOOL_ERROR; }
+    const char *nm = jstr(args, "name", NULL);
+    if (!nm || !*nm) { sb_puts(out, "error: missing 'name'"); return TOOL_ERROR; }
+    bool owned = false;
+    repo_index *idx = active_index(&owned);
+    if (!idx) { sb_puts(out, "error: could not open repository index"); return TOOL_ERROR; }
+    repo_index_symbol_ex(idx, nm, jstr(args, "file", NULL), jbool(args, "include_body", true),
+                         jbool(args, "include_refs", true), jint(args, "call_context", 0), out);
+    release_index(idx, owned);
+    return TOOL_OK;
+}
+
 /* ---------- advisor (a stronger model, consulted) ---------- */
 tools_advisor_fn tools_advisor = NULL;
 static tool_status t_advisor(cJSON *args, sbuf *out) {
@@ -1876,6 +2438,9 @@ tool_status tools_execute(const char *name, cJSON *args, sbuf *out) {
     else if (!strcmp(name, "edit_file")) st = t_edit_file(args, out);
     else if (!strcmp(name, "list_dir")) st = t_list_dir(args, out);
     else if (!strcmp(name, "grep")) st = t_grep(args, out);
+    else if (!strcmp(name, "code_outline")) st = t_code_outline(args, out);
+    else if (!strcmp(name, "code_search")) st = t_code_search(args, out);
+    else if (!strcmp(name, "code_symbol")) st = t_code_symbol(args, out);
     else if (!strcmp(name, "bash") || !strcmp(name, "shell") || !strcmp(name, "run_command")) st = t_bash(args, out);
     else if (!strcmp(name, "web_fetch") || !strcmp(name, "fetch_url") || !strcmp(name, "fetch")) st = t_web_fetch(args, out);
     else if (!strcmp(name, "web_search") || !strcmp(name, "search_web") || !strcmp(name, "search")) st = t_web_search(args, out);
