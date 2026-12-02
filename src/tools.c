@@ -813,20 +813,20 @@ static tool_status t_read_file(cJSON *args, sbuf *out) {
     int offset = jint(args, "offset", 1), limit = jint(args, "limit", 0);
     if (offset < 1) offset = 1;
 
-    /* Smart read_file (when index is on and no offset/limit was requested): for large code files (>250 lines),
-     * return the first 60 lines + a compact structural symbol outline with exact Lstart-Lend ranges instead of
-     * dumping up to 64 KB into the context window. Explicit offset/limit always returns exact raw lines. */
+    /* Smart read_file (when index is on and no offset/limit was requested): only for genuinely huge code files
+     * (>800 lines, where raw read_file would dump 30-64 KB or truncate), return lines 1-80 + a compact structural
+     * symbol outline with exact Lstart-Lend ranges. Normal files (<=800L) and explicit offset/limit read verbatim. */
     if (g_cfg.index && !has_offset && !has_limit) {
         int total_lines = 0;
         for (size_t i = 0; i < len; i++) if (d[i] == '\n') total_lines++;
         if (len > 0 && d[len - 1] != '\n') total_lines++;
-        if (total_lines > 250) {
+        if (total_lines > 800) {
             int nsyms = 0;
             char *outline = idx_file_outline(path, d, len, 150, &nsyms);
             if (outline) {
                 int ln = 0;
                 const char *s = d, *end = d + len;
-                while (s < end && ln < 60) {
+                while (s < end && ln < 80) {
                     const char *e = memchr(s, '\n', (size_t)(end - s));
                     size_t n = e ? (size_t)(e - s) : (size_t)(end - s);
                     ln++;
@@ -836,7 +836,7 @@ static tool_status t_read_file(cJSON *args, sbuf *out) {
                     if (!e) break;
                     s = e + 1;
                 }
-                sb_printf(out, "\n[outline of %s (%d lines, %d symbols) — call read_file with offset/limit to read specific functions]:\n",
+                sb_printf(out, "\n[outline of %s (%d lines, %d symbols) — call read_file(path, offset=START, limit=LEN) to inspect any symbol body before citing details]:\n",
                           path, total_lines, nsyms);
                 sb_puts(out, outline);
                 free(outline);
@@ -1400,9 +1400,16 @@ static tool_status t_grep(cJSON *args, sbuf *out) {
     cap_output(&o, OUT_CAP);
     if (!o.len) sb_printf(out, "No matches for /%s/ in %s", pat, path);
     else if (g_cfg.index) {
-        char *ann = idx_annotate_grep(o.data, o.len, is_file(p) ? p : NULL, OUT_CAP);
-        if (ann) { sb_puts(out, ann); free(ann); }
-        else sb_append(out, o.data, o.len);
+        /* Only annotate focused grep outputs (<=30 lines) so broad greps never suffer token bloat. */
+        int n_lines = 0;
+        for (size_t i = 0; i < o.len && n_lines <= 30; i++) if (o.data[i] == '\n') n_lines++;
+        if (n_lines <= 30) {
+            char *ann = idx_annotate_grep(o.data, o.len, is_file(p) ? p : NULL, OUT_CAP);
+            if (ann) { sb_puts(out, ann); free(ann); }
+            else sb_append(out, o.data, o.len);
+        } else {
+            sb_append(out, o.data, o.len);
+        }
     } else {
         sb_append(out, o.data, o.len);
     }

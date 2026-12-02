@@ -714,6 +714,12 @@ def _resolve_repo_rel(ridx, raw_path):
         p = p[len(root_pref):]
     if p in ridx["rels"]:
         return p
+    # Handle abbreviated ellipsis paths (e.g. `datahub-api/.../services/ResourceService.java`)
+    if "/.../" in p:
+        left, right = p.split("/.../", 1)
+        ehits = [c for c in ridx["rels"] if c.startswith(left.rstrip("/") + "/") and c.endswith("/" + right.lstrip("/"))]
+        if len(ehits) == 1:
+            return ehits[0]
     # Suffix match (handles both relative suffixes like `src/query.c` and temp-workdir absolute paths)
     base = os.path.basename(p)
     cands = ridx["by_base"].get(base, [])

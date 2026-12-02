@@ -4293,12 +4293,12 @@ static void test_codeindex_lib(void) {
     CHECK(gann && strstr(gann, "[Engine.flushAll L") && strstr(gann, "clampVal(42);") && strstr(gann, ":1:package com.acme.core;"));
     free(gann);
 
-    /* Smart read_file (>250L code file) & zero extra code_* schemas in tools_definitions() */
+    /* Smart read_file (>800L code file) & zero extra code_* schemas in tools_definitions() */
     char bigp[512];
     snprintf(bigp, sizeof bigp, "%s/csrc/big.c", d3);
     sbuf big; sb_init(&big);
     sb_puts(&big, "/* header */\n");
-    for (int fni = 0; fni < 35; fni++) {
+    for (int fni = 0; fni < 90; fni++) {
         sb_printf(&big, "int helper_fn_%d(int x) {\n", fni);
         for (int k = 0; k < 7; k++) sb_printf(&big, "    x += %d;\n", k);
         sb_puts(&big, "    return x;\n}\n");
@@ -4319,7 +4319,7 @@ static void test_codeindex_lib(void) {
     cJSON_AddStringToObject(rargs, "path", bigp);
     sbuf rout; sb_init(&rout);
     CHECK(tools_execute("read_file", rargs, &rout) == TOOL_OK);
-    CHECK(strstr(rout.data, "[outline of") && strstr(rout.data, "helper_fn_34"));
+    CHECK(strstr(rout.data, "[outline of") && strstr(rout.data, "helper_fn_89"));
     sb_free(&rout);
     cJSON_AddNumberToObject(rargs, "offset", 1);
     cJSON_AddNumberToObject(rargs, "limit", 12);
@@ -4330,11 +4330,11 @@ static void test_codeindex_lib(void) {
     cJSON_Delete(rargs);
 
     cJSON *gargs = cJSON_CreateObject();
-    cJSON_AddStringToObject(gargs, "pattern", "x \\+= 5");
+    cJSON_AddStringToObject(gargs, "pattern", "helper_fn_89");
     cJSON_AddStringToObject(gargs, "path", bigp);
     sbuf gout; sb_init(&gout);
     CHECK(tools_execute("grep", gargs, &gout) == TOOL_OK);
-    CHECK(strstr(gout.data, "[helper_fn_0 L") && strstr(gout.data, "[helper_fn_34 L"));
+    CHECK(strstr(gout.data, "[helper_fn_89 L"));
     sb_free(&gout);
     cJSON_Delete(gargs);
     g_cfg.index = prev_idx;

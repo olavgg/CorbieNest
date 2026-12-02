@@ -2392,7 +2392,8 @@ char *ci_annotate_grep(const char *grep_out, size_t len, const char *single_file
             if (ci < 0 && n_cache < GFC_MAX) {
                 ci = n_cache++;
                 snprintf(cache[ci].path, sizeof cache[ci].path, "%s", fp);
-                if (detect_lang(fp) != LANG_OTHER) {
+                int flang = detect_lang(fp);
+                if (flang != LANG_OTHER && flang != LANG_MANIFEST && flang != LANG_MD) {
                     size_t flen = 0;
                     char *buf = read_whole_file(fp, &flen, IDX_MAX_FILE_BYTES);
                     if (buf) {

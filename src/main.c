@@ -6475,7 +6475,7 @@ static void cmd_status(void) {
         printf(C_BOLD "index      " C_RESET "on · %d files · %d symbols · %d refs · repo map %s", st.files, st.symbols, st.edges, g_cfg.index_map ? "on" : "off");
         if (g_cfg.index_embed && *g_cfg.index_embed) printf(" · embed %s (%d vecs)", g_cfg.index_embed, st.embed_count);
         printf("\n");
-    } else printf(C_BOLD "index      " C_RESET "%s\n", g_cfg.index ? "on · smart read_file (>250L outlines) + symbol-annotated grep" : "off");
+    } else printf(C_BOLD "index      " C_RESET "%s\n", g_cfg.index ? "on · smart read_file (>800L outlines) + focused symbol-annotated grep" : "off");
     printf(C_BOLD "memory     " C_RESET "%s%s\n", g_cfg.memory ? "on" : "off", g_memory ? " · " MEMORY_PATH " loaded" : "");
     if (g_session_id[0]) printf(C_BOLD "session    " C_RESET "%s · resume later with: corbienest --resume %s\n", g_session_id, g_session_id);
     else printf(C_BOLD "session    " C_RESET "(nothing saved yet)\n");
