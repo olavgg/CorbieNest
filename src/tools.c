@@ -843,6 +843,26 @@ static tool_status t_read_file(cJSON *args, sbuf *out) {
                 free(d); free(p);
                 return TOOL_OK;
             }
+            /* Huge non-code/lock/data file (>800L, no structural symbols): cap un-ranged read to
+             * first 160 lines / 12 KB instead of dumping 64 KB of package-lock/Cargo.lock/JSON. */
+            int ln = 0;
+            size_t start_o = out->len;
+            const char *s = d, *end = d + len;
+            while (s < end && ln < 160) {
+                const char *e = memchr(s, '\n', (size_t)(end - s));
+                size_t n = e ? (size_t)(e - s) : (size_t)(end - s);
+                if (ln > 0 && out->len - start_o + n > 12 * 1024) break;
+                ln++;
+                sb_printf(out, "%6d| ", ln);
+                sb_append(out, s, n);
+                sb_putc(out, '\n');
+                if (!e) break;
+                s = e + 1;
+            }
+            sb_printf(out, "\n[large non-code file %s (%d lines, %zu KB) — showing lines 1-%d; use grep(pattern, path=...) or read_file(path, offset=%d, limit=...) to inspect further]\n",
+                      path, total_lines, (len + 512) / 1024, ln, ln + 1);
+            free(d); free(p);
+            return TOOL_OK;
         }
     }
 
@@ -975,7 +995,7 @@ static int cmp_str(const void *a, const void *b) { return strcmp(*(char* const*)
 static bool ld_is_ignored_dir(const char *name) {
     static const char *const IGN[] = {
         ".git", "node_modules", "build", "target", "dist", ".gradle", ".idea",
-        ".venv", "venv", "__pycache__", ".next", ".cache", ".mvn", ".tox",
+        ".venv", "venv", "__pycache__", ".next", ".cache", ".tox",
         ".mypy_cache", ".pytest_cache", "coverage", ".corbienest", ".claude", ".worktrees", NULL
     };
     for (int i = 0; IGN[i]; i++) if (!strcmp(name, IGN[i])) return true;
@@ -1021,7 +1041,7 @@ static bool ld_is_vendor_dir(const char *base) {
            !strcmp(base, "thirdparty") || !strcmp(base, "static");
 }
 
-enum { LD_SMALL_MAX = 6, LD_KEY_MAX = 4, LD_SUBDIR_BUDGET = 1500, LD_TOTAL_BUDGET = 12000 };
+enum { LD_SMALL_MAX = 6, LD_KEY_MAX = 4, LD_CHILD_DIR_MAX = 8, LD_SUBDIR_BUDGET = 1500, LD_TOTAL_BUDGET = 12000 };
 
 typedef struct {
     int  n_files;
@@ -1033,6 +1053,9 @@ typedef struct {
     char small[LD_SMALL_MAX][160];
     int  n_keys;
     char keys[LD_KEY_MAX][160];
+    int  n_child_dirs;
+    int  total_child_dirs;
+    char child_dirs[LD_CHILD_DIR_MAX][64];
 } ld_stats;
 
 static void ld_add_key(ld_stats *st, const char *rel) {
@@ -1071,6 +1094,11 @@ static void ld_walk(const char *abs_dir, const char *rel_prefix, int depth, ld_s
         if (lstat(full, &sb) != 0 || S_ISLNK(sb.st_mode)) continue;
         if (S_ISDIR(sb.st_mode)) {
             if (ld_is_ignored_dir(ents[i])) continue;
+            if (depth == 0) {
+                st->total_child_dirs++;
+                if (st->n_child_dirs < LD_CHILD_DIR_MAX)
+                    snprintf(st->child_dirs[st->n_child_dirs++], sizeof st->child_dirs[0], "%.63s", ents[i]);
+            }
             if (depth >= 1 && !st->has_vendor && ld_is_vendor_dir(ents[i])) {
                 char vrel[160];
                 snprintf(vrel, sizeof vrel, "%.158s/", rel);
@@ -1131,6 +1159,50 @@ static tool_status t_list_dir(cJSON *args, sbuf *out) {
     const char *path = jstr(args, "path", ".");
     if (!*path) path = ".";
     char *p = tool_path(path);
+    char disp_path[4096];
+    snprintf(disp_path, sizeof disp_path, "%.4095s", path);
+    /* When index is on and the target directory itself is a single-child wrapper chain (e.g.
+     * `list_dir("src/main/java")` -> `src/main/java/ai/intellistream/hms/`), auto-descend up to 8 hops
+     * so one call reveals the real packages/files instead of returning a single nested path. */
+    if (g_cfg.index) {
+        char cur_abs[4096];
+        snprintf(cur_abs, sizeof cur_abs, "%.4095s", p);
+        for (int hop = 0; hop < 8; hop++) {
+            DIR *td = opendir(cur_abs);
+            if (!td) break;
+            char only[256] = "";
+            int count = 0;
+            struct dirent *de;
+            while ((de = readdir(td))) {
+                if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+                if (ld_is_ignored_dir(de->d_name)) continue;
+                count++;
+                if (count == 1) snprintf(only, sizeof only, "%s", de->d_name);
+                else break;
+            }
+            closedir(td);
+            if (count != 1 || !only[0]) break;
+            size_t al = strlen(cur_abs), ol = strlen(only), dl = strlen(disp_path);
+            if (al + 1 + ol + 1 >= sizeof cur_abs || dl + 1 + ol + 1 >= sizeof disp_path) break;
+            char next_abs[4096];
+            memcpy(next_abs, cur_abs, al);
+            next_abs[al] = '/';
+            memcpy(next_abs + al + 1, only, ol + 1);
+            struct stat sb;
+            if (lstat(next_abs, &sb) != 0 || !S_ISDIR(sb.st_mode) || S_ISLNK(sb.st_mode)) break;
+            memcpy(cur_abs, next_abs, al + 1 + ol + 1);
+            if (dl > 0 && disp_path[dl - 1] == '/') {
+                memcpy(disp_path + dl, only, ol + 1);
+            } else {
+                disp_path[dl] = '/';
+                memcpy(disp_path + dl + 1, only, ol + 1);
+            }
+        }
+        if (strcmp(cur_abs, p) != 0) {
+            free(p);
+            p = xstrdup(cur_abs);
+        }
+    }
     DIR *d = opendir(p);
     if (!d) { sb_printf(out, "error: cannot open %s: %s", path, strerror(errno)); free(p); return TOOL_ERROR; }
     char **names = NULL; int n = 0, cap = 0;
@@ -1142,7 +1214,7 @@ static tool_status t_list_dir(cJSON *args, sbuf *out) {
     }
     closedir(d);
     qsort(names, (size_t)n, sizeof(char*), cmp_str);
-    sb_printf(out, "%s/ (%d entries)\n", path, n);
+    sb_printf(out, "%s/ (%d entries)\n", disp_path, n);
     int total_budget = LD_TOTAL_BUDGET;
     for (int i = 0; i < n && i < MAX_ENTRIES; i++) {
         char full[4096]; snprintf(full, sizeof full, "%s/%s", p, names[i]);
@@ -1178,6 +1250,15 @@ static tool_status t_list_dir(cJSON *args, sbuf *out) {
                                 if (k > 0) sb_puts(out, ", ");
                                 sb_puts(out, ls.keys[k]);
                             }
+                        }
+                        if (ls.total_child_dirs >= 2) {
+                            sb_puts(out, " | dirs: ");
+                            for (int k = 0; k < ls.n_child_dirs; k++) {
+                                if (k > 0) sb_puts(out, ", ");
+                                sb_printf(out, "%s/", ls.child_dirs[k]);
+                            }
+                            if (ls.total_child_dirs > ls.n_child_dirs)
+                                sb_printf(out, " +%d", ls.total_child_dirs - ls.n_child_dirs);
                         }
                         sb_puts(out, ")\n");
                     }

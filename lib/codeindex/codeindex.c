@@ -2326,11 +2326,11 @@ char *ci_file_outline(const char *rel_path, const char *src, size_t len, int max
         const char *sig = s->sig ? s->sig : s->name;
         size_t slen = strlen(sig);
         if (slen > 88) {
-            sb_printf(&out, "  %-7s L%-5d-%-5d %s%s%.85s...\n",
+            sb_printf(&out, "%s L%d-%d %s%s%.85s...\n",
                       sym_kind_name(s->kind), s->line_start, s->line_end,
                       s->parent ? s->parent : "", s->parent ? "." : "", sig);
         } else {
-            sb_printf(&out, "  %-7s L%-5d-%-5d %s%s%s\n",
+            sb_printf(&out, "%s L%d-%d %s%s%s\n",
                       sym_kind_name(s->kind), s->line_start, s->line_end,
                       s->parent ? s->parent : "", s->parent ? "." : "", sig);
         }
@@ -2343,9 +2343,12 @@ char *ci_file_outline(const char *rel_path, const char *src, size_t len, int max
     return sb_detach(&out);
 }
 
-/* Append a grep match line body, trimming trailing CR and capping huge single lines (e.g. minified JS/JSON)
- * at max_chars so one minified line never eats the whole tool output budget or hides later matches. */
-static void grep_append_capped(sbuf *out, const char *s, size_t len, size_t max_chars) {
+/* Append a grep match line body, trimming leading indentation and trailing CR and capping huge single
+ * lines (e.g. minified JS/JSON) at max_chars so indentation or minified lines never waste tokens. */
+static void grep_append_capped(sbuf *out, const char *s, size_t len, size_t max_chars, bool trim_lead) {
+    if (trim_lead) {
+        while (len > 0 && (*s == ' ' || *s == '\t')) { s++; len--; }
+    }
     while (len > 0 && s[len - 1] == '\r') len--;
     if (len <= max_chars) {
         sb_append(out, s, len);
@@ -2443,7 +2446,7 @@ char *ci_annotate_grep(const char *grep_out, size_t len, const char *single_file
     for (int i = 0; i < n_lines; ) {
         if (out.len >= max_bytes) { truncated = true; break; }
         if (!lines[i].parsed) {
-            grep_append_capped(&out, lines[i].raw, lines[i].raw_len, LINE_TEXT_CAP);
+            grep_append_capped(&out, lines[i].raw, lines[i].raw_len, LINE_TEXT_CAP, false);
             sb_putc(&out, '\n');
             i++;
             continue;
@@ -2513,20 +2516,24 @@ char *ci_annotate_grep(const char *grep_out, size_t len, const char *single_file
             sb_append(&out, dp, dl);
             sb_printf(&out, ":%d:", lines[i].lineno);
             if (encl) {
-                sb_printf(&out, " [%s%s%s L%d-%d]:",
+                sb_printf(&out, " [%s%s%s L%d-%d]: ",
                           encl->parent ? encl->parent : "", encl->parent ? "." : "", encl->name,
                           encl->line_start, encl->line_end);
             }
-            grep_append_capped(&out, lines[i].text_s, lines[i].text_l, LINE_TEXT_CAP);
+            grep_append_capped(&out, lines[i].text_s, lines[i].text_l, LINE_TEXT_CAP, true);
             sb_putc(&out, '\n');
         } else {
-            /* Multiple matches in this file (or single-file grep): emit header once + deduplicated symbol headers */
+            /* Multiple matches in this file (or single-file grep): emit header once + deduplicated symbol headers.
+             * On broad multi-file greps (>100 lines total), cap any single runaway file (>20 matches) to its
+             * first 12 matches + summary so one noisy file doesn't flood context. */
             if (!is_single_file) {
                 sb_append(&out, dp, dl);
                 sb_puts(&out, ":\n");
             }
+            int limit_k = j;
+            if (!is_single_file && n_lines > 100 && run_len > 20) limit_k = i + 12;
             const idx_sym *last_encl = NULL;
-            for (int k = i; k < j; k++) {
+            for (int k = i; k < limit_k; k++) {
                 if (out.len >= max_bytes) { truncated = true; break; }
                 const idx_sym *encl = NULL;
                 if (ci >= 0 && cache[ci].ok) {
@@ -2548,8 +2555,12 @@ char *ci_annotate_grep(const char *grep_out, size_t len, const char *single_file
                     last_encl = encl;
                 }
                 sb_printf(&out, encl ? "    %d: " : "  %d: ", lines[k].lineno);
-                grep_append_capped(&out, lines[k].text_s, lines[k].text_l, LINE_TEXT_CAP);
+                grep_append_capped(&out, lines[k].text_s, lines[k].text_l, LINE_TEXT_CAP, true);
                 sb_putc(&out, '\n');
+            }
+            if (limit_k < j && !truncated) {
+                sb_printf(&out, "  ... (+%d more matches in this file, L%d-L%d)\n",
+                          j - limit_k, lines[limit_k].lineno, lines[j - 1].lineno);
             }
         }
         i = j;
@@ -2557,6 +2568,8 @@ char *ci_annotate_grep(const char *grep_out, size_t len, const char *single_file
 
     if (truncated)
         sb_printf(&out, "... (grep output capped at %zu KB; narrow pattern or path)\n", max_bytes / 1024);
+    else if (n_lines >= 300)
+        sb_puts(&out, "... (hit 300-line grep limit; narrow pattern or path for remaining matches)\n");
 
     if (cache) {
         for (int k = 0; k < n_cache; k++) {

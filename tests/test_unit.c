@@ -4345,6 +4345,46 @@ static void test_codeindex_lib(void) {
     CHECK(strstr(lout.data, "main/java/com/acme/") && strstr(lout.data, "test/java/com/acme/core/"));
     sb_free(&lout);
     cJSON_Delete(largs);
+    /* Target single-child auto-descent: list_dir(src/main) descends to src/main/java/com/acme/ */
+    char maind[512]; snprintf(maind, sizeof maind, "%s/src/main", d3);
+    largs = cJSON_CreateObject();
+    cJSON_AddStringToObject(largs, "path", maind);
+    sb_init(&lout);
+    CHECK(tools_execute("list_dir", largs, &lout) == TOOL_OK);
+    CHECK(strstr(lout.data, "main/java/com/acme/") && strstr(lout.data, "core/") && strstr(lout.data, "other/"));
+    sb_free(&lout);
+    cJSON_Delete(largs);
+
+    /* Huge non-code file (>800L) caps un-ranged read_file to 160L; explicit offset/limit reads verbatim */
+    char lockp[512]; snprintf(lockp, sizeof lockp, "%s/big.lock", d3);
+    sbuf lkf; sb_init(&lkf);
+    for (int k = 1; k <= 900; k++) sb_printf(&lkf, "entry_%d = \"1.0.%d\"\n", k, k);
+    CHECK(write_whole_file(lockp, lkf.data, lkf.len) == 0);
+    sb_free(&lkf);
+    cJSON *lkr = cJSON_CreateObject();
+    cJSON_AddStringToObject(lkr, "path", lockp);
+    sbuf lkout; sb_init(&lkout);
+    CHECK(tools_execute("read_file", lkr, &lkout) == TOOL_OK);
+    CHECK(strstr(lkout.data, "[large non-code file") && strstr(lkout.data, "entry_160") && !strstr(lkout.data, "entry_500"));
+    sb_free(&lkout);
+    cJSON_AddNumberToObject(lkr, "offset", 890);
+    cJSON_AddNumberToObject(lkr, "limit", 15);
+    sb_init(&lkout);
+    CHECK(tools_execute("read_file", lkr, &lkout) == TOOL_OK);
+    CHECK(strstr(lkout.data, "entry_900") && !strstr(lkout.data, "[large non-code file"));
+    sb_free(&lkout);
+    cJSON_Delete(lkr);
+    unlink(lockp);
+
+    /* Broad multi-file grep (>100 lines total) caps runaway file (>20 matches) to first 12 + summary */
+    sbuf braw; sb_init(&braw);
+    for (int k = 1; k <= 35; k++) sb_printf(&braw, "noisy.c:%d:    match_line_%d();\n", k, k);
+    for (int k = 1; k <= 80; k++) sb_printf(&braw, "other_%d.c:5:    hit();\n", k);
+    char *bann = ci_annotate_grep(braw.data, braw.len, NULL, 32768);
+    CHECK(bann && strstr(bann, "match_line_12()") && !strstr(bann, "match_line_30()") &&
+          strstr(bann, "+23 more matches in this file") && strstr(bann, "other_80.c:5:hit();"));
+    free(bann);
+    sb_free(&braw);
 
     cJSON *rargs = cJSON_CreateObject();
     cJSON_AddStringToObject(rargs, "path", bigp);
