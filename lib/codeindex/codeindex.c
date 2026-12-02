@@ -213,7 +213,7 @@ static void resolve_cache_dir(const char *override, char *out, size_t n) {
 }
 
 #define IDX_MAGIC           "CNIX"
-#define IDX_VERSION         4u
+#define IDX_VERSION         5u
 #define IDX_EMB_MAGIC       "CNEB"
 #define IDX_EMB_VERSION     1u
 #define IDX_EMBED_BATCH     32
@@ -240,6 +240,7 @@ enum {
 typedef struct {
     int   sym_local;   /* local symbol index inside file, or -1 if file-level */
     int   line;        /* 1-based line number */
+    bool  is_call;     /* true when followed by '(' or preceded by '::' */
     char *ident;       /* referenced identifier */
 } file_use;
 
@@ -364,6 +365,7 @@ static int detect_lang(const char *rel) {
     const char *base = strrchr(rel, '/'); base = base ? base + 1 : rel;
     if (!strcmp(base, "Makefile") || !strcmp(base, "GNUmakefile") || !strcmp(base, "makefile")) return LANG_MAKE;
     if (!strcmp(base, "package.json") || !strcmp(base, "Cargo.toml") || !strcmp(base, "pyproject.toml") ||
+        !strcmp(base, "libs.versions.toml") || !strcmp(base, "gradle.properties") ||
         !strcmp(base, "go.mod") || !strcmp(base, "CMakeLists.txt") || !strcmp(base, "meson.build") ||
         !strcmp(base, "pom.xml") || !strcmp(base, "build.gradle") || !strcmp(base, "build.gradle.kts") ||
         !strcmp(base, "settings.gradle") || !strcmp(base, "settings.gradle.kts") ||
@@ -1858,7 +1860,8 @@ static void scan_manifest(idx_file *f, const char *src, const line_tab *lt) {
         return;
     }
 
-    if (!strcmp(base, "Cargo.toml") || !strcmp(base, "pyproject.toml")) {
+    if (!strcmp(base, "Cargo.toml") || !strcmp(base, "pyproject.toml") || !strcmp(base, "libs.versions.toml") ||
+        !strcmp(base, "gradle.properties")) {
         char sec[96] = "";
         int sec_sym = -1;
         for (int ln = 1; ln <= lt->n_lines; ln++) {
@@ -2219,7 +2222,12 @@ static void extract_file_terms_and_uses(idx_file *f, const char *src, const char
         if (sloc >= 0 && cur_ln == f->syms[sloc].line_start &&
             strlen(f->syms[sloc].name) == n && !memcmp(f->syms[sloc].name, clean + s, n)) continue;
 
-        uint64_t key = fnv64(clean + s, n) ^ ((uint64_t)(sloc + 2) * 0x9e3779b97f4a7c15ULL);
+        size_t q = i;
+        while (q < len && (clean[q] == ' ' || clean[q] == '\t')) q++;
+        bool is_call = (q < len && clean[q] == '(') || (s >= 2 && clean[s - 1] == ':' && clean[s - 2] == ':');
+
+        uint64_t key = fnv64(clean + s, n) ^ ((uint64_t)(sloc + 2) * 0x9e3779b97f4a7c15ULL) ^
+                       (is_call ? 0x517cc1b727220a95ULL : 0ULL);
         if (key == 0) key = 1;
         size_t slot = (size_t)(key & (DEDUP_CAP - 1));
         bool dup = false;
@@ -2234,7 +2242,7 @@ static void extract_file_terms_and_uses(idx_file *f, const char *src, const char
             f->cap_uses = f->cap_uses ? f->cap_uses * 2 : 32;
             f->uses = xrealloc(f->uses, sizeof(file_use) * (size_t)f->cap_uses);
         }
-        f->uses[f->n_uses++] = (file_use){ sloc, cur_ln, xstrndup(clean + s, n) };
+        f->uses[f->n_uses++] = (file_use){ sloc, cur_ln, is_call, xstrndup(clean + s, n) };
         if (sloc >= 0) sym_use_cnt[sloc]++;
     }
     free(seen);
@@ -2377,7 +2385,77 @@ typedef struct {
     uint64_t    h;
     int        *ids;
     int         n, cap;
+    int         total_defs;
 } sym_bucket;
+
+typedef struct {
+    char    *key;
+    uint64_t h;
+    int     *ids;
+    int      n, cap;
+} file_key_bucket;
+
+static void fkb_add(file_key_bucket *tab, size_t mask, const char *key, int fid) {
+    if (!key || !*key) return;
+    uint64_t h = fnv64_str(key);
+    size_t slot = (size_t)(h & mask);
+    while (tab[slot].key && (tab[slot].h != h || strcmp(tab[slot].key, key))) slot = (slot + 1) & mask;
+    if (!tab[slot].key) { tab[slot].key = xstrdup(key); tab[slot].h = h; }
+    if (tab[slot].n == tab[slot].cap) {
+        tab[slot].cap = tab[slot].cap ? tab[slot].cap * 2 : 4;
+        tab[slot].ids = xrealloc(tab[slot].ids, sizeof(int) * (size_t)tab[slot].cap);
+    }
+    tab[slot].ids[tab[slot].n++] = fid;
+}
+
+static const file_key_bucket *fkb_find(const file_key_bucket *tab, size_t mask, const char *key) {
+    if (!key || !*key) return NULL;
+    uint64_t h = fnv64_str(key);
+    size_t slot = (size_t)(h & mask);
+    while (tab[slot].key) {
+        if (tab[slot].h == h && !strcmp(tab[slot].key, key)) return &tab[slot];
+        slot = (slot + 1) & mask;
+    }
+    return NULL;
+}
+
+static void fkb_free(file_key_bucket *tab, int cap) {
+    if (!tab) return;
+    for (int i = 0; i < cap; i++) { free(tab[i].key); free(tab[i].ids); }
+    free(tab);
+}
+
+static void strip_code_ext(char *buf);
+
+static void str_to_lower(char *s) {
+    for (; *s; s++) *s = (char)tolower((unsigned char)*s);
+}
+
+static size_t norm_import_str(int from_lang, const char *imp, char *norm, size_t n) {
+    const char *p = imp;
+    while (*p == ' ' || *p == '"' || *p == '\'' || *p == '<') p++;
+    while (!strncmp(p, "./", 2) || !strncmp(p, "../", 3)) p += (p[1] == '/') ? 2 : 3;
+    if (!strncmp(p, "crate::", 7)) p += 7;
+    else if (!strncmp(p, "super::", 7)) p += 7;
+    else if (!strncmp(p, "self::", 6)) p += 6;
+
+    size_t w = 0;
+    for (; *p && w + 1 < n; p++) {
+        if (*p == '"' || *p == '\'' || *p == '>' || *p == ';' || *p == ' ' || *p == '{') break;
+        if (*p == ':' && p[1] == ':') { norm[w++] = '/'; p++; continue; }
+        /* Convert module dots (Python/Java) to '/', keeping file extensions like foo.h or bar.ts */
+        if (*p == '.' && (from_lang == LANG_PY || from_lang == LANG_JAVA)) { norm[w++] = '/'; continue; }
+        norm[w++] = *p;
+    }
+    norm[w] = 0;
+    while (w > 0 && norm[w - 1] == '/') norm[--w] = 0;
+    if (w < 2) return 0;
+    strip_code_ext(norm);
+    w = strlen(norm);
+    if (w < 2) return 0;
+    str_to_lower(norm);
+    return w;
+}
 
 static bool same_dir(const char *a, const char *b) {
     const char *sa = strrchr(a, '/'), *sb = strrchr(b, '/');
@@ -2405,62 +2483,33 @@ static void strip_code_ext(char *buf) {
     }
 }
 
-/* Returns true if import string `imp` in `from` likely refers to target file `to`. */
-static bool import_matches_file(const idx_file *from, const char *imp, const idx_file *to) {
-    if (!imp || !*imp || !to || !to->rel) return false;
+/* Returns true if already-normalized lowercased import `norm` (len `w`) in `from` matches precomputed lowercased `tstem` of `to`. */
+static bool import_norm_matches(const idx_file *from, const char *norm, size_t w, const idx_file *to, const char *tstem, size_t tl) {
     if (!lang_compat(from->lang, to->lang)) return false;
 
-    char norm[256];
-    const char *p = imp;
-    while (*p == ' ' || *p == '"' || *p == '\'' || *p == '<') p++;
-    while (!strncmp(p, "./", 2) || !strncmp(p, "../", 3)) p += (p[1] == '/') ? 2 : 3;
-    if (!strncmp(p, "crate::", 7)) p += 7;
-    else if (!strncmp(p, "super::", 7)) p += 7;
-    else if (!strncmp(p, "self::", 6)) p += 6;
-
-    size_t w = 0;
-    for (; *p && w + 1 < sizeof norm; p++) {
-        if (*p == '"' || *p == '\'' || *p == '>' || *p == ';' || *p == ' ' || *p == '{') break;
-        if (*p == ':' && p[1] == ':') { norm[w++] = '/'; p++; continue; }
-        /* Convert module dots (Python/Java) to '/', keeping file extensions like foo.h or bar.ts */
-        if (*p == '.' && (from->lang == LANG_PY || from->lang == LANG_JAVA)) { norm[w++] = '/'; continue; }
-        norm[w++] = *p;
-    }
-    norm[w] = 0;
-    while (w > 0 && norm[w - 1] == '/') norm[--w] = 0;
-    if (w < 2) return false;
-    strip_code_ext(norm);
-    w = strlen(norm);
-    if (w < 2) return false;
-
-    char tstem[512];
-    snprintf(tstem, sizeof tstem, "%s", to->rel);
-    strip_code_ext(tstem);
-    size_t tl = strlen(tstem);
-
     /* Exact or path-component suffix match: "auth/jwt" matches "src/auth/jwt.ts" or "auth/jwt/index.ts" */
-    if (tl == w && !strcasecmp(tstem, norm)) return true;
-    if (tl > w && tstem[tl - w - 1] == '/' && !strcasecmp(tstem + tl - w, norm)) return true;
+    if (tl == w && !memcmp(tstem, norm, w)) return true;
+    if (tl > w && tstem[tl - w - 1] == '/' && !memcmp(tstem + tl - w, norm, w)) return true;
 
     /* Java / Kotlin wildcard & static-member imports:
      *   `import com.foo.bar.*`        -> matches any file under `.../com/foo/bar/`
      *   `import static com.foo.Bar.m` -> matches `.../com/foo/Bar.java` */
     if (from->lang == LANG_JAVA) {
-        const char *slash = strrchr(to->rel, '/');
         if (w >= 2 && norm[w - 1] == '*' && norm[w - 2] == '/') {
             size_t pw = w - 2;
+            const char *slash = strrchr(tstem, '/');
             if (slash && pw >= 2) {
-                size_t dl = (size_t)(slash - to->rel);
-                if ((dl == pw && !strncasecmp(to->rel, norm, pw)) ||
-                    (dl > pw && to->rel[dl - pw - 1] == '/' && !strncasecmp(to->rel + dl - pw, norm, pw)))
+                size_t dl = (size_t)(slash - tstem);
+                if ((dl == pw && !memcmp(tstem, norm, pw)) ||
+                    (dl > pw && tstem[dl - pw - 1] == '/' && !memcmp(tstem + dl - pw, norm, pw)))
                     return true;
             }
         } else {
             const char *last = strrchr(norm, '/');
             if (last && last > norm + 1) {
                 size_t pw = (size_t)(last - norm);
-                if ((tl == pw && !strncasecmp(tstem, norm, pw)) ||
-                    (tl > pw && tstem[tl - pw - 1] == '/' && !strncasecmp(tstem + tl - pw, norm, pw)))
+                if ((tl == pw && !memcmp(tstem, norm, pw)) ||
+                    (tl > pw && tstem[tl - pw - 1] == '/' && !memcmp(tstem + tl - pw, norm, pw)))
                     return true;
             }
         }
@@ -2468,10 +2517,10 @@ static bool import_matches_file(const idx_file *from, const char *imp, const idx
 
     /* Go package import: "github.com/org/repo/pkg/wal" -> directory "pkg/wal" contains to->rel */
     if (from->lang == LANG_GO) {
-        const char *slash = strrchr(to->rel, '/');
+        const char *slash = strrchr(tstem, '/');
         if (slash) {
-            size_t dl = (size_t)(slash - to->rel);
-            if (dl >= 2 && w >= dl && !memcmp(norm + w - dl, to->rel, dl) && (w == dl || norm[w - dl - 1] == '/'))
+            size_t dl = (size_t)(slash - tstem);
+            if (dl >= 2 && w >= dl && !memcmp(norm + w - dl, tstem, dl) && (w == dl || norm[w - dl - 1] == '/'))
                 return true;
         }
     }
@@ -2517,6 +2566,7 @@ static void idx_rebuild_derived(repo_index *idx) {
         size_t slot = (size_t)(h & bmask);
         while (bmap[slot].name && (bmap[slot].h != h || strcmp(bmap[slot].name, s->name))) slot = (slot + 1) & bmask;
         if (!bmap[slot].name) { bmap[slot].name = s->name; bmap[slot].h = h; }
+        bmap[slot].total_defs++;
         if (bmap[slot].n < 24) {
             if (bmap[slot].n == bmap[slot].cap) {
                 bmap[slot].cap = bmap[slot].cap ? bmap[slot].cap * 2 : 4;
@@ -2526,21 +2576,95 @@ static void idx_rebuild_derived(repo_index *idx) {
         }
     }
 
+    /* 1b. Pre-index file stems & parent dir names for O(N * M) import resolution (fast on 1000+ file Java/TS repos) */
+    int nf = idx->n_files;
+    int fkcap = 64;
+    while (fkcap < nf * 4) fkcap *= 2;
+    size_t fkmask = (size_t)(fkcap - 1);
+    file_key_bucket *stem_map = calloc((size_t)fkcap, sizeof(file_key_bucket));
+    file_key_bucket *dir_map  = calloc((size_t)fkcap, sizeof(file_key_bucket));
+    char **tstems = xmalloc(sizeof(char *) * (size_t)(nf > 0 ? nf : 1));
+    size_t *tstem_lens = xmalloc(sizeof(size_t) * (size_t)(nf > 0 ? nf : 1));
+    for (int fi = 0; fi < nf; fi++) {
+        char buf[512];
+        snprintf(buf, sizeof buf, "%s", idx->files[fi].rel);
+        strip_code_ext(buf);
+        str_to_lower(buf);
+        tstems[fi] = xstrdup(buf);
+        tstem_lens[fi] = strlen(buf);
+        const char *sl = strrchr(buf, '/');
+        const char *base = sl ? sl + 1 : buf;
+        fkb_add(stem_map, fkmask, base, fi);
+        if (sl && sl > buf) {
+            /* Extract last directory segment (e.g. "bar" in "com/foo/bar/Baz") for Java wildcard & Go pkg imports */
+            size_t dl = (size_t)(sl - buf);
+            char dbuf[256];
+            const char *ds = sl - 1;
+            while (ds > buf && ds[-1] != '/') ds--;
+            size_t dseg = (size_t)(sl - ds);
+            if (dseg > 0 && dseg < sizeof dbuf && dl > 0) {
+                memcpy(dbuf, ds, dseg); dbuf[dseg] = 0;
+                fkb_add(dir_map, fkmask, dbuf, fi);
+            }
+        }
+    }
+
     /* 2. Resolve file_uses into callers / callees / refs (import-aware & same-dir prioritized) */
-    unsigned char *imp_mask = xmalloc((size_t)(idx->n_files > 0 ? idx->n_files : 1));
-    for (int fi = 0; fi < idx->n_files; fi++) {
+    unsigned char *imp_mask = xmalloc((size_t)(nf > 0 ? nf : 1));
+    for (int fi = 0; fi < nf; fi++) {
         idx_file *f = &idx->files[fi];
         if (f->lang == LANG_MANIFEST || f->lang == LANG_MD || f->n_uses == 0) continue;
         bool has_imp_match = false;
-        memset(imp_mask, 0, (size_t)idx->n_files);
+        memset(imp_mask, 0, (size_t)nf);
         if (f->n_imports > 0) {
-            for (int tfi = 0; tfi < idx->n_files; tfi++) {
-                if (tfi == fi || !lang_compat(f->lang, idx->files[tfi].lang)) continue;
-                for (int im = 0; im < f->n_imports; im++) {
-                    if (import_matches_file(f, f->imports[im], &idx->files[tfi])) {
-                        imp_mask[tfi] = 1;
-                        has_imp_match = true;
-                        break;
+            for (int im = 0; im < f->n_imports; im++) {
+                char norm[256];
+                size_t w = norm_import_str(f->lang, f->imports[im], norm, sizeof norm);
+                if (!w) continue;
+                const char *sl = strrchr(norm, '/');
+                const char *tail = sl ? sl + 1 : norm;
+                const file_key_bucket *cand = NULL;
+                if (f->lang == LANG_JAVA && !strcmp(tail, "*") && sl && sl > norm) {
+                    const char *ds = sl - 1;
+                    while (ds > norm && ds[-1] != '/') ds--;
+                    char dseg[128]; size_t dl = (size_t)(sl - ds);
+                    if (dl > 0 && dl < sizeof dseg) {
+                        memcpy(dseg, ds, dl); dseg[dl] = 0;
+                        cand = fkb_find(dir_map, fkmask, dseg);
+                    }
+                } else if (f->lang == LANG_GO) {
+                    cand = fkb_find(dir_map, fkmask, tail);
+                } else {
+                    cand = fkb_find(stem_map, fkmask, tail);
+                }
+                if (cand) {
+                    for (int c = 0; c < cand->n; c++) {
+                        int tfi = cand->ids[c];
+                        if (tfi == fi || imp_mask[tfi]) continue;
+                        if (import_norm_matches(f, norm, w, &idx->files[tfi], tstems[tfi], tstem_lens[tfi])) {
+                            imp_mask[tfi] = 1;
+                            has_imp_match = true;
+                        }
+                    }
+                }
+                /* Java `import static com.foo.Bar.method`: also check parent class segment `bar` in stem_map */
+                if (f->lang == LANG_JAVA && sl && sl > norm && strcmp(tail, "*") != 0) {
+                    const char *ps = sl - 1;
+                    while (ps > norm && ps[-1] != '/') ps--;
+                    char pseg[128]; size_t pl = (size_t)(sl - ps);
+                    if (pl > 0 && pl < sizeof pseg) {
+                        memcpy(pseg, ps, pl); pseg[pl] = 0;
+                        const file_key_bucket *pcand = fkb_find(stem_map, fkmask, pseg);
+                        if (pcand) {
+                            for (int c = 0; c < pcand->n; c++) {
+                                int tfi = pcand->ids[c];
+                                if (tfi == fi || imp_mask[tfi]) continue;
+                                if (import_norm_matches(f, norm, w, &idx->files[tfi], tstems[tfi], tstem_lens[tfi])) {
+                                    imp_mask[tfi] = 1;
+                                    has_imp_match = true;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2552,6 +2676,11 @@ static void idx_rebuild_derived(repo_index *idx) {
             while (bmap[slot].name && (bmap[slot].h != h || strcmp(bmap[slot].name, u->ident))) slot = (slot + 1) & bmask;
             if (!bmap[slot].name) continue;
 
+            /* Ubiquitous boilerplate names (e.g. get, add, build, equals in large Java/OOP repos) must only
+             * resolve within the same file or an explicitly imported file — never guessed globally. */
+            bool generic_name = (bmap[slot].total_defs > 12);
+            bool generic_method = (bmap[slot].total_defs > 5);
+
             int caller_gid = (u->sym_local >= 0 && u->sym_local < f->n_syms) ? (f->sym_first + u->sym_local) : -1;
             /* Priority: (1) same file def -> (2) imported file def -> (3) same dir/pkg def -> (4) same lang def -> (5) fallback */
             int targets[4], nt = 0;
@@ -2559,6 +2688,7 @@ static void idx_rebuild_derived(repo_index *idx) {
                 int tid = bmap[slot].ids[k];
                 idx_sym *ts = sym_at(idx, tid);
                 const idx_file *tf = &idx->files[ts->file_id];
+                if (ts->kind == SYM_METHOD && !u->is_call) continue;
                 if (ts->file_id == fi && !is_proto_decl(tf, ts)) targets[nt++] = tid;
             }
             if (nt == 0 && has_imp_match) {
@@ -2566,34 +2696,38 @@ static void idx_rebuild_derived(repo_index *idx) {
                     int tid = bmap[slot].ids[k];
                     idx_sym *ts = sym_at(idx, tid);
                     const idx_file *tf = &idx->files[ts->file_id];
+                    if (ts->kind == SYM_METHOD && !u->is_call) continue;
                     if (imp_mask[ts->file_id] && !is_proto_decl(tf, ts) && !is_c_static_private(tf, ts))
                         targets[nt++] = tid;
                 }
             }
-            if (nt == 0) {
+            if (nt == 0 && !generic_name) {
                 for (int k = 0; k < bmap[slot].n && nt < 4; k++) {
                     int tid = bmap[slot].ids[k];
                     idx_sym *ts = sym_at(idx, tid);
                     const idx_file *tf = &idx->files[ts->file_id];
+                    if (ts->kind == SYM_METHOD && (!u->is_call || generic_method)) continue;
                     if (lang_compat(f->lang, tf->lang) && same_dir(f->rel, tf->rel) &&
                         !is_proto_decl(tf, ts) && !is_c_static_private(tf, ts))
                         targets[nt++] = tid;
                 }
             }
-            if (nt == 0) {
+            if (nt == 0 && !generic_name) {
                 for (int k = 0; k < bmap[slot].n && nt < 4; k++) {
                     int tid = bmap[slot].ids[k];
                     idx_sym *ts = sym_at(idx, tid);
                     const idx_file *tf = &idx->files[ts->file_id];
+                    if (ts->kind == SYM_METHOD && (!u->is_call || generic_method)) continue;
                     if (lang_compat(f->lang, tf->lang) && !is_proto_decl(tf, ts) && !is_c_static_private(tf, ts))
                         targets[nt++] = tid;
                 }
             }
-            if (nt == 0) {
+            if (nt == 0 && !generic_name) {
                 for (int k = 0; k < bmap[slot].n && nt < 2; k++) {
                     int tid = bmap[slot].ids[k];
                     idx_sym *ts = sym_at(idx, tid);
                     const idx_file *tf = &idx->files[ts->file_id];
+                    if (ts->kind == SYM_METHOD && (!u->is_call || generic_method)) continue;
                     if (lang_compat(f->lang, tf->lang) && !is_c_static_private(tf, ts)) targets[nt++] = tid;
                 }
             }
@@ -2626,6 +2760,11 @@ static void idx_rebuild_derived(repo_index *idx) {
         }
     }
     free(imp_mask);
+    fkb_free(stem_map, fkcap);
+    fkb_free(dir_map, fkcap);
+    for (int i = 0; i < nf; i++) free(tstems[i]);
+    free(tstems);
+    free(tstem_lens);
     for (int i = 0; i < bcap; i++) free(bmap[i].ids);
     free(bmap);
 
@@ -2775,7 +2914,7 @@ static void cache_save(const repo_index *idx) {
         w_u32(&b, (uint32_t)f->n_uses);
         for (int i = 0; i < f->n_uses; i++) {
             w_i32(&b, (int32_t)f->uses[i].sym_local);
-            w_i32(&b, (int32_t)f->uses[i].line);
+            w_i32(&b, (int32_t)(f->uses[i].is_call ? -f->uses[i].line : f->uses[i].line));
             w_str(&b, f->uses[i].ident);
         }
     }
@@ -2852,7 +2991,9 @@ static bool cache_load(repo_index *idx) {
                 int32_t sl = 0, uln = 0;
                 if (!r_i32(d, len, &pos, &sl) || !r_i32(d, len, &pos, &uln) ||
                     !r_str(d, len, &pos, &u->ident, 256, false)) { ok = false; break; }
-                u->sym_local = sl; u->line = uln;
+                u->sym_local = sl;
+                u->is_call = (uln < 0);
+                u->line = uln < 0 ? -uln : uln;
             }
         }
     }
@@ -2865,7 +3006,7 @@ static bool cache_load(repo_index *idx) {
 /* ---------- Workspace Walk & Incremental Refresh ---------- */
 static bool skip_dir_name(const char *name) {
     static const char *SKIP[] = {
-        ".", "..", ".git", ".hg", ".svn", "node_modules", ".venv", "venv", "__pycache__",
+        ".", "..", ".git", ".hg", ".svn", ".gradle", ".idea", "node_modules", ".venv", "venv", "__pycache__",
         "build", "dist", "target", "vendor", ".next", ".cache", "out", ".tox", ".mypy_cache", ".pytest_cache"
     };
     for (size_t i = 0; i < sizeof SKIP / sizeof *SKIP; i++) if (!strcmp(name, SKIP[i])) return true;
@@ -3520,8 +3661,8 @@ char *repo_index_map(repo_index *idx, const char *subpath, size_t byte_budget) {
     if (*pref) sb_printf(&b, "%s/ (%d files, %d symbols; ranked by centrality):\n", pref, nf, total_syms);
     else {
         sb_printf(&b, "Indexed %d files, %d symbols (ranked by centrality; use code_outline/code_search/code_symbol for details):\n", nf, total_syms);
-        /* Emit compact 1-line top-level directory & test-file inventory so broad audits don't need ls/find */
-        struct { char name[64]; int count; } dirs[32];
+        /* Emit compact top-level directory & test-file inventory (sorted by file count, up to 24 dirs) */
+        struct { char name[64]; int count; } dirs[64];
         int nd = 0, n_tests = 0;
         for (int fi = 0; fi < idx->n_files; fi++) {
             const char *rel = idx->files[fi].rel;
@@ -3538,13 +3679,21 @@ char *repo_index_map(repo_index *idx, const char *subpath, size_t byte_budget) {
             int found = -1;
             for (int d = 0; d < nd; d++) if (!strcmp(dirs[d].name, dname)) { found = d; break; }
             if (found >= 0) dirs[found].count++;
-            else if (nd < 32) { snprintf(dirs[nd].name, sizeof dirs[nd].name, "%s", dname); dirs[nd].count = 1; nd++; }
+            else if (nd < 64) { snprintf(dirs[nd].name, sizeof dirs[nd].name, "%s", dname); dirs[nd].count = 1; nd++; }
+        }
+        for (int a = 1; a < nd; a++) {
+            for (int c = a; c > 0 && dirs[c].count > dirs[c - 1].count; c--) {
+                char tn[64]; int tc = dirs[c].count;
+                memcpy(tn, dirs[c].name, sizeof tn);
+                memcpy(dirs[c].name, dirs[c - 1].name, sizeof tn); dirs[c].count = dirs[c - 1].count;
+                memcpy(dirs[c - 1].name, tn, sizeof tn); dirs[c - 1].count = tc;
+            }
         }
         if (nd > 0) {
             sb_puts(&b, "Dirs: ");
-            for (int d = 0; d < nd && d < 10; d++)
+            for (int d = 0; d < nd && d < 24; d++)
                 sb_printf(&b, "%s%s(%d)", d ? ", " : "", dirs[d].name, dirs[d].count);
-            if (nd > 10) sb_printf(&b, " (+%d)", nd - 10);
+            if (nd > 24) sb_printf(&b, " (+%d)", nd - 24);
             if (n_tests > 0) sb_printf(&b, " | Test files: %d (code_outline(\"tests\") for coverage)", n_tests);
             sb_putc(&b, '\n');
         }
@@ -3613,6 +3762,39 @@ static void outline_tests_summary(repo_index *idx, int max_lines, sbuf *out) {
     sb_printf(out, "Test suite overview (%d test files, %d total test lines):\n", n_test, total_test_lines);
     if (n_test == 0) {
         sb_puts(out, "(no test files detected)\n");
+    } else if (n_test > 40) {
+        /* Large repo / monorepo: group test files by top-level directory so every module is visible */
+        struct { char name[64]; int files; int lines; } mods[64];
+        int nm = 0;
+        for (int fi = 0; fi < idx->n_files; fi++) {
+            const idx_file *f = &idx->files[fi];
+            if (!is_test_path(f->rel)) continue;
+            const char *sl = strchr(f->rel, '/');
+            char mname[64];
+            if (sl) {
+                size_t dl = (size_t)(sl - f->rel);
+                if (dl >= sizeof mname - 1) dl = sizeof mname - 2;
+                memcpy(mname, f->rel, dl); mname[dl] = '/'; mname[dl + 1] = 0;
+            } else {
+                snprintf(mname, sizeof mname, "(root)");
+            }
+            int found = -1;
+            for (int m = 0; m < nm; m++) if (!strcmp(mods[m].name, mname)) { found = m; break; }
+            if (found >= 0) { mods[found].files++; mods[found].lines += f->lines; }
+            else if (nm < 64) { snprintf(mods[nm].name, sizeof mods[nm].name, "%s", mname); mods[nm].files = 1; mods[nm].lines = f->lines; nm++; }
+        }
+        for (int a = 1; a < nm; a++) {
+            for (int c = a; c > 0 && mods[c].files > mods[c - 1].files; c--) {
+                char tn[64]; int tf = mods[c].files, tl = mods[c].lines;
+                memcpy(tn, mods[c].name, sizeof tn);
+                memcpy(mods[c].name, mods[c - 1].name, sizeof tn); mods[c].files = mods[c - 1].files; mods[c].lines = mods[c - 1].lines;
+                memcpy(mods[c - 1].name, tn, sizeof tn); mods[c - 1].files = tf; mods[c - 1].lines = tl;
+            }
+        }
+        sb_puts(out, "Tests by module:\n");
+        for (int m = 0; m < nm && m < 30; m++)
+            sb_printf(out, "  - %s %d test files (%dL)\n", mods[m].name, mods[m].files, mods[m].lines);
+        if (nm > 30) sb_printf(out, "  ... +%d more modules\n", nm - 30);
     } else {
         int shown = 0, limit = max_lines > 40 ? 40 : max_lines;
         for (int fi = 0; fi < idx->n_files; fi++) {
