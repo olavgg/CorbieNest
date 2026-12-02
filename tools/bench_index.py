@@ -279,7 +279,7 @@ def read_latest_session_partial(cfg_home):
     return _parse_session_file(latest)
 
 
-def run_one(bin_path, workdir, model, effort, prompt, expect, extra_args, timeout_s):
+def run_one(bin_path, workdir, model, effort, ctx, prompt, expect, extra_args, timeout_s):
     """Run one isolated `-p` invocation in read-only plan mode and collect metrics."""
     cfg = tempfile.mkdtemp(prefix="corbie_bench_cfg_")
     try:
@@ -298,6 +298,8 @@ def run_one(bin_path, workdir, model, effort, prompt, expect, extra_args, timeou
         ]
         if effort:
             cmd += ["--effort", effort]
+        if ctx:
+            cmd += ["--ctx", ctx]
         cmd += list(extra_args) + ["-p", prompt]
         t0 = time.monotonic()
         try:
@@ -919,6 +921,7 @@ def main():
     ap.add_argument("--repo", default=".", help="Target repository directory to benchmark against (default: .)")
     ap.add_argument("--model", default="", help="Model to benchmark (default: anthropic:claude-haiku-5 for corbie, hydrogen for agy)")
     ap.add_argument("--effort", default=None, help="Reasoning effort level (default: low for corbie, omitted for agy; pass '' to omit)")
+    ap.add_argument("--ctx", default="", help="Optional context window size passed to corbie via --ctx (e.g. 64k, 128k, 256k)")
     ap.add_argument("--embed", default="", help="Optional Phase 2 embedding model to add a 3rd hybrid arm (corbie only)")
     ap.add_argument("--no-agents-md", action="store_true", help="Benchmark in a clean copy without AGENTS.md / CLAUDE.md / DOCUMENTATION.md")
     ap.add_argument("--suite", choices=("generic", "corbienest", "all"), default="generic",
@@ -1043,7 +1046,7 @@ def main():
                     r = run_one_agy(agy_bin, args.plugin_name, workdir, args.model, args.effort,
                                     t["prompt"], t["expect"], extra, args.timeout, args.agy_data_dir)
                 else:
-                    r = run_one(bin_path, workdir, args.model, args.effort, t["prompt"], t["expect"], extra, args.timeout)
+                    r = run_one(bin_path, workdir, args.model, args.effort, args.ctx, t["prompt"], t["expect"], extra, args.timeout)
                 if not r.get("error"):
                     r["verify"] = verify_citations(repo_fidx, r.get("result_text", ""))
                     if args.save_outputs:
