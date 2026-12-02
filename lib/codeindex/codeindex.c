@@ -2335,59 +2335,126 @@ char *ci_file_outline(const char *rel_path, const char *src, size_t len, int max
     return sb_detach(&out);
 }
 
-/* Annotate raw `grep -rnIE` lines (`path:line:text` or single-file `line:text`) with `[enclosing_sym Lstart-Lend]`. */
+/* Append a grep match line body, trimming trailing CR and capping huge single lines (e.g. minified JS/JSON)
+ * at max_chars so one minified line never eats the whole tool output budget or hides later matches. */
+static void grep_append_capped(sbuf *out, const char *s, size_t len, size_t max_chars) {
+    while (len > 0 && s[len - 1] == '\r') len--;
+    if (len <= max_chars) {
+        sb_append(out, s, len);
+        return;
+    }
+    size_t cut = max_chars;
+    while (cut > 0 && ((unsigned char)s[cut] & 0xC0) == 0x80) cut--;
+    sb_append(out, s, cut);
+    sb_printf(out, " ...[+%zu chars]", len - cut);
+}
+
+/* Format raw `grep -rnIE` lines (`path:line:text` or single-file `line:text`) into compact, high-signal output:
+ * - Strips redundant cwd/ and ./ prefixes from displayed paths
+ * - Groups consecutive matches from the same file under one header when a file has >=2 matches (big token savings
+ *   on deeply nested repos like Java/TS monorepos)
+ * - Caps individual match line bodies at 220 chars so minified JS/SVG/JSON lines never blow up context
+ * - For focused greps (<=60 lines), emits deduplicated `[Parent.name Lstart-Lend]` headers once per symbol group
+ *   (skipping manifests and Markdown). */
 char *ci_annotate_grep(const char *grep_out, size_t len, const char *single_file_path, size_t max_bytes) {
     if (!grep_out || !len) return NULL;
     if (max_bytes < 1024) max_bytes = 32 * 1024;
 
     typedef struct {
-        char     path[PATH_MAX];
-        idx_file f;
-        bool     ok;
-    } grep_file_cache;
-    enum { GFC_MAX = 64 };
-    grep_file_cache *cache = calloc(GFC_MAX, sizeof(grep_file_cache));
-    if (!cache) return NULL;
-    int n_cache = 0;
+        const char *raw;
+        size_t      raw_len;
+        const char *fpath_s;
+        size_t      fpath_l;
+        int         lineno;
+        const char *text_s;
+        size_t      text_l;
+        bool        parsed;
+    } grep_line;
 
-    sbuf out; sb_init(&out);
+    enum { GL_MAX = 512, LINE_TEXT_CAP = 220, GFC_MAX = 48 };
+    grep_line *lines = calloc(GL_MAX, sizeof(grep_line));
+    if (!lines) return NULL;
+    int n_lines = 0;
+
     const char *p = grep_out, *end = grep_out + len;
-    while (p < end && out.len < max_bytes) {
+    while (p < end && n_lines < GL_MAX) {
         const char *nl = memchr(p, '\n', (size_t)(end - p));
         size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        if (ll == 0 && !nl) break;
 
-        /* Parse either `path:digits:rest` or (when single_file_path != NULL) `digits:rest` */
-        const char *fpath_s = NULL; size_t fpath_l = 0;
-        int lineno = 0;
-        const char *colon_after_ln = NULL;
+        grep_line *gl = &lines[n_lines++];
+        gl->raw = p;
+        gl->raw_len = ll;
 
         const char *c1 = memchr(p, ':', ll);
         if (c1 && c1 > p) {
             bool all_dig = true;
             for (const char *q = p; q < c1; q++) if (!isdigit((unsigned char)*q)) { all_dig = false; break; }
             if (all_dig && single_file_path && *single_file_path) {
-                fpath_s = single_file_path; fpath_l = strlen(single_file_path);
-                lineno = atoi(p);
-                colon_after_ln = c1;
+                gl->fpath_s = single_file_path;
+                gl->fpath_l = strlen(single_file_path);
+                gl->lineno = atoi(p);
+                gl->text_s = c1 + 1;
+                gl->text_l = (size_t)((p + ll) - (c1 + 1));
+                gl->parsed = (gl->lineno > 0);
             } else {
                 const char *c2 = memchr(c1 + 1, ':', (size_t)((p + ll) - (c1 + 1)));
                 if (c2 && c2 > c1 + 1) {
                     all_dig = true;
                     for (const char *q = c1 + 1; q < c2; q++) if (!isdigit((unsigned char)*q)) { all_dig = false; break; }
                     if (all_dig) {
-                        fpath_s = p; fpath_l = (size_t)(c1 - p);
-                        lineno = atoi(c1 + 1);
-                        colon_after_ln = c2;
+                        gl->fpath_s = p;
+                        gl->fpath_l = (size_t)(c1 - p);
+                        gl->lineno = atoi(c1 + 1);
+                        gl->text_s = c2 + 1;
+                        gl->text_l = (size_t)((p + ll) - (c2 + 1));
+                        gl->parsed = (gl->lineno > 0);
                     }
                 }
             }
         }
+        p = nl ? nl + 1 : end;
+    }
 
-        const idx_sym *encl = NULL;
-        if (fpath_s && fpath_l > 0 && fpath_l < PATH_MAX && lineno > 0 && colon_after_ln) {
+    char cwd[PATH_MAX] = "";
+    size_t cwd_len = 0;
+    if (getcwd(cwd, sizeof cwd)) cwd_len = strlen(cwd);
+
+    typedef struct {
+        char     path[PATH_MAX];
+        idx_file f;
+        bool     ok;
+    } grep_file_cache;
+    grep_file_cache *cache = NULL;
+    int n_cache = 0;
+    bool do_syms = (n_lines <= 60);
+    if (do_syms) cache = calloc(GFC_MAX, sizeof(grep_file_cache));
+
+    sbuf out; sb_init(&out);
+    bool truncated = false;
+    for (int i = 0; i < n_lines; ) {
+        if (out.len >= max_bytes) { truncated = true; break; }
+        if (!lines[i].parsed) {
+            grep_append_capped(&out, lines[i].raw, lines[i].raw_len, LINE_TEXT_CAP);
+            sb_putc(&out, '\n');
+            i++;
+            continue;
+        }
+
+        /* Find contiguous run of matches in the same file */
+        int j = i + 1;
+        while (j < n_lines && lines[j].parsed &&
+               lines[j].fpath_l == lines[i].fpath_l &&
+               memcmp(lines[j].fpath_s, lines[i].fpath_s, lines[i].fpath_l) == 0) {
+            j++;
+        }
+        int run_len = j - i;
+
+        /* Lookup/parse symbols once for this file when symbol annotations are enabled */
+        int ci = -1;
+        if (do_syms && cache && lines[i].fpath_l > 0 && lines[i].fpath_l < PATH_MAX) {
             char fp[PATH_MAX];
-            memcpy(fp, fpath_s, fpath_l); fp[fpath_l] = 0;
-            int ci = -1;
+            memcpy(fp, lines[i].fpath_s, lines[i].fpath_l); fp[lines[i].fpath_l] = 0;
             for (int k = 0; k < n_cache; k++) if (!strcmp(cache[k].path, fp)) { ci = k; break; }
             if (ci < 0 && n_cache < GFC_MAX) {
                 ci = n_cache++;
@@ -2408,37 +2475,89 @@ char *ci_annotate_grep(const char *grep_out, size_t len, const char *single_file
                     }
                 }
             }
+        }
+
+        /* Clean display path: strip cwd/ or leading ./ */
+        const char *dp = lines[i].fpath_s;
+        size_t dl = lines[i].fpath_l;
+        if (cwd_len > 0 && dl > cwd_len + 1 && memcmp(dp, cwd, cwd_len) == 0 && dp[cwd_len] == '/') {
+            dp += cwd_len + 1;
+            dl -= cwd_len + 1;
+        } else if (dl > 2 && dp[0] == '.' && dp[1] == '/') {
+            dp += 2;
+            dl -= 2;
+        }
+
+        bool is_single_file = (single_file_path != NULL && *single_file_path != '\0');
+        if (!is_single_file && run_len == 1) {
+            /* Single match in this file: keep compact 1-line format */
+            const idx_sym *encl = NULL;
             if (ci >= 0 && cache[ci].ok) {
                 int best_span = 1 << 30;
                 for (int si = 0; si < cache[ci].f.n_syms; si++) {
                     const idx_sym *s = &cache[ci].f.syms[si];
-                    if (lineno >= s->line_start && lineno <= s->line_end) {
+                    if (lines[i].lineno >= s->line_start && lines[i].lineno <= s->line_end) {
                         int span = s->line_end - s->line_start;
                         if (span < best_span) { best_span = span; encl = s; }
                     }
                 }
             }
-        }
-
-        if (encl) {
-            /* Emit `prefix [Parent.name Lstart-Lend]: rest` */
-            sb_append(&out, p, (size_t)(colon_after_ln - p));
-            sb_printf(&out, " [%s%s%s L%d-%d]:",
-                      encl->parent ? encl->parent : "", encl->parent ? "." : "", encl->name,
-                      encl->line_start, encl->line_end);
-            sb_append(&out, colon_after_ln + 1, (size_t)((p + ll) - (colon_after_ln + 1)));
+            sb_append(&out, dp, dl);
+            sb_printf(&out, ":%d:", lines[i].lineno);
+            if (encl) {
+                sb_printf(&out, " [%s%s%s L%d-%d]:",
+                          encl->parent ? encl->parent : "", encl->parent ? "." : "", encl->name,
+                          encl->line_start, encl->line_end);
+            }
+            grep_append_capped(&out, lines[i].text_s, lines[i].text_l, LINE_TEXT_CAP);
+            sb_putc(&out, '\n');
         } else {
-            sb_append(&out, p, ll);
+            /* Multiple matches in this file (or single-file grep): emit header once + deduplicated symbol headers */
+            if (!is_single_file) {
+                sb_append(&out, dp, dl);
+                sb_puts(&out, ":\n");
+            }
+            const idx_sym *last_encl = NULL;
+            for (int k = i; k < j; k++) {
+                if (out.len >= max_bytes) { truncated = true; break; }
+                const idx_sym *encl = NULL;
+                if (ci >= 0 && cache[ci].ok) {
+                    int best_span = 1 << 30;
+                    for (int si = 0; si < cache[ci].f.n_syms; si++) {
+                        const idx_sym *s = &cache[ci].f.syms[si];
+                        if (lines[k].lineno >= s->line_start && lines[k].lineno <= s->line_end) {
+                            int span = s->line_end - s->line_start;
+                            if (span < best_span) { best_span = span; encl = s; }
+                        }
+                    }
+                }
+                if (encl != last_encl) {
+                    if (encl) {
+                        sb_printf(&out, "  [%s%s%s L%d-%d]\n",
+                                  encl->parent ? encl->parent : "", encl->parent ? "." : "", encl->name,
+                                  encl->line_start, encl->line_end);
+                    }
+                    last_encl = encl;
+                }
+                sb_printf(&out, encl ? "    %d: " : "  %d: ", lines[k].lineno);
+                grep_append_capped(&out, lines[k].text_s, lines[k].text_l, LINE_TEXT_CAP);
+                sb_putc(&out, '\n');
+            }
         }
-        if (nl) sb_putc(&out, '\n');
-        p = nl ? nl + 1 : end;
+        i = j;
     }
 
-    for (int k = 0; k < n_cache; k++) {
-        file_clear_content(&cache[k].f);
-        free(cache[k].f.rel);
+    if (truncated)
+        sb_printf(&out, "... (grep output capped at %zu KB; narrow pattern or path)\n", max_bytes / 1024);
+
+    if (cache) {
+        for (int k = 0; k < n_cache; k++) {
+            file_clear_content(&cache[k].f);
+            free(cache[k].f.rel);
+        }
+        free(cache);
     }
-    free(cache);
+    free(lines);
     return sb_detach(&out);
 }
 

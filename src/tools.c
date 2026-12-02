@@ -968,6 +968,165 @@ static tool_status t_edit_file(cJSON *args, sbuf *out) {
 
 /* ---------- list_dir ---------- */
 static int cmp_str(const void *a, const void *b) { return strcmp(*(char* const*)a, *(char* const*)b); }
+
+/* Smart list_dir helpers (used when g_cfg.index is on): collapse single-child directory chains
+ * (e.g. src/main/java/com/acme/), count files & tests while skipping build/VCS noise, inline
+ * small subdirectories (<=6 files), and highlight key manifests/Dockerfiles/workflows/static dirs. */
+static bool ld_is_ignored_dir(const char *name) {
+    static const char *const IGN[] = {
+        ".git", "node_modules", "build", "target", "dist", ".gradle", ".idea",
+        ".venv", "venv", "__pycache__", ".next", ".cache", ".mvn", ".tox",
+        ".mypy_cache", ".pytest_cache", "coverage", ".corbienest", NULL
+    };
+    for (int i = 0; IGN[i]; i++) if (!strcmp(name, IGN[i])) return true;
+    return false;
+}
+
+static bool ld_ends_with(const char *s, const char *suf) {
+    size_t ls = strlen(s), lf = strlen(suf);
+    return ls >= lf && strcmp(s + ls - lf, suf) == 0;
+}
+
+static bool ld_is_test_path(const char *rel, const char *base) {
+    if (strstr(rel, "/test/") || strstr(rel, "/tests/") ||
+        !strncmp(rel, "test/", 5) || !strncmp(rel, "tests/", 6)) return true;
+    if (!strncmp(base, "test_", 5) || !strncmp(base, "Test", 4)) return true;
+    return ld_ends_with(base, "Test.java") || ld_ends_with(base, "Tests.java") ||
+           ld_ends_with(base, "IT.java") || ld_ends_with(base, "Test.kt") ||
+           ld_ends_with(base, "_test.go") || ld_ends_with(base, "_test.c") ||
+           ld_ends_with(base, "_test.py") || ld_ends_with(base, ".test.ts") ||
+           ld_ends_with(base, ".test.js") || ld_ends_with(base, ".spec.ts") ||
+           ld_ends_with(base, ".spec.js");
+}
+
+static bool ld_is_key_file(const char *rel, const char *base) {
+    static const char *const EXACT[] = {
+        "Makefile", "CMakeLists.txt", "meson.build", "build.gradle", "build.gradle.kts",
+        "settings.gradle", "settings.gradle.kts", "gradle.properties", "gradle-wrapper.properties",
+        "libs.versions.toml", "pom.xml", "package.json", "Cargo.toml", "go.mod",
+        "pyproject.toml", "setup.py", "requirements.txt", "Dockerfile", "Containerfile",
+        "AGENTS.md", "CLAUDE.md", NULL
+    };
+    for (int i = 0; EXACT[i]; i++) if (!strcmp(base, EXACT[i])) return true;
+    if (ld_ends_with(base, ".gradle") || ld_ends_with(base, ".gradle.kts")) return true;
+    if (!strncmp(base, "Dockerfile.", 11)) return true;
+    if (!strncmp(base, "docker-compose", 14) && (ld_ends_with(base, ".yml") || ld_ends_with(base, ".yaml"))) return true;
+    if (!strncmp(base, "requirements", 12) && ld_ends_with(base, ".txt")) return true;
+    if (strstr(rel, "workflows/") && (ld_ends_with(base, ".yml") || ld_ends_with(base, ".yaml"))) return true;
+    return false;
+}
+
+static bool ld_is_vendor_dir(const char *base) {
+    return !strcmp(base, "vendor") || !strcmp(base, "third_party") ||
+           !strcmp(base, "thirdparty") || !strcmp(base, "static");
+}
+
+enum { LD_SMALL_MAX = 6, LD_KEY_MAX = 4, LD_SUBDIR_BUDGET = 1500, LD_TOTAL_BUDGET = 12000 };
+
+typedef struct {
+    int  n_files;
+    int  n_tests;
+    int  visited;
+    bool truncated;
+    bool has_vendor;
+    int  n_small;
+    char small[LD_SMALL_MAX][160];
+    int  n_keys;
+    char keys[LD_KEY_MAX][160];
+} ld_stats;
+
+static void ld_add_key(ld_stats *st, const char *rel) {
+    if (st->n_keys >= LD_KEY_MAX) return;
+    for (int i = 0; i < st->n_keys; i++) if (!strcmp(st->keys[i], rel)) return;
+    snprintf(st->keys[st->n_keys++], sizeof st->keys[0], "%.159s", rel);
+}
+
+static void ld_walk(const char *abs_dir, const char *rel_prefix, int depth, ld_stats *st, int *total_budget) {
+    if (depth > 10 || st->visited >= LD_SUBDIR_BUDGET || *total_budget <= 0) {
+        st->truncated = true;
+        return;
+    }
+    DIR *d = opendir(abs_dir);
+    if (!d) return;
+    char **ents = NULL; int n = 0, cap = 0;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        if (n == cap) { cap = cap ? cap * 2 : 32; ents = xrealloc(ents, sizeof(char*) * (size_t)cap); }
+        ents[n++] = xstrdup(de->d_name);
+    }
+    closedir(d);
+    if (n > 1) qsort(ents, (size_t)n, sizeof(char*), cmp_str);
+
+    for (int i = 0; i < n; i++) {
+        if (st->visited >= LD_SUBDIR_BUDGET || *total_budget <= 0) { st->truncated = true; break; }
+        st->visited++;
+        (*total_budget)--;
+        char full[4096], rel[512];
+        snprintf(full, sizeof full, "%s/%s", abs_dir, ents[i]);
+        if (rel_prefix && *rel_prefix) snprintf(rel, sizeof rel, "%s/%s", rel_prefix, ents[i]);
+        else snprintf(rel, sizeof rel, "%s", ents[i]);
+
+        struct stat sb;
+        if (lstat(full, &sb) != 0 || S_ISLNK(sb.st_mode)) continue;
+        if (S_ISDIR(sb.st_mode)) {
+            if (ld_is_ignored_dir(ents[i])) continue;
+            if (depth >= 1 && !st->has_vendor && ld_is_vendor_dir(ents[i])) {
+                char vrel[160];
+                snprintf(vrel, sizeof vrel, "%.158s/", rel);
+                ld_add_key(st, vrel);
+                st->has_vendor = true;
+            }
+            ld_walk(full, rel, depth + 1, st, total_budget);
+        } else if (S_ISREG(sb.st_mode)) {
+            st->n_files++;
+            if (ld_is_test_path(rel, ents[i])) st->n_tests++;
+            if (st->n_small < LD_SMALL_MAX)
+                snprintf(st->small[st->n_small++], sizeof st->small[0], "%.159s", rel);
+            if (ld_is_key_file(rel, ents[i]))
+                ld_add_key(st, rel);
+        }
+    }
+    for (int i = 0; i < n; i++) free(ents[i]);
+    free(ents);
+}
+
+/* Follow single-child non-ignored directory chains (up to 8 levels) so e.g. `src/` becomes `src/main/java/com/acme/`. */
+static void ld_collapse_chain(const char *parent_abs, const char *first_name,
+                              char *out_rel, size_t out_rel_sz,
+                              char *out_abs, size_t out_abs_sz) {
+    snprintf(out_rel, out_rel_sz, "%s", first_name);
+    snprintf(out_abs, out_abs_sz, "%s/%s", parent_abs, first_name);
+    for (int hop = 0; hop < 8; hop++) {
+        DIR *d = opendir(out_abs);
+        if (!d) break;
+        char only[256] = "";
+        int count = 0;
+        struct dirent *de;
+        while ((de = readdir(d))) {
+            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+            if (ld_is_ignored_dir(de->d_name)) continue;
+            count++;
+            if (count == 1) snprintf(only, sizeof only, "%s", de->d_name);
+            else break;
+        }
+        closedir(d);
+        if (count != 1 || !only[0]) break;
+        size_t rl = strlen(out_rel), al = strlen(out_abs), ol = strlen(only);
+        if (rl + 1 + ol + 1 >= out_rel_sz || al + 1 + ol + 1 >= out_abs_sz) break;
+        char next_abs[4096];
+        if (al + 1 + ol + 1 >= sizeof next_abs) break;
+        memcpy(next_abs, out_abs, al);
+        next_abs[al] = '/';
+        memcpy(next_abs + al + 1, only, ol + 1);
+        struct stat sb;
+        if (lstat(next_abs, &sb) != 0 || !S_ISDIR(sb.st_mode) || S_ISLNK(sb.st_mode)) break;
+        out_rel[rl] = '/';
+        memcpy(out_rel + rl + 1, only, ol + 1);
+        memcpy(out_abs, next_abs, al + 1 + ol + 1);
+    }
+}
+
 static tool_status t_list_dir(cJSON *args, sbuf *out) {
     const char *path = jstr(args, "path", ".");
     if (!*path) path = ".";
@@ -984,12 +1143,46 @@ static tool_status t_list_dir(cJSON *args, sbuf *out) {
     closedir(d);
     qsort(names, (size_t)n, sizeof(char*), cmp_str);
     sb_printf(out, "%s/ (%d entries)\n", path, n);
+    int total_budget = LD_TOTAL_BUDGET;
     for (int i = 0; i < n && i < MAX_ENTRIES; i++) {
         char full[4096]; snprintf(full, sizeof full, "%s/%s", p, names[i]);
         struct stat st;
         if (lstat(full, &st) == 0) {
-            if (S_ISDIR(st.st_mode)) sb_printf(out, "  %s/\n", names[i]);
-            else if (S_ISLNK(st.st_mode)) sb_printf(out, "  %s@\n", names[i]);
+            if (S_ISDIR(st.st_mode)) {
+                if (!g_cfg.index) {
+                    sb_printf(out, "  %s/\n", names[i]);
+                } else if (ld_is_ignored_dir(names[i])) {
+                    sb_printf(out, "  %s/  (ignored)\n", names[i]);
+                } else {
+                    char crel[512], cabs[4096];
+                    ld_collapse_chain(p, names[i], crel, sizeof crel, cabs, sizeof cabs);
+                    ld_stats ls; memset(&ls, 0, sizeof ls);
+                    ld_walk(cabs, "", 0, &ls, &total_budget);
+                    if (ls.n_files == 0) {
+                        sb_printf(out, "  %s/  (empty)\n", crel);
+                    } else if (!ls.truncated && ls.n_files <= LD_SMALL_MAX) {
+                        sb_printf(out, "  %s/  (%d %s", crel, ls.n_files, ls.n_files == 1 ? "file" : "files");
+                        if (ls.n_tests > 0) sb_printf(out, ", %d %s", ls.n_tests, ls.n_tests == 1 ? "test" : "tests");
+                        sb_puts(out, ": ");
+                        for (int k = 0; k < ls.n_small; k++) {
+                            if (k > 0) sb_puts(out, ", ");
+                            sb_puts(out, ls.small[k]);
+                        }
+                        sb_puts(out, ")\n");
+                    } else {
+                        sb_printf(out, "  %s/  (%d%s files", crel, ls.n_files, ls.truncated ? "+" : "");
+                        if (ls.n_tests > 0) sb_printf(out, ", %d %s", ls.n_tests, ls.n_tests == 1 ? "test" : "tests");
+                        if (ls.n_keys > 0) {
+                            sb_puts(out, " | ");
+                            for (int k = 0; k < ls.n_keys; k++) {
+                                if (k > 0) sb_puts(out, ", ");
+                                sb_puts(out, ls.keys[k]);
+                            }
+                        }
+                        sb_puts(out, ")\n");
+                    }
+                }
+            } else if (S_ISLNK(st.st_mode)) sb_printf(out, "  %s@\n", names[i]);
             else sb_printf(out, "  %s  (%lld bytes)\n", names[i], (long long)st.st_size);
         } else sb_printf(out, "  %s\n", names[i]);
     }
@@ -1396,21 +1589,16 @@ static tool_status t_grep(cJSON *args, sbuf *out) {
     char *p = tool_path(path); sh_quote(&cmd, p);
     sb_puts(&cmd, " 2>/dev/null | head -n 300");
     sbuf o; sb_init(&o); bool intr;
-    run_shell(cmd.data, 60, &o, &intr, OUT_CAP * 2, "running command", "running");
-    cap_output(&o, OUT_CAP);
+    run_shell(cmd.data, 60, &o, &intr, g_cfg.index ? OUT_CAP * 4 : OUT_CAP * 2, "running command", "running");
     if (!o.len) sb_printf(out, "No matches for /%s/ in %s", pat, path);
     else if (g_cfg.index) {
-        /* Only annotate focused grep outputs (<=30 lines) so broad greps never suffer token bloat. */
-        int n_lines = 0;
-        for (size_t i = 0; i < o.len && n_lines <= 30; i++) if (o.data[i] == '\n') n_lines++;
-        if (n_lines <= 30) {
-            char *ann = idx_annotate_grep(o.data, o.len, is_file(p) ? p : NULL, OUT_CAP);
-            if (ann) { sb_puts(out, ann); free(ann); }
-            else sb_append(out, o.data, o.len);
-        } else {
-            sb_append(out, o.data, o.len);
-        }
+        /* Format BEFORE cap_output so one huge minified JS/JSON line gets line-capped to 220 chars
+         * instead of truncating all subsequent matches, and multi-match files share one header. */
+        char *ann = idx_annotate_grep(o.data, o.len, is_file(p) ? p : NULL, OUT_CAP);
+        if (ann) { sb_puts(out, ann); free(ann); }
+        else { cap_output(&o, OUT_CAP); sb_append(out, o.data, o.len); }
     } else {
+        cap_output(&o, OUT_CAP);
         sb_append(out, o.data, o.len);
     }
     free(p);

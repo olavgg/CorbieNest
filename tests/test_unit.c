@@ -4288,10 +4288,24 @@ static void test_codeindex_lib(void) {
     free(fo);
 
     char graw[2048];
-    snprintf(graw, sizeof graw, "%s:20:        clampVal(42);\n%s:1:package com.acme.core;\n", pf[8], pf[8]);
+    snprintf(graw, sizeof graw, "%s:20:        clampVal(42);\n%s:21:        clampVal(99);\n%s:1:package com.acme.core;\n", pf[8], pf[8], pf[8]);
     char *gann = ci_annotate_grep(graw, strlen(graw), NULL, 8192);
-    CHECK(gann && strstr(gann, "[Engine.flushAll L") && strstr(gann, "clampVal(42);") && strstr(gann, ":1:package com.acme.core;"));
+    CHECK(gann && strstr(gann, "[Engine.flushAll L") && strstr(gann, "clampVal(42);") &&
+          strstr(gann, "clampVal(99);") && strstr(gann, "1: package com.acme.core;"));
+    /* Deduplicated symbol header: [Engine.flushAll L appears only once even for 2 matches in flushAll */
+    const char *first_hdr = gann ? strstr(gann, "[Engine.flushAll L") : NULL;
+    CHECK(first_hdr && !strstr(first_hdr + 1, "[Engine.flushAll L"));
     free(gann);
+
+    /* Huge single minified line is capped at 220 chars and never hides subsequent matches */
+    sbuf mraw; sb_init(&mraw);
+    sb_printf(&mraw, "%s:1:", pf[8]);
+    for (int k = 0; k < 400; k++) sb_putc(&mraw, 'x');
+    sb_printf(&mraw, "\n%s:20:        clampVal(42);\n", pf[8]);
+    char *mann = ci_annotate_grep(mraw.data, mraw.len, NULL, 8192);
+    CHECK(mann && strstr(mann, "...[+") && strstr(mann, "clampVal(42);"));
+    free(mann);
+    sb_free(&mraw);
 
     /* Smart read_file (>800L code file) & zero extra code_* schemas in tools_definitions() */
     char bigp[512];
@@ -4314,6 +4328,23 @@ static void test_codeindex_lib(void) {
           !strstr(tdefs_s, "\"code_outline\"") && !strstr(tdefs_s, "\"code_search\"") && !strstr(tdefs_s, "\"code_symbol\""));
     free(tdefs_s);
     cJSON_Delete(tdefs);
+
+    /* Smart list_dir: file/test counts, small-dir inline listing, single-child chain collapsing */
+    cJSON *largs = cJSON_CreateObject();
+    cJSON_AddStringToObject(largs, "path", d3);
+    sbuf lout; sb_init(&lout);
+    CHECK(tools_execute("list_dir", largs, &lout) == TOOL_OK);
+    CHECK(strstr(lout.data, "csrc/") && strstr(lout.data, "big.c") && strstr(lout.data, "1 test"));
+    sb_free(&lout);
+    cJSON_Delete(largs);
+    char srcd[512]; snprintf(srcd, sizeof srcd, "%s/src", d3);
+    largs = cJSON_CreateObject();
+    cJSON_AddStringToObject(largs, "path", srcd);
+    sb_init(&lout);
+    CHECK(tools_execute("list_dir", largs, &lout) == TOOL_OK);
+    CHECK(strstr(lout.data, "main/java/com/acme/") && strstr(lout.data, "test/java/com/acme/core/"));
+    sb_free(&lout);
+    cJSON_Delete(largs);
 
     cJSON *rargs = cJSON_CreateObject();
     cJSON_AddStringToObject(rargs, "path", bigp);
