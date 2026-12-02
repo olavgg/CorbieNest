@@ -678,11 +678,11 @@ _CITE_EXTS = (
     "go|rs|sh|bash|zsh|mk|md|json|toml|xml|gradle|yml|yaml|txt|properties|sql"
 )
 _RE_PATH_LINE = re.compile(
-    rf"(?<![A-Za-z0-9_./:-])(?P<path>(?:[A-Za-z0-9_.-]+/)*(?:[A-Za-z0-9_.-]+\.(?:{_CITE_EXTS})|Makefile|GNUmakefile|CMakeLists\.txt|Dockerfile|meson\.build))"
-    rf"(?::L?(?P<line>\d+)(?:-\s*L?(?P<end>\d+))?|\s+\(?(?:line|L)\s*(?P<line2>\d+)\)?)"
+    rf"(?<![A-Za-z0-9_.-])(?P<path>/?(?:[A-Za-z0-9_.-]+/)*(?:[A-Za-z0-9_.-]+\.(?:{_CITE_EXTS})|Makefile|GNUmakefile|CMakeLists\.txt|Dockerfile|meson\.build))"
+    rf"(?:(?::|#)[Ll]?(?P<line>\d+)(?:-\s*[Ll]?(?P<end>\d+))?|\s+\(?(?:line|L)\s*(?P<line2>\d+)\)?)"
 )
 _RE_FILE_MENTION = re.compile(
-    rf"(?<![A-Za-z0-9_./:-])(?P<path>(?:[A-Za-z0-9_.-]+/)+(?:[A-Za-z0-9_.-]+\.(?:{_CITE_EXTS})|Makefile|CMakeLists\.txt|meson\.build))"
+    rf"(?<![A-Za-z0-9_.-])(?P<path>/?(?:[A-Za-z0-9_.-]+/)+(?:[A-Za-z0-9_.-]+\.(?:{_CITE_EXTS})|Makefile|CMakeLists\.txt|meson\.build))"
 )
 _RE_BACKTICK_IDENT = re.compile(r"`([A-Za-z_][A-Za-z0-9_]{3,63})(?:\(\))?`")
 _SKIP_WALK_DIRS = {".git", ".hg", ".svn", ".gradle", ".idea", "node_modules", ".venv", "venv", "__pycache__", "build", "target", "dist"}
@@ -690,16 +690,17 @@ _SKIP_WALK_DIRS = {".git", ".hg", ".svn", ".gradle", ".idea", "node_modules", ".
 
 def build_repo_file_index(repo_dir):
     """Map relative paths and unique basenames in repo_dir for fast citation verification."""
+    abs_root = os.path.abspath(repo_dir)
     rel_set = set()
     by_base = collections.defaultdict(list)
-    for root, dirs, files in os.walk(repo_dir):
+    for root, dirs, files in os.walk(abs_root):
         dirs[:] = [d for d in dirs if d not in _SKIP_WALK_DIRS]
         for fn in files:
             full = os.path.join(root, fn)
-            rel = os.path.relpath(full, repo_dir).replace(os.sep, "/")
+            rel = os.path.relpath(full, abs_root).replace(os.sep, "/")
             rel_set.add(rel)
             by_base[fn].append(rel)
-    return {"root": repo_dir, "rels": rel_set, "by_base": by_base, "lines": {}}
+    return {"root": abs_root, "rels": rel_set, "by_base": by_base, "lines": {}}
 
 
 def _resolve_repo_rel(ridx, raw_path):
@@ -711,12 +712,12 @@ def _resolve_repo_rel(ridx, raw_path):
         p = p[len(root_pref):]
     if p in ridx["rels"]:
         return p
-    # Suffix match (e.g. `src/query.c` or `TimeseriesService.java`)
+    # Suffix match (handles both relative suffixes like `src/query.c` and temp-workdir absolute paths)
     base = os.path.basename(p)
     cands = ridx["by_base"].get(base, [])
     if len(cands) == 1:
         return cands[0]
-    suffix_hits = [c for c in cands if c.endswith("/" + p) or c == p]
+    suffix_hits = [c for c in cands if c.endswith("/" + p) or c == p or p.endswith("/" + c)]
     if len(suffix_hits) == 1:
         return suffix_hits[0]
     return None
@@ -752,10 +753,7 @@ def verify_citations(ridx, answer_text):
     files_verified = set()
 
     for ans_line in answer_text.splitlines():
-        if "http://" in ans_line or "https://" in ans_line:
-            clean_line = re.sub(r"https?://\S+", "", ans_line)
-        else:
-            clean_line = ans_line
+        clean_line = re.sub(r"https?://\S+", "", ans_line).replace("file://", "")
         for m in _RE_PATH_LINE.finditer(clean_line):
             raw_p = m.group("path")
             ln = int(m.group("line") or m.group("line2"))
@@ -807,8 +805,9 @@ def verify_citations(ridx, answer_text):
     }
 
 
-def run_blind_judge(judge_model, task_prompt, ans_base, verify_base, ans_idx, verify_idx):
-    """Blind randomized A/B LLM-as-judge via Ollama /api/chat (returns dict or None on error)."""
+def run_blind_judge(judge_model, task_prompt, ans_base, verify_base, ans_idx, verify_idx,
+                    judge_agent="ollama", agy_bin="agy"):
+    """Blind randomized A/B LLM-as-judge via Ollama /api/chat or agy CLI (returns dict or None)."""
     if not judge_model:
         return None
     swap = random.choice([False, True])
@@ -826,6 +825,7 @@ def run_blind_judge(judge_model, task_prompt, ans_base, verify_base, ans_idx, ve
 
     judge_prompt = (
         "You are an impartial code-review judge comparing two blind answers (Answer A vs Answer B) to the same repository analysis task.\n"
+        "Do NOT call any tools or read any files — judge strictly from the two provided answers and the automated verification stats.\n"
         "Score each answer 1-5 on accuracy, factual grounding, completeness, and concrete actionability, then pick a winner ('A', 'B', or 'tie').\n"
         "Respond ONLY with valid JSON: {\"winner\": \"A\"|\"B\"|\"tie\", \"score_A\": 1-5, \"score_B\": 1-5, \"reason\": \"one concise sentence\"}.\n\n"
         f"## Task\n{task_prompt}\n\n"
@@ -833,23 +833,39 @@ def run_blind_judge(judge_model, task_prompt, ans_base, verify_base, ans_idx, ve
         f"## Answer A\n{(a_txt or '')[:12000]}\n\n"
         f"## Answer B\n{(b_txt or '')[:12000]}\n"
     )
-    host = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
-    if not host.startswith(("http://", "https://")):
-        host = "http://" + host
-    body = json.dumps({
-        "model": judge_model,
-        "stream": False,
-        "format": "json",
-        "messages": [{"role": "user", "content": judge_prompt}],
-    }).encode("utf-8")
-    req = urllib.request.Request(f"{host}/api/chat", data=body, headers={"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=180) as resp:
-            data = json.loads(resp.read().decode("utf-8", "replace"))
-        content = (data.get("message") or {}).get("content") or ""
+        if judge_agent == "agy":
+            cmd = [
+                agy_bin,
+                "--model", judge_model,
+                "--mode", "plan",
+                "--dangerously-skip-permissions",
+                "--output-format", "json",
+                "--print-timeout", "120s",
+                "-p", judge_prompt,
+            ]
+            p = subprocess.run(cmd, cwd=tempfile.gettempdir(), stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=135)
+            if p.returncode != 0 or not p.stdout.strip():
+                return {"error": (p.stderr or p.stdout or f"rc={p.returncode}").strip()[-200:]}
+            content = parse_agy_output(p.stdout)["result"]
+        else:
+            host = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+            if not host.startswith(("http://", "https://")):
+                host = "http://" + host
+            body = json.dumps({
+                "model": judge_model,
+                "stream": False,
+                "format": "json",
+                "messages": [{"role": "user", "content": judge_prompt}],
+            }).encode("utf-8")
+            req = urllib.request.Request(f"{host}/api/chat", data=body, headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=180) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+            content = (data.get("message") or {}).get("content") or ""
         m = re.search(r"\{.*\}", content, re.S)
         if not m:
-            return None
+            return {"error": f"non-JSON judge output: {content[:120]}"}
         j = json.loads(m.group(0))
         w = map_arm.get(str(j.get("winner", "tie")).strip(), "tie")
         sa = int(j.get("score_A", 0))
@@ -914,7 +930,9 @@ def main():
     ap.add_argument("--expect", default="", help="Comma-separated expected symbols for --prompt accuracy check (optional)")
     ap.add_argument("--generic", action="store_true", help="Alias for --suite generic (the default)")
     ap.add_argument("--trace", action="store_true", help="Print per-turn tool calls for each arm")
-    ap.add_argument("--judge-model", default="", help="Optional Ollama model for blind randomized A/B quality judging")
+    ap.add_argument("--judge-model", default="", help="Optional model for blind randomized A/B quality judging (Ollama or agy)")
+    ap.add_argument("--judge-agent", choices=("auto", "ollama", "agy"), default="auto",
+                    help="Backend for --judge-model (auto: agy when --agent agy, else ollama)")
     ap.add_argument("--save-outputs", default="", help="Optional directory to save each arm's full markdown answer")
     ap.add_argument("--timeout", type=int, default=300, help="Per-run timeout in seconds (default: 300)")
     ap.add_argument("--json", dest="json_out", default="", help="Optional path to save full JSON results")
@@ -1076,9 +1094,11 @@ def main():
                     f"cites={bv['citations_verified']}/{bv['citations_total']}->{iv['citations_verified']}/{iv['citations_total']}"
                 )
                 if args.judge_model:
+                    j_agent = args.judge_agent if args.judge_agent != "auto" else ("agy" if args.agent == "agy" else "ollama")
                     jr = run_blind_judge(args.judge_model, t["prompt"],
                                          base.get("result_text", ""), bv,
-                                         idxr.get("result_text", ""), iv)
+                                         idxr.get("result_text", ""), iv,
+                                         judge_agent=j_agent, agy_bin=agy_bin)
                     if jr:
                         row["judge"] = jr
                         if jr.get("error"):
