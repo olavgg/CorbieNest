@@ -333,7 +333,6 @@ typedef struct {
     char *index_embed;   /* optional embedding model for hybrid BM25 + vector search (e.g. "nomic-embed-text", "openai:text-embedding-3-small"; NULL = off) */
     bool  sandbox;       /* sandbox=bwrap: the model's shell commands run in bubblewrap (tools.c; /sandbox) */
     char *search_url;    /* search engine, %s = the url-encoded query (/web engine) */
-    bool  color;
     int   max_iters;     /* tool loop guard */
     bool  interactive;   /* stdin is a tty */
     bool  title;         /* the terminal window's title says what the program does (the folder's name, with a 🟢 ready / 🟠 working / 🟡 waiting marker in front; iTerm2 shows the state as its status line and tab dot instead) (config title=on|off; default on) */

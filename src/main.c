@@ -4,6 +4,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,6 +16,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/utsname.h>
+#include <sys/resource.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <time.h>
@@ -35,7 +37,6 @@ static char   g_cwd[PATH_MAX];
 static char  *g_project_instructions = NULL;
 static char  *g_memory = NULL;                    /* contents of MEMORY_PATH (see memory_*) */
 static repo_index *g_repo_index = NULL;           /* live semantic repo index for g_cwd */
-static char  *g_repo_map = NULL;                  /* session-stable compact Repo Map (~2 KB) for the system prompt */
 
 static char   g_session_id[64];                  /* current session (file stem under config_dir()/sessions) */
 static int    g_advisor_uses = 0;                /* consultations of the advisor in the current request (see run_advisor) */
@@ -45,6 +46,129 @@ static bool   g_advisor_reviewed = false;        /* this request's review before
 static bool   g_advisor_checked = false;         /* and the check of its first change (max) */
 static bool   g_advisor_stepped_in = false;      /* and its stepping in when the tool calls kept failing (normal and up) */
 static int    g_fail_rounds = 0;                 /* rounds of tool calls in a row, in this request, with a failure in them */
+static int    g_compact_tried_at = -1;           /* last context estimate at which auto-compact was tried */
+static bool   g_in_mem_worker = false;           /* true inside --memory-worker child process */
+
+/* ---------- small core helpers ---------- */
+static const char *jstr_or(const cJSON *obj, const char *key, const char *fallback) {
+    const cJSON *v = obj ? cJSON_GetObjectItemCaseSensitive(obj, key) : NULL;
+    return cJSON_IsString(v) ? v->valuestring : fallback;
+}
+
+static bool in_git_repo(void) {
+    char br[16];
+    return git_branch(".", br, sizeof br) != 0;
+}
+
+static void sb_put_shq(sbuf *b, const char *s) {   /* a string as one POSIX shell word */
+    sb_putc(b, '\'');
+    for (; s && *s; s++) { if (*s == '\'') sb_puts(b, "'\\''"); else sb_putc(b, *s); }
+    sb_putc(b, '\'');
+}
+
+/* UTF-8-aware terminal control/escape sequence stripper for untrusted text. */
+static void sb_put_clean(sbuf *b, const char *s, size_t n, bool keep_nl) {
+    size_t i = 0;
+    while (i < n) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == 0x1b) {   /* ESC sequence: CSI, OSC, DCS/APC/PM/SOS, or 2-byte escape */
+            i++;
+            if (i >= n) break;
+            unsigned char t = (unsigned char)s[i];
+            if (t == '[') {
+                i++;
+                while (i < n) {
+                    unsigned char p = (unsigned char)s[i++];
+                    if (p >= 0x40 && p <= 0x7e) break;
+                }
+            } else if (t == ']' || t == 'P' || t == 'X' || t == '^' || t == '_') {
+                i++;
+                while (i < n) {
+                    unsigned char p = (unsigned char)s[i++];
+                    if (p == 0x07) break;
+                    if (p == 0x1b && i < n && s[i] == '\\') { i++; break; }
+                }
+            } else {
+                i++;
+            }
+            continue;
+        }
+        if (c == '\t') { sb_putc(b, '\t'); i++; continue; }
+        if (c == '\n' && keep_nl) { sb_putc(b, '\n'); i++; continue; }
+        if (c < 0x20 || c == 0x7f) { i++; continue; }
+        if (c == 0xc2 && i + 1 < n && (unsigned char)s[i + 1] >= 0x80 && (unsigned char)s[i + 1] <= 0x9f) { i += 2; continue; }
+        if (c >= 0x80 && c <= 0x9f) { i++; continue; }   /* lone C1 / invalid continuation byte */
+        if (c >= 0xc0) {   /* preserve valid multibyte UTF-8 sequences whole */
+            size_t need = (c & 0xe0) == 0xc0 ? 2 : (c & 0xf0) == 0xe0 ? 3 : (c & 0xf8) == 0xf0 ? 4 : 1;
+            if (need > 1 && i + need <= n) {
+                bool ok = true;
+                for (size_t k = 1; k < need; k++) if (((unsigned char)s[i + k] & 0xc0) != 0x80) ok = false;
+                if (ok) { sb_append(b, s + i, need); i += need; continue; }
+            }
+        }
+        sb_putc(b, (char)c);
+        i++;
+    }
+}
+
+static void fputs_clean(const char *s, FILE *f, bool keep_nl) {
+    if (!s || !*s) return;
+    sbuf b; sb_init(&b);
+    sb_put_clean(&b, s, strlen(s), keep_nl);
+    if (b.len) fputs(b.data, f);
+    sb_free(&b);
+}
+
+static bool write_all_eintr(int fd, const void *buf, size_t n) {
+    const char *p = (const char *)buf;
+    size_t left = n;
+    while (left > 0) {
+        ssize_t k = write(fd, p, left);
+        if (k < 0) { if (errno == EINTR) continue; return false; }
+        if (k == 0) return false;
+        p += k; left -= (size_t)k;
+    }
+    return true;
+}
+
+static bool read_all_eintr(int fd, void *buf, size_t n) {
+    char *p = (char *)buf;
+    size_t got = 0;
+    while (got < n) {
+        ssize_t k = read(fd, p + got, n - got);
+        if (k < 0) { if (errno == EINTR) continue; return false; }
+        if (k == 0) return false;
+        got += (size_t)k;
+    }
+    return true;
+}
+
+static int compute_maxfd(void) {
+    long maxfd = sysconf(_SC_OPEN_MAX);
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur > 0 && rl.rlim_cur < (rlim_t)65536)
+        maxfd = (long)rl.rlim_cur;
+    if (maxfd < 1024) maxfd = 1024;
+    if (maxfd > 65536) maxfd = 65536;
+    return (int)maxfd;
+}
+
+/* Close all descriptors >= 3 except keep_fd (-1 to close all). Async-signal-safe. */
+static void close_fds_except(int keep_fd, int maxfd) {
+    for (int fd = 3; fd < maxfd; fd++) if (fd != keep_fd) close(fd);
+}
+
+static bool valid_session_id(const char *id) {
+    if (!id || !*id || strlen(id) >= 64) return false;
+    if (id[0] == '-' || id[0] == '.') return false;
+    for (const unsigned char *p = (const unsigned char *)id; *p; p++) {
+        if (*p == '/' || *p == '\\' || *p <= 0x20 || *p == 0x7f) return false;
+        if (p[0] == '.' && p[1] == '.') return false;
+    }
+    return true;
+}
+
+static bool ui_is_nc(const char *s) { return s && !strcmp(s, "notcurses"); }
 
 /* The commands, each with the line the suggestions under the input field show for it. */
 static const struct { const char *name, *desc; } SLASH_CMDS[] = {
@@ -279,8 +403,7 @@ static int elide_tool_results(cJSON *msgs, int upto, int *first) {
         const char *txt = c->valuestring; size_t len = strlen(txt);
         if (len < ELIDE_MIN || !strncmp(txt, ELIDE_MARK, sizeof ELIDE_MARK - 1)) continue;
         cJSON *tn = cJSON_GetObjectItemCaseSensitive(m, "tool_name");
-        size_t keep = ELIDE_KEEP; if (keep > len) keep = len;
-        while (keep > 0 && ((unsigned char)txt[keep] & 0xC0) == 0x80) keep--;   /* UTF-8 boundary */
+        size_t keep = utf8_cut(txt, len, ELIDE_KEEP);   /* UTF-8 boundary */
         sbuf b; sb_init(&b);
         sb_printf(&b, "%s; %s returned %zu bytes, call it again if you need the details]\n", ELIDE_MARK, cJSON_IsString(tn) ? tn->valuestring : "the tool", len);
         sb_append(&b, txt, keep); if (keep < len) sb_puts(&b, "…");
@@ -328,8 +451,10 @@ static void apply_pending(void) {
         if (g_pending_guidance >= 0) { g_cfg.advisor_guidance = g_pending_guidance; g_pending_guidance = -1; }
         config_save();
     }
-    for (int i = 0; i < g_pending_n; i++) { handle_slash(g_pending_lines[i]); free(g_pending_lines[i]); }
-    g_pending_n = 0;
+    char **lines = g_pending_lines; int n = g_pending_n;
+    g_pending_lines = NULL; g_pending_n = 0;
+    for (int i = 0; i < n; i++) { handle_slash(lines[i]); free(lines[i]); }
+    free(lines);
 }
 
 /* a user request starts: remember where it begins in the conversation (for /rewind, memory) */
@@ -516,8 +641,8 @@ static cJSON *memory_messages(int first, int total, const char *base) {
             if (len > keep) sb_puts(&b, "\n[…truncated]");
         }
         if (cJSON_IsArray(tc)) {
-            char *t = cJSON_PrintUnformatted(tc); size_t tl = strlen(t);
-            sb_printf(&b, "%s[tool calls] %.*s", b.len ? "\n" : "", (int)utf8_cut(t, tl, 600), t); free(t);
+            char *t = cJSON_PrintUnformatted(tc);
+            if (t) { size_t tl = strlen(t); sb_printf(&b, "%s[tool calls] %.*s", b.len ? "\n" : "", (int)utf8_cut(t, tl, 600), t); free(t); }
         }
         if (!b.len) sb_puts(&b, "(empty)");
         cJSON_AddStringToObject(n, "content", b.data); sb_free(&b);
@@ -561,7 +686,7 @@ static cJSON *memory_call(cJSON *msgs, chat_stats *st, bool *aborted) {
                     free(body); body = plain; dropped = true; calls--;
                 } else {
                     int wait = flex_retry_status(res.status) ? retry_delay_s(calls) : 0;
-                    if (wait <= 0) break;
+                    if (wait <= 0 || !g_in_mem_worker) break;
                     sleep((unsigned)wait);
                 }
                 sb_free(&out); sb_init(&out);
@@ -639,13 +764,80 @@ static void memory_here(int first) {
 
 /* The workers started and not yet collected: the pid, the read end of its result pipe, and the model it was called on. */
 #define MEM_KIDS 8
+#define MEM_WIRE_MAGIC 0x434d454du
+#define MEM_WIRE_VER   1u
+typedef struct {
+    uint32_t magic, version, size;
+    uint32_t flags;          /* bit 0: called, bit 1: written */
+    int64_t  prompt_tokens, cache_read, cache_write, eval_tokens, think_chunks;
+    double   eval_seconds, prompt_seconds, think_seconds, total_seconds, load_seconds;
+    char     done_reason[16];
+} mem_result_wire;
 typedef struct { pid_t pid; int rfd; char model[160]; } mem_kid;
 static mem_kid g_kids[MEM_KIDS];
 static int g_nkids = 0;
 
+static void mem_result_to_wire(const mem_result *r, mem_result_wire *w) {
+    memset(w, 0, sizeof *w);
+    w->magic = MEM_WIRE_MAGIC;
+    w->version = MEM_WIRE_VER;
+    w->size = (uint32_t)sizeof *w;
+    w->flags = (r->called ? 1u : 0u) | (r->written ? 2u : 0u);
+    w->prompt_tokens = r->st.prompt_tokens;
+    w->cache_read = r->st.cache_read;
+    w->cache_write = r->st.cache_write;
+    w->eval_tokens = r->st.eval_tokens;
+    w->think_chunks = r->st.think_chunks;
+    w->eval_seconds = r->st.eval_seconds;
+    w->prompt_seconds = r->st.prompt_seconds;
+    w->think_seconds = r->st.think_seconds;
+    w->total_seconds = r->st.total_seconds;
+    w->load_seconds = r->st.load_seconds;
+    memcpy(w->done_reason, r->st.done_reason, sizeof w->done_reason);
+    w->done_reason[sizeof w->done_reason - 1] = 0;
+}
+
+static bool mem_result_from_wire(const mem_result_wire *w, mem_result *r) {
+    if (w->magic != MEM_WIRE_MAGIC || w->version != MEM_WIRE_VER || w->size != (uint32_t)sizeof *w) return false;
+    memset(r, 0, sizeof *r);
+    r->called = (w->flags & 1u) != 0;
+    r->written = (w->flags & 2u) != 0;
+    r->st.prompt_tokens = (int)w->prompt_tokens;
+    r->st.cache_read = (int)w->cache_read;
+    r->st.cache_write = (int)w->cache_write;
+    r->st.eval_tokens = (int)w->eval_tokens;
+    r->st.think_chunks = (int)w->think_chunks;
+    r->st.eval_seconds = w->eval_seconds;
+    r->st.prompt_seconds = w->prompt_seconds;
+    r->st.think_seconds = w->think_seconds;
+    r->st.total_seconds = w->total_seconds;
+    r->st.load_seconds = w->load_seconds;
+    memcpy(r->st.done_reason, w->done_reason, sizeof r->st.done_reason);
+    r->st.done_reason[sizeof r->st.done_reason - 1] = 0;
+    return true;
+}
+
+static void memory_jobs_prune(const char *dir) {
+    DIR *d = opendir(dir); if (!d) return;
+    struct dirent *e;
+    time_t now = time(NULL);
+    while ((e = readdir(d))) {
+        size_t l = strlen(e->d_name);
+        if (l < 6 || (strcmp(e->d_name + l - 5, ".json") && strcmp(e->d_name + l - 4, ".tmp"))) continue;
+        int tf = openat(dirfd(d), e->d_name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (tf >= 0) {
+            struct stat ts;
+            bool old = fstat(tf, &ts) == 0 && S_ISREG(ts.st_mode) && now - ts.st_mtime > 86400;
+            close(tf);
+            if (old) unlinkat(dirfd(d), e->d_name, 0);
+        }
+    }
+    closedir(d);
+}
+
 /* Hands the update to a worker and returns at once. False when none could be started (the caller then runs it here). */
 static bool memory_spawn(int first) {
-    if (g_nkids == MEM_KIDS) return false;
+    if (g_nkids == MEM_KIDS || !g_cfg.model || !g_cfg.host) return false;
     int total = cJSON_GetArraySize(g_messages);
     if (first < 0 || first >= total) first = 0;
     /* the snapshot: what the worker needs of this process — the directory (the memory file is relative to it), the
@@ -659,54 +851,96 @@ static bool memory_spawn(int first) {
     char *text = cJSON_PrintUnformatted(snap);
     cJSON_Delete(snap);
     char dir[1100]; snprintf(dir, sizeof dir, "%s/memory-jobs", config_dir());
+    if (mkdir_p(dir) != 0) { free(text); return false; }
+    chmod(dir, 0700);
+    memory_jobs_prune(dir);
     static int seq = 0;
     char snap_path[1200]; snprintf(snap_path, sizeof snap_path, "%s/%ld-%d.json", dir, (long)getpid(), ++seq);
-    if (!text || mkdir_p(dir) != 0 || write_whole_file_atomic(snap_path, text, strlen(text)) != 0) { free(text); return false; }
+    if (!text || write_whole_file_atomic(snap_path, text, strlen(text)) != 0) { free(text); return false; }
     free(text);
     int fds[2];
     if (pipe(fds) != 0) { unlink(snap_path); return false; }
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
     fcntl(fds[1], F_SETFD, FD_CLOEXEC);   /* the child clears it again, just before its exec */
     /* everything the child execs with is made here: after fork only async-signal-safe calls */
     const char *self = self_exe_path();
-    char fdarg[16]; snprintf(fdarg, sizeof fdarg, "%d", fds[1]);
+    int maxfd = compute_maxfd();
+    int wfd = fds[1];
+    if (wfd <= 2) {   /* keep pipe write end out of 0..2 so dup2(/dev/null) cannot clobber it */
+        int nfd = fcntl(wfd, F_DUPFD_CLOEXEC, 3);
+        if (nfd < 0) { close(fds[0]); close(fds[1]); unlink(snap_path); return false; }
+        close(wfd);
+        wfd = nfd;
+    }
+    char fdarg[16]; snprintf(fdarg, sizeof fdarg, "%d", wfd);
     char *av[] = { (char *)self, "--memory-worker", snap_path, fdarg, NULL };
     pid_t pid = fork();
-    if (pid < 0) { close(fds[0]); close(fds[1]); unlink(snap_path); return false; }
+    if (pid < 0) { close(fds[0]); close(wfd); unlink(snap_path); return false; }
     if (pid == 0) {
         setsid();   /* its own session: no terminal signal reaches it, and it outlives this process */
         int dn = open("/dev/null", O_RDWR);
-        if (dn >= 0) { dup2(dn, STDIN_FILENO); dup2(dn, STDOUT_FILENO); dup2(dn, STDERR_FILENO); }
-        long maxfd = sysconf(_SC_OPEN_MAX);
-        if (maxfd < 0 || maxfd > 4096) maxfd = 4096;
-        for (int fd = 3; fd < maxfd; fd++) if (fd != fds[1]) close(fd);   /* the terminal, the tools' pipes, the servers' */
-        fcntl(fds[1], F_SETFD, 0);
+        if (dn < 0) _exit(127);
+        dup2(dn, STDIN_FILENO); dup2(dn, STDOUT_FILENO); dup2(dn, STDERR_FILENO);
+        if (dn > 2) close(dn);
+        close_fds_except(wfd, maxfd);   /* the terminal, the tools' pipes, the servers' */
+        fcntl(wfd, F_SETFD, 0);
         execv(self, av);
+        if (!strchr(self, '/')) execvp(self, av);
         execv("/proc/self/exe", av);   /* the file was replaced (the link reads "... (deleted)"): the image still runs */
         _exit(127);
     }
-    close(fds[1]);
-    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    close(wfd);
     mem_kid *k = &g_kids[g_nkids++];
     k->pid = pid; k->rfd = fds[0];
     snprintf(k->model, sizeof k->model, "%s", g_cfg.model);
     return true;
 }
 
+static bool parse_worker_fd(const char *s, int *out) {
+    if (!s || !*s) return false;
+    for (const char *p = s; *p; p++) if (*p < '0' || *p > '9') return false;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (errno != 0 || !end || *end != '\0' || v <= 2 || v > INT_MAX) return false;
+    if (fcntl((int)v, F_GETFD) == -1) return false;
+    *out = (int)v;
+    return true;
+}
+
+static bool path_under_dir(const char *path, const char *dir) {
+    char rp[PATH_MAX], rd[PATH_MAX];
+    if (!realpath(path, rp) || !realpath(dir, rd)) return false;
+    size_t dl = strlen(rd);
+    return !strncmp(rp, rd, dl) && rp[dl] == '/';
+}
+
 /* `corbienest --memory-worker SNAPSHOT FD`: the update memory_spawn() asked for, run with no terminal (the worker is
  * a process of its own: it loads the config like any start, reads the snapshot and writes its result to FD). */
-static int memory_worker(const char *snap_path, int fd) {
+static int memory_worker(const char *snap_path, const char *fd_arg) {
+    int fd = -1;
+    if (!parse_worker_fd(fd_arg, &fd)) _exit(1);
+    char jobs_dir[1100]; snprintf(jobs_dir, sizeof jobs_dir, "%s/memory-jobs", config_dir());
+    if (!path_under_dir(snap_path, jobs_dir)) _exit(1);
     size_t n; char *text = read_whole_file(snap_path, &n, 512u * 1024u * 1024u);
-    unlink(snap_path);
     cJSON *snap = text ? cJSON_Parse(text) : NULL;
     free(text);
     const cJSON *cwd = snap ? cJSON_GetObjectItemCaseSensitive(snap, "cwd") : NULL;
     const cJSON *model = snap ? cJSON_GetObjectItemCaseSensitive(snap, "model") : NULL;
     const cJSON *host = snap ? cJSON_GetObjectItemCaseSensitive(snap, "host") : NULL;
-    if (!cwd || !cJSON_IsString(cwd) || !model || !cJSON_IsString(model) || !host || !cJSON_IsString(host) || chdir(cwd->valuestring) != 0) _exit(1);
+    const cJSON *msgs = snap ? cJSON_GetObjectItemCaseSensitive(snap, "messages") : NULL;
+    if (!cwd || !cJSON_IsString(cwd) || !model || !cJSON_IsString(model) || !host || !cJSON_IsString(host) || !cJSON_IsArray(msgs)) {
+        cJSON_Delete(snap);
+        _exit(1);
+    }
+    unlink(snap_path);   /* remove only after confirming it is a valid snapshot under memory-jobs/ */
+    if (!g_cfg.memory) { cJSON_Delete(snap); close(fd); _exit(0); }
+    if (chdir(cwd->valuestring) != 0) { cJSON_Delete(snap); _exit(1); }
     snprintf(g_cwd, sizeof g_cwd, "%s", cwd->valuestring);
     free(g_cfg.model); g_cfg.model = xstrdup(model->valuestring);
     free(g_cfg.host); g_cfg.host = xstrdup(host->valuestring);
     g_cfg.interactive = false;
+    g_in_mem_worker = true;
     g_messages = cJSON_DetachItemFromObject(snap, "messages");
     cJSON_Delete(snap);
     if (!g_messages || !cJSON_IsArray(g_messages)) { g_messages = cJSON_CreateArray(); _exit(1); }
@@ -715,8 +949,9 @@ static int memory_worker(const char *snap_path, int fd) {
     mem_result r;
     memory_work(0, &r);
     if (lock >= 0) close(lock);
-    const char *p = (const char *)&r; size_t left = sizeof r;
-    while (left > 0) { ssize_t k = write(fd, p, left); if (k <= 0) break; p += k; left -= (size_t)k; }
+    mem_result_wire wire;
+    mem_result_to_wire(&r, &wire);
+    write_all_eintr(fd, &wire, sizeof wire);
     close(fd);
     _exit(0);
 }
@@ -735,13 +970,13 @@ static void memory_reap(void) {
     for (int i = 0; i < g_nkids; ) {
         int st;
         if (waitpid(g_kids[i].pid, &st, WNOHANG) != g_kids[i].pid) { i++; continue; }
-        mem_result r; memset(&r, 0, sizeof r);
-        char *p = (char *)&r; size_t got = 0;
-        while (got < sizeof r) { ssize_t k = read(g_kids[i].rfd, p + got, sizeof r - got); if (k <= 0) break; got += (size_t)k; }
+        mem_result_wire wire; memset(&wire, 0, sizeof wire);
+        bool ok = read_all_eintr(g_kids[i].rfd, &wire, sizeof wire);
         close(g_kids[i].rfd);
         mem_kid gone = g_kids[i];
         g_kids[i] = g_kids[--g_nkids];
-        if (got != sizeof r) continue;   /* it died before it reported */
+        mem_result r;
+        if (!ok || !mem_result_from_wire(&wire, &r)) continue;   /* it died before it reported, or binary version mismatch */
         if (r.called) { account_as(gone.model, &r.st); if (g_cfg.interactive) term_status_refresh(); }
         if (r.written) { load_memory(); if (g_cfg.interactive) printf(C_DIM "✎ memory updated (%s) · %.1fs" C_RESET "\n", MEMORY_PATH, r.st.total_seconds); }
     }
@@ -892,7 +1127,11 @@ static const char *sessions_dir(void) {
     return d;
 }
 
-static void session_path(const char *id, char *out, size_t n) { snprintf(out, n, "%s/%s.json", sessions_dir(), id); }
+static bool session_path(const char *id, char *out, size_t n) {
+    if (!valid_session_id(id)) { if (n) out[0] = 0; return false; }
+    int k = snprintf(out, n, "%s/%s.json", sessions_dir(), id);
+    return k > 0 && (size_t)k < n;
+}
 
 /* first line of the first user message, for menus */
 static char *session_title_of(cJSON *messages) {
@@ -901,8 +1140,8 @@ static char *session_title_of(cJSON *messages) {
         cJSON *r = cJSON_GetObjectItemCaseSensitive(m, "role"), *c = cJSON_GetObjectItemCaseSensitive(m, "content");
         if (cJSON_IsString(r) && !strcmp(r->valuestring, "user") && cJSON_IsString(c) && c->valuestring[0]) {
             const char *t = c->valuestring; while (*t == ' ' || *t == '\n') t++;
-            size_t n = strcspn(t, "\n"); if (n > 70) n = 70;
-            while (n > 0 && ((unsigned char)t[n] & 0xC0) == 0x80) n--;
+            size_t n = strcspn(t, "\n");
+            n = utf8_cut(t, n, 70);
             char *out = xmalloc(n + 4); memcpy(out, t, n); out[n] = 0;
             if (t[n]) strcat(out, "…");
             return out;
@@ -1033,8 +1272,9 @@ static void session_save(void) {
     cJSON_AddItemReferenceToObject(o, "messages", g_messages);
     char *txt = cJSON_PrintUnformatted(o);
     cJSON_Delete(o);
-    char path[1400]; session_path(g_session_id, path, sizeof path);
-    write_whole_file_atomic(path, txt, strlen(txt));
+    char path[1400];
+    if (!session_path(g_session_id, path, sizeof path)) { free(txt); return; }
+    if (txt) write_whole_file_atomic(path, txt, strlen(txt));
     free(txt);
     sessions_prune();
 }
@@ -1140,9 +1380,26 @@ static void replay_conversation(void) {
     if (n > from || g_notices_n) printf(C_DIM "  — end of the earlier conversation —" C_RESET "\n");
 }
 
+static void typed_trim_to_messages(int nmsg) {
+    if (!g_typed_known || !g_messages) return;
+    int tp = 0;
+    for (int i = 0; i < nmsg; i++) {
+        cJSON *m = cJSON_GetArrayItem(g_messages, i);
+        if (strcmp(jstr_or(m, "role", ""), "user")) continue;
+        const char *text = jstr_or(m, "content", NULL);
+        if (!text) continue;
+        int k = tp;
+        while (k < g_typed_n && strcmp(g_typed[k].msg, text)) k++;
+        if (k < g_typed_n) tp = k + 1;
+    }
+    for (int i = tp; i < g_typed_n; i++) { free(g_typed[i].raw); free(g_typed[i].msg); }
+    g_typed_n = tp;
+}
+
 /* Load a session into g_messages; returns false if not found / unreadable. */
 static bool session_load(const char *id) {
-    char path[1400]; session_path(id, path, sizeof path);
+    char path[1400];
+    if (!session_path(id, path, sizeof path)) return false;
     size_t sz; char *txt = read_whole_file(path, &sz, 64 * 1024 * 1024);
     if (!txt) return false;
     cJSON *o = cJSON_Parse(txt); free(txt);
@@ -1150,6 +1407,8 @@ static bool session_load(const char *id) {
     cJSON *msgs = cJSON_DetachItemFromObjectCaseSensitive(o, "messages");
     if (!cJSON_IsArray(msgs)) { if (msgs) cJSON_Delete(msgs); cJSON_Delete(o); return false; }
     memory_flush();
+    g_mem_first = -1; g_mem_pending = 0; g_mem_due = 0;
+    g_sug_seen = -1; g_compact_tried_at = -1;
     cJSON_Delete(g_messages); g_messages = msgs; g_prev_request_first = -1;
     typed_clear();
     free(g_think_fp); g_think_fp = NULL;
@@ -1249,7 +1508,7 @@ static double usage_cost_total(bool *priced) {
 static void usage_price(const char *v) {
     char model[200], word[32]; double pi, po;
     while (*v == ' ') v++;
-    if (sscanf(v, "%199s %lf %lf", model, &pi, &po) == 3 && pi >= 0 && po >= 0) {
+    if (sscanf(v, "%199s %lf %lf", model, &pi, &po) == 3 && isfinite(pi) && isfinite(po) && pi >= 0 && po >= 0) {
         price_set(model, pi, po); config_save();
         printf(C_GREEN "✓ %s: $%g in · $%g out per million tokens" C_RESET "\n", model, pi, po);
     } else if (sscanf(v, "%199s %31s", model, word) == 2 && !strcmp(word, "default")) {
@@ -1273,7 +1532,11 @@ static void usage_limits_line(const char *model, sbuf *o) {
     fmt_tokens(rl.out_rem, c, sizeof c); fmt_tokens(rl.out_lim, d, sizeof d);
     sb_printf(o, "      " C_DIM "limits at its last reply: input %s of %s · output %s of %s · requests %lld of %lld a minute",
               a, b, c, d, rl.req_rem, rl.req_lim);
-    if (strlen(rl.reset) >= 16) sb_printf(o, " · input back in full at %.5sZ UTC", rl.reset + 11);   /* HH:MM from RFC 3339 */
+    if (strlen(rl.reset) >= 16) {
+        char hhmm[6]; memcpy(hhmm, rl.reset + 11, 5); hhmm[5] = 0;
+        bool ok = isdigit((unsigned char)hhmm[0]) && isdigit((unsigned char)hhmm[1]) && hhmm[2] == ':' && isdigit((unsigned char)hhmm[3]) && isdigit((unsigned char)hhmm[4]);
+        if (ok) sb_printf(o, " · input back in full at %sZ UTC", hhmm);   /* HH:MM from RFC 3339 */
+    }
     sb_puts(o, C_RESET "\n");
 }
 
@@ -1356,21 +1619,64 @@ static void cmd_cost(void) {
 
 /* ---------- /diff: what changed in the working tree (not sent to the model) ---------- */
 #define DIFF_MAX_LINES 400
-static void cmd_diff(const char *arg) {
-    if (system("git rev-parse --is-inside-work-tree >/dev/null 2>&1") != 0) { printf(C_DIM "not inside a git repository" C_RESET "\n"); return; }
-    sbuf cmd; sb_init(&cmd);
-    sb_printf(&cmd, "git --no-pager diff --stat %s 2>&1; echo; git --no-pager diff %s 2>&1", arg && *arg ? arg : "", arg && *arg ? arg : "");
-    if (!arg || !*arg) sb_puts(&cmd, "; git status --short --untracked-files=all 2>/dev/null | grep '^?\?' | sed 's/^?? /untracked: /'");
-    FILE *f = popen(cmd.data, "r");
-    sb_free(&cmd);
-    if (!f) { printf(C_RED "✗ cannot run git" C_RESET "\n"); return; }
-    char line[4096]; int n = 0, hidden = 0; bool any = false;
-    int w = term_width();
-    while (fgets(line, sizeof line, f)) {
-        size_t l = strlen(line); if (l && line[l-1] == '\n') line[--l] = 0;
-        if (!l && !any) continue;
-        any = true;
-        if (++n > DIFF_MAX_LINES) { hidden++; continue; }
+/* Run git with an explicit argv (no shell), capturing stdout+stderr into out (capped at cap bytes). */
+static int run_git_argv(char *const argv[], sbuf *out, size_t cap) {
+    int pfd[2];
+    if (pipe(pfd) != 0) return -1;
+    fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+    fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+    int maxfd = compute_maxfd();
+    int wfd = pfd[1];
+    if (wfd <= 2) {
+        int nfd = fcntl(wfd, F_DUPFD_CLOEXEC, 3);
+        if (nfd < 0) { close(pfd[0]); close(pfd[1]); return -1; }
+        close(wfd);
+        wfd = nfd;
+    }
+    pid_t pid = fork();
+    if (pid < 0) { close(pfd[0]); close(wfd); return -1; }
+    if (pid == 0) {
+        int dn = open("/dev/null", O_RDONLY);
+        if (dn >= 0) { dup2(dn, STDIN_FILENO); if (dn > 2) close(dn); }
+        dup2(wfd, STDOUT_FILENO);
+        dup2(wfd, STDERR_FILENO);
+        close_fds_except(-1, maxfd);
+        execvp("git", argv);
+        _exit(127);
+    }
+    close(wfd);
+    char buf[4096];
+    for (;;) {
+        ssize_t k = read(pfd[0], buf, sizeof buf);
+        if (k < 0) { if (errno == EINTR) continue; break; }
+        if (k == 0) break;
+        if (out && out->len < cap) {
+            size_t take = (size_t)k;
+            if (out->len + take > cap) take = cap - out->len;
+            sb_append(out, buf, take);
+        }
+    }
+    close(pfd[0]);
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0) if (errno != EINTR) return -1;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+static void print_diff_text(const char *text, int w, int *n, int *hidden, bool *any, const char *prefix) {
+    if (!text) return;
+    const char *p = text;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t l = nl ? (size_t)(nl - p) : strlen(p);
+        if (l && p[l - 1] == '\r') l--;
+        if (!l && !*any) { if (!nl) break; p = nl + 1; continue; }
+        if (prefix && strncmp(p, "?? ", 3) != 0) { if (!nl) break; p = nl + 1; continue; }
+        *any = true;
+        if (++(*n) > DIFF_MAX_LINES) { (*hidden)++; if (!nl) break; p = nl + 1; continue; }
+        sbuf clean; sb_init(&clean);
+        if (prefix) { sb_puts(&clean, prefix); sb_put_clean(&clean, p + 3, l - 3, false); }
+        else sb_put_clean(&clean, p, l, false);
+        const char *line = clean.data ? clean.data : "";
         const char *col = "";
         if (!strncmp(line, "+++", 3) || !strncmp(line, "---", 3)) col = C_BOLD;
         else if (line[0] == '+') col = C_GREEN;
@@ -1378,13 +1684,58 @@ static void cmd_diff(const char *arg) {
         else if (!strncmp(line, "@@", 2)) col = C_CYAN;
         else if (!strncmp(line, "diff --git", 10)) col = C_BOLD C_YELLOW;
         else if (!strncmp(line, "untracked:", 10)) col = C_MAGENTA;
-        /* truncate to the terminal width on a UTF-8 boundary */
-        int vis = 0; size_t i = 0; while (line[i] && vis < w - 1) { i++; while (((unsigned char)line[i] & 0xC0) == 0x80) i++; vis++; }
+        int vis = 0; size_t i = 0;
+        while (line[i] && vis < w - 1) { i++; while (((unsigned char)line[i] & 0xC0) == 0x80) i++; vis++; }
         printf("%s%.*s%s" C_RESET "\n", col, (int)i, line, line[i] ? "…" : "");
+        sb_free(&clean);
+        if (!nl) break;
+        p = nl + 1;
     }
-    pclose(f);
+}
+
+static void cmd_diff(const char *arg) {
+    char *chk[] = { "git", "rev-parse", "--is-inside-work-tree", NULL };
+    if (run_git_argv(chk, NULL, 0) != 0) { printf(C_DIM "not inside a git repository" C_RESET "\n"); return; }
+    char *extra[32]; int ne = 0;
+    char *copy = arg && *arg ? xstrdup(arg) : NULL;
+    if (copy) {
+        for (char *s = copy; *s; ) {
+            while (*s == ' ' || *s == '\t') s++;
+            if (!*s) break;
+            if (ne >= 32) { printf(C_RED "✗ too many arguments for /diff" C_RESET "\n"); free(copy); return; }
+            extra[ne++] = s;
+            while (*s && *s != ' ' && *s != '\t') s++;
+            if (*s) *s++ = 0;
+        }
+    }
+    char *av[40]; int k;
+    sbuf stat_out, diff_out, unt_out;
+    sb_init(&stat_out); sb_init(&diff_out); sb_init(&unt_out);
+    k = 0; av[k++] = "git"; av[k++] = "--no-pager"; av[k++] = "diff"; av[k++] = "--stat";
+    for (int i = 0; i < ne; i++) av[k++] = extra[i];
+    av[k] = NULL;
+    run_git_argv(av, &stat_out, 512 * 1024);
+    k = 0; av[k++] = "git"; av[k++] = "--no-pager"; av[k++] = "diff";
+    for (int i = 0; i < ne; i++) av[k++] = extra[i];
+    av[k] = NULL;
+    run_git_argv(av, &diff_out, 2 * 1024 * 1024);
+    if (!ne) {
+        char *sav[] = { "git", "status", "--short", "--untracked-files=all", NULL };
+        run_git_argv(sav, &unt_out, 512 * 1024);
+    }
+    int n = 0, hidden = 0, w = term_width(); bool any = false;
+    print_diff_text(stat_out.data, w, &n, &hidden, &any, NULL);
+    if (stat_out.len && diff_out.len && n < DIFF_MAX_LINES) { printf("\n"); n++; }
+    print_diff_text(diff_out.data, w, &n, &hidden, &any, NULL);
+    if (!ne) print_diff_text(unt_out.data, w, &n, &hidden, &any, "untracked: ");
     if (!any) printf(C_DIM "no changes%s" C_RESET "\n", arg && *arg ? "" : " (working tree clean)");
-    if (hidden) printf(C_DIM "… %d more lines (run !git diff %s for everything)" C_RESET "\n", hidden, arg && *arg ? arg : "");
+    if (hidden) {
+        sbuf clean_arg; sb_init(&clean_arg);
+        if (arg && *arg) sb_put_clean(&clean_arg, arg, strlen(arg), false);
+        printf(C_DIM "… %d more lines (run !git diff %s for everything)" C_RESET "\n", hidden, clean_arg.data ? clean_arg.data : "");
+        sb_free(&clean_arg);
+    }
+    sb_free(&stat_out); sb_free(&diff_out); sb_free(&unt_out); free(copy);
 }
 
 /* The loop guard's note to the model (see run_turn): a user message the app wrote, so /rewind does not offer it as a request. */
@@ -1417,7 +1768,7 @@ static int cmd_rewind(void) {
     for (int i = 0; i < n; i++) {
         cJSON *c = cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(g_messages, idx[i]), "content");
         const char *t = cJSON_IsString(c) ? c->valuestring : ""; while (*t == ' ' || *t == '\n') t++;
-        size_t l = strcspn(t, "\n"); if (l > 60) { l = 60; while (l && ((unsigned char)t[l] & 0xC0) == 0x80) l--; }
+        size_t l = utf8_cut(t, strcspn(t, "\n"), 60);
         sbuf a; sb_init(&a); sb_printf(&a, "%d. %.*s%s", first + i + 1, (int)l, t, t[l] ? "…" : ""); bufs[2*i] = sb_detach(&a); items[i] = bufs[2*i];
         sbuf names; sb_init(&names); sb_append(&names, "", 0);
         int nf = tools_checkpoint_files(idx[i], &names);
@@ -1426,7 +1777,6 @@ static int cmd_rewind(void) {
         bufs[2*i+1] = sb_detach(&b); descs[i] = bufs[2*i+1]; sb_free(&names);
     }
     int r = term_select("Rewind to before which request?", items, descs, n, n - 1);
-    int rc = 0;
     if (r >= 0) {
         int at = idx[r];
         int nf = tools_checkpoint_files(at, NULL);
@@ -1443,13 +1793,18 @@ static int cmd_rewind(void) {
                 cJSON *c = cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(g_messages, at), "content");
                 char *text = cJSON_IsString(c) ? xstrdup(c->valuestring) : NULL;
                 while (cJSON_GetArraySize(g_messages) > at) cJSON_DeleteItemFromArray(g_messages, cJSON_GetArraySize(g_messages) - 1);
+                typed_trim_to_messages(at);
                 notices_trim(at);
+                if (g_prev_request_first >= at) g_prev_request_first = -1;
+                if (g_mem_first >= at) { g_mem_first = -1; g_mem_pending = 0; g_mem_due = 0; }
+                g_sug_seen = -1;
+                g_compact_tried_at = -1;
                 g_session.last_prompt_tokens = 0;
                 if (text && !strchr(text, '<')) term_editor_prefill(text);   /* (skip prompts with attached files/skills) */
                 free(text);
                 session_save();
             }
-            printf(C_GREEN "↩ rewound to before request %d" C_RESET C_DIM " · %s%d file%s restored%s" C_RESET "\n", r + 1,
+            printf(C_GREEN "↩ rewound to before request %d" C_RESET C_DIM " · %s%d file%s restored%s" C_RESET "\n", first + r + 1,
                    (w == 0 || w == 1) ? "conversation truncated · " : "", restored, restored == 1 ? "" : "s",
                    (w == 0 || w == 1) ? " · the request is back in the editor" : "");
             term_status_refresh();
@@ -1457,7 +1812,7 @@ static int cmd_rewind(void) {
     } else printf(C_DIM "cancelled" C_RESET "\n");
     for (int i = 0; i < 2 * n; i++) free(bufs[i]);
     free(bufs); free(items); free(descs);
-    return rc;
+    return 0;
 }
 
 /* ---------- /permissions ---------- */
@@ -1661,21 +2016,21 @@ static void load_project_instructions(void) {
     }
 }
 
-static void load_repo_index(bool reopen, bool force) {
-    free(g_repo_map); g_repo_map = NULL;
+static void load_repo_index(bool reopen, bool force, bool ensure) {
     if (!g_cfg.index) {
         tools_index_set(NULL);
         repo_index_free(g_repo_index); g_repo_index = NULL;
         return;
     }
     /* Smart read_file outlines and symbol-annotated grep parse files on demand (<1 ms/file),
-     * so normal startup does zero upfront repo walking unless explicitly forced (/index rebuild). */
-    if (!force && !g_repo_index) return;
+     * so normal startup does zero upfront repo walking unless explicitly forced (/index rebuild)
+     * or required (e.g. /index embed, --embed). */
+    if (!force && !ensure && !g_repo_index) return;
     if (!g_repo_index || reopen) {
         tools_index_set(NULL);
         repo_index_free(g_repo_index);
         g_repo_index = repo_index_open(".");
-        if (g_repo_index && force) repo_index_refresh(g_repo_index, true);
+        if (g_repo_index && (force || ensure)) repo_index_refresh(g_repo_index, force);
     } else {
         repo_index_refresh(g_repo_index, force);
     }
@@ -1688,7 +2043,7 @@ static char *build_system_prompt(void) {
     sbuf b; sb_init(&b);
     struct utsname u; uname(&u);
     time_t now = time(NULL); char date[64]; strftime(date, sizeof date, "%Y-%m-%d", localtime(&now));
-    bool git = is_dir(".git");
+    bool git = in_git_repo();
     sb_puts(&b,
         "You are Corbie Nest (corbienest), an expert software engineering assistant running as a coding agent inside the user's terminal. "
         "You help with programming tasks: exploring and understanding codebases, writing new code, editing existing code, "
@@ -1955,15 +2310,19 @@ static void refresh_model_caps(bool quiet) {
     cJSON *m;
     if (!g_cfg.model) {   /* pick a default: first tool-capable model */
         cJSON_ArrayForEach(m, list) {
-            if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "tools"))) { g_cfg.model = xstrdup(cJSON_GetObjectItemCaseSensitive(m, "name")->valuestring); break; }
+            const char *mn = jstr_or(m, "name", NULL);
+            if (mn && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "tools"))) { g_cfg.model = xstrdup(mn); break; }
         }
-        if (!g_cfg.model && cJSON_GetArraySize(list) > 0)
-            g_cfg.model = xstrdup(cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(list, 0), "name")->valuestring);
+        if (!g_cfg.model && cJSON_GetArraySize(list) > 0) {
+            const char *mn = jstr_or(cJSON_GetArrayItem(list, 0), "name", NULL);
+            if (mn) g_cfg.model = xstrdup(mn);
+        }
     }
     if (!g_cfg.model) { cJSON_Delete(list); return; }
     bool tag_tools = false, tag_think = false;
     cJSON_ArrayForEach(m, list) {
-        const char *n = cJSON_GetObjectItemCaseSensitive(m, "name")->valuestring;
+        const char *n = jstr_or(m, "name", NULL);
+        if (!n) continue;
         char withtag[512]; snprintf(withtag, sizeof withtag, "%s:latest", g_cfg.model);
         if (!strcmp(n, g_cfg.model) || !strcmp(n, withtag)) {
             found = true;
@@ -2112,18 +2471,21 @@ static void cmd_ctx(const char *arg) {
 }
 
 /* ---------- output helpers ---------- */
-static void print_result_preview(const char *text, int max_lines) {
-    int lines = 0, total = 0;
+static int count_lines(const char *text) {
+    int total = 0;
     for (const char *p = text; *p; p++) if (*p == '\n') total++;
-    if (*text && text[strlen(text)-1] != '\n') total++;
+    if (*text && text[strlen(text) - 1] != '\n') total++;
+    return total;
+}
+static void print_result_preview(const char *text, int max_lines) {
+    int lines = 0, total = count_lines(text);
     const char *p = text;
     bool first = true;
     while (*p && lines < max_lines) {
         const char *e = strchr(p, '\n');
         size_t n = e ? (size_t)(e - p) : strlen(p);
         int w = term_width() - 6; if (w < 20) w = 20;   /* "  ⎿  " prefix + ellipsis */
-        size_t cut = n > (size_t)w ? (size_t)w : n;
-        while (cut > 0 && cut < n && ((unsigned char)p[cut] & 0xC0) == 0x80) cut--;   /* don't split UTF-8 */
+        size_t cut = utf8_cut(p, n, (size_t)w);   /* don't split UTF-8 */
         printf("  %s" C_DIM, first ? "⎿  " : "   ");
         for (size_t i = 0; i < cut; i++) { unsigned char c = (unsigned char)p[i]; if (c == '\t') fputs("    ", stdout); else if (c >= 32 && c != 127) fputc(c, stdout); }   /* no escapes, no carriage returns: they would move the model's cursor */
         printf("%s" C_RESET "\n", cut < n ? "…" : "");
@@ -2152,12 +2514,6 @@ static void fold_body(const char *text, int total) {
     }
     if (total > lines) printf("     " C_DIM "… +%d lines" C_RESET "\n", total - lines);
 }
-static int count_lines(const char *text) {
-    int total = 0;
-    for (const char *p = text; *p; p++) if (*p == '\n') total++;
-    if (*text && text[strlen(text) - 1] != '\n') total++;
-    return total;
-}
 /* columns a string takes on the screen: its escapes do not count */
 static int plain_width(const char *s) {
     int w = 0;
@@ -2178,18 +2534,27 @@ static void print_task_line(const char *p, size_t l) {
     static const char DONE[] = "  ☑ ", DOING[] = "  ◐ ", TODO[] = "  ☐ ";
     int done = 0, n = 0, used = 0;
     if (l > 7 && !strncmp(p, "Tasks (", 7) && sscanf(p, "Tasks (%d of %d done)%n", &done, &n, &used) == 2 && used > 0 && (size_t)used <= l) {
-        printf(C_BOLD "Tasks " C_RESET "(%s%d of %d done" C_RESET ")%.*s", n > 0 && done == n ? C_GREEN : C_BOLD, done, n, (int)(l - (size_t)used), p + used);
+        sbuf tail; sb_init(&tail);
+        sb_put_clean(&tail, p + used, l - (size_t)used, false);
+        printf(C_BOLD "Tasks " C_RESET "(%s%d of %d done" C_RESET ")%s", n > 0 && done == n ? C_GREEN : C_BOLD, done, n, tail.data ? tail.data : "");
+        sb_free(&tail);
         return;
     }
     struct { const char *mark; const char *mark_col, *text_col; } K[] = { { DONE, C_GREEN, C_DIM }, { DOING, C_ORANGE, C_BOLD }, { TODO, C_GRAY, "" } };
     for (int i = 0; i < 3; i++) {
         size_t ml = strlen(K[i].mark);
         if (l >= ml && !strncmp(p, K[i].mark, ml)) {
-            printf("  %s%.*s" C_RESET " %s%.*s", K[i].mark_col, (int)(ml - 3), p + 2, K[i].text_col, (int)(l - ml), p + ml);   /* (the caller ends the line with a reset) */
+            sbuf body; sb_init(&body);
+            sb_put_clean(&body, p + ml, l - ml, false);
+            printf("  %s%.*s" C_RESET " %s%s", K[i].mark_col, (int)(ml - 3), p + 2, K[i].text_col, body.data ? body.data : "");   /* (the caller ends the line with a reset) */
+            sb_free(&body);
             return;
         }
     }
-    printf("%.*s", (int)l, p);
+    sbuf raw; sb_init(&raw);
+    sb_put_clean(&raw, p, l, false);
+    if (raw.len) fputs(raw.data, stdout);
+    sb_free(&raw);
 }
 static void print_task_lines(const char *text) {
     const char *p = text ? text : "";
@@ -2213,8 +2578,7 @@ static void print_result_folded(const char *text, int preview_lines, const char 
     size_t n = strcspn(text, "\n");
     char count[48]; snprintf(count, sizeof count, TERM_FOLD_CLOSED " %d lines · ", total);
     int w = term_width() - plain_width(lead) - 1 - (int)strlen(count); if (w < 12) w = 12;   /* the ellipsis */
-    size_t cut = n > (size_t)w ? (size_t)w : n;
-    while (cut > 0 && cut < n && ((unsigned char)text[cut] & 0xC0) == 0x80) cut--;   /* don't split UTF-8 */
+    size_t cut = utf8_cut(text, n, (size_t)w);   /* don't split UTF-8 */
     sbuf head; sb_init(&head);
     sb_printf(&head, "%s" C_DIM "%s", lead, count);
     for (size_t i = 0; i < cut; i++) sb_putc(&head, (unsigned char)text[i] < 32 || text[i] == 127 ? ' ' : text[i]);
@@ -2266,6 +2630,8 @@ static void check_model_placement(bool verbose) {
 
 /* short one-line summary of a tool call's main argument */
 static void tool_arg_summary(const char *name, cJSON *args, char *out, size_t n) {
+    if (!n) return;
+    out[0] = 0;
     const char *keys[] = { !strcmp(name, "grep") ? "pattern" : "command", "url", "query", "name", "path", "pattern", "question", NULL };
     const char *v = NULL;
     for (int i = 0; keys[i] && !v; i++) {
@@ -2276,23 +2642,50 @@ static void tool_arg_summary(const char *name, cJSON *args, char *out, size_t n)
     int room = term_width() - (int)strlen(name) - 6; if (room < 20) room = 20;
     if ((size_t)room >= n) room = (int)n - 1;
     if (v) {
-        snprintf(out, n, "%.*s", room, v);
-        char *nl = strchr(out, '\n'); if (nl) *nl = 0;
-        if (nl && (int)strlen(out) < room && strlen(out) + 4 <= n) strcat(out, "…");   /* more lines follow: the header shows the first one only, within room */
         size_t vl = strcspn(v, "\n");
-        if (vl > (size_t)room) {   /* truncated: back off to a UTF-8 boundary and add an ellipsis */
-            size_t cut = (size_t)room - 1;
-            while (cut > 0 && ((unsigned char)out[cut] & 0xC0) == 0x80) cut--;
-            snprintf(out + cut, n - cut, "…");
+        bool multi = v[vl] != 0;
+        sbuf clean; sb_init(&clean);
+        sb_put_clean(&clean, v, vl, false);
+        const char *cv = clean.data ? clean.data : "";
+        size_t cl = clean.len;
+        bool trunc = cl > (size_t)room;
+        if (trunc || multi) {
+            size_t max_pre = (size_t)room;
+            if (max_pre + 4 > n) max_pre = n > 4 ? n - 4 : 0;   /* room for 3-byte "…" + NUL */
+            if (trunc && max_pre > 0) max_pre--;
+            size_t cut = utf8_cut(cv, cl, max_pre);
+            memcpy(out, cv, cut);
+            out[cut] = 0;
+            if (cut + 4 <= n) memcpy(out + cut, "…", 4);
+        } else {
+            size_t cut = utf8_cut(cv, cl, (size_t)room);
+            memcpy(out, cv, cut);
+            out[cut] = 0;
+        }
+        sb_free(&clean);
+    } else if (mcp_is_tool(name) && cJSON_IsObject(args) && args->child) {   /* a server's tool: its arguments, compact */
+        char *j = cJSON_PrintUnformatted(args);
+        if (j) {
+            sbuf clean; sb_init(&clean);
+            sb_put_clean(&clean, j, strlen(j), false);
+            size_t maxb = n > 1 ? n - 1 : 0;
+            if (maxb > 80) maxb = 80;
+            size_t cut = utf8_cut(clean.data ? clean.data : "", clean.len, maxb);
+            if (cut) memcpy(out, clean.data, cut);
+            out[cut] = 0;
+            sb_free(&clean);
+            free(j);
         }
     }
-    else if (mcp_is_tool(name) && cJSON_IsObject(args) && args->child) {   /* a server's tool: its arguments, compact */
-        char *j = cJSON_PrintUnformatted(args); snprintf(out, n, "%.80s", j ? j : ""); free(j);
-    }
-    else out[0] = 0;
     if (!strcmp(name, "grep") && v) {
         cJSON *p = cJSON_GetObjectItemCaseSensitive(args, "path");
-        if (cJSON_IsString(p)) { size_t l = strlen(out); snprintf(out + l, n - l, " in %s", p->valuestring); }
+        if (cJSON_IsString(p)) {
+            sbuf cp; sb_init(&cp);
+            sb_put_clean(&cp, p->valuestring, strlen(p->valuestring), false);
+            size_t l = strlen(out);
+            if (l < n - 1) snprintf(out + l, n - l, " in %s", cp.data ? cp.data : "");
+            sb_free(&cp);
+        }
     }
 }
 
@@ -2323,8 +2716,7 @@ static cJSON *tool_result_build(const char *name, const char *id, const char *re
     size_t len = strlen(res);
     size_t cap = g_cfg.num_ctx > 0 ? (size_t)(g_cfg.num_ctx * (TOOL_RESULT_PCT / 100.0) * g_bytes_per_token) : 0;
     if (!cap || len <= cap) { cJSON_AddStringToObject(tm, "content", res); return tm; }
-    size_t head = cap * 2 / 3, tail = cap - head;
-    while (head && ((unsigned char)res[head] & 0xC0) == 0x80) head--;            /* UTF-8 boundaries */
+    size_t head = utf8_cut(res, len, cap * 2 / 3), tail = cap - head;            /* UTF-8 boundaries */
     const char *t = res + len - tail;
     while (tail && ((unsigned char)*t & 0xC0) == 0x80) { t++; tail--; }
     sbuf b; sb_init(&b);
@@ -2353,6 +2745,12 @@ static const char *call_name(cJSON *call) {
     cJSON *fn = call ? cJSON_GetObjectItemCaseSensitive(call, "function") : NULL;
     cJSON *nm = fn ? cJSON_GetObjectItemCaseSensitive(fn, "name") : NULL;
     return cJSON_IsString(nm) ? nm->valuestring : "?";
+}
+static cJSON *call_args(cJSON *call, cJSON **parsed) {   /* the arguments object (parsed when the model sent a string) */
+    cJSON *fn = call ? cJSON_GetObjectItemCaseSensitive(call, "function") : NULL;
+    cJSON *args = fn ? cJSON_GetObjectItemCaseSensitive(fn, "arguments") : NULL;
+    *parsed = cJSON_IsString(args) ? cJSON_Parse(args->valuestring) : NULL;
+    return *parsed ? *parsed : args;
 }
 
 /* A reply's calls that the request stops before running: each still gets a result, so the
@@ -2506,8 +2904,7 @@ static void agent_say_result(subagent_rec *r, const char *res) {
     while (*p) {
         const char *nl = strchr(p, '\n'); size_t len = nl ? (size_t)(nl - p) : strlen(p);
         if (lines == AGENT_RESULT_LINES) { agent_say(r, "    …\n"); break; }
-        char line[204]; size_t cut = len < 200 ? len : 200;
-        while (cut && cut < len && ((unsigned char)p[cut] & 0xC0) == 0x80) cut--;   /* not in the middle of a character */
+        char line[204]; size_t cut = utf8_cut(p, len, 200);   /* not in the middle of a character */
         memcpy(line, p, cut); line[cut] = 0;
         agent_say(r, "    "); agent_say(r, line); agent_say(r, len > cut ? "…\n" : "\n");
         lines++;
@@ -2717,11 +3114,6 @@ typedef struct {
     char who[80];           /* "sub-agent DESC", in front of its questions */
 } sub_copy;
 
-static void copy_q(sbuf *b, const char *s) {   /* a string as one shell word */
-    sb_putc(b, '\'');
-    for (; *s; s++) { if (*s == '\'') sb_puts(b, "'\\''"); else sb_putc(b, *s); }
-    sb_putc(b, '\'');
-}
 /* the copy whose tool call runs now: tools.c tells it what write_file and edit_file wrote */
 static sub_copy *g_copy_cur = NULL;
 static void copy_wrote(const char *path) {
@@ -2768,7 +3160,7 @@ static void copies_sweep(const char *folder, const char *top) {
             }
             if (cd) closedir(cd);
             sbuf c, o; sb_init(&c); sb_init(&o); bool intr = false;
-            sb_puts(&c, "rm -rf "); copy_q(&c, p.data);
+            sb_puts(&c, "rm -rf "); sb_put_shq(&c, p.data);
             tools_shell_hold(true);
             tools_shell_in(NULL, c.data, 300, &o, &intr, "cleaning up", "worktree");
             tools_shell_hold(false);
@@ -2915,7 +3307,7 @@ static void copy_merge(sub_copies *cs, sub_copy *c, const char *held, sbuf *note
 static void copies_end(sub_copies *cs) {
     if (cs->base && !cs->kept) {
         sbuf c, o; sb_init(&c); sb_init(&o); bool intr = false;
-        sb_puts(&c, "rm -rf "); copy_q(&c, cs->base);
+        sb_puts(&c, "rm -rf "); sb_put_shq(&c, cs->base);
         tools_shell_hold(true);
         tools_shell_in(NULL, c.data, 120, &o, &intr, "cleaning up", "worktree");
         tools_shell_hold(false);
@@ -3044,12 +3436,9 @@ static bool tool_offered(cJSON *tools, const char *name) {
 static void subagent_calls(subagent_rec *rec, cJSON *msgs, cJSON *calls, cJSON *offered, bool quiet, sub_copy *copy) {
     cJSON *call;
     cJSON_ArrayForEach(call, calls) {
-        cJSON *fn = cJSON_GetObjectItemCaseSensitive(call, "function");
-        cJSON *nm = fn ? cJSON_GetObjectItemCaseSensitive(fn, "name") : NULL;
-        cJSON *args = fn ? cJSON_GetObjectItemCaseSensitive(fn, "arguments") : NULL;
-        const char *name = cJSON_IsString(nm) ? nm->valuestring : "?";
+        const char *name = call_name(call);
         cJSON *parsed = NULL;
-        if (cJSON_IsString(args)) { parsed = cJSON_Parse(args->valuestring); args = parsed; }
+        cJSON *args = call_args(call, &parsed);
         char summ[160]; tool_arg_summary(name, args, summ, sizeof summ);
         if (!quiet) printf("    " C_DIM "⎿ %s%s%s%s" C_RESET "\n", name, summ[0] ? "(" : "", summ, summ[0] ? ")" : "");
         agent_say(rec, "› "); agent_say(rec, name); agent_say(rec, summ[0] ? "(" : ""); agent_say(rec, summ); agent_say(rec, summ[0] ? ")\n" : "\n");
@@ -3132,6 +3521,16 @@ static void subagent_setup(const agent_t *ag, const char *prompt, const char *sk
     *tools_out = tools;
 }
 
+/* Shared context-hygiene check for sub-agents and orchestrate workers. */
+static void maybe_elide_worker(cJSON *msgs, size_t sp_bytes, int round_first) {
+    if (round_first > 0 && g_cfg.num_ctx > 0 &&
+        (double)(sp_bytes + tools_bytes() + conv_bytes(msgs)) / g_bytes_per_token > g_cfg.num_ctx * (ELIDE_PCT / 100.0)) {
+        int first = -1;
+        elide_tool_results(msgs, round_first, &first);
+        drop_edited_thinking(msgs, first);
+    }
+}
+
 static int run_subagent_as(const char *description, const char *prompt, const agent_t *ag, const char *model, const char *skills_text, int iso, sbuf *out) {   /* iso: 1 in a copy, 2 the same because its agent file says so */
     if (ag) printf("  " C_CYAN "⤷ sub-agent %s" C_RESET " " C_BOLD "%s" C_RESET "\n", ag->name, description);
     else printf("  " C_CYAN "⤷ sub-agent" C_RESET " " C_BOLD "%s" C_RESET "\n", description);
@@ -3169,12 +3568,7 @@ static int run_subagent_as(const char *description, const char *prompt, const ag
     for (int iter = 0; iter <= SUBAGENT_ITERS; iter++) {
         /* the sub-agent has its own conversation and up to SUBAGENT_ITERS rounds of results in
          * it: keep it inside the window the same way, on bytes (nothing here is measured) */
-        if (round_first > 0 && g_cfg.num_ctx > 0 &&
-            (double)(sp_bytes + tools_bytes() + conv_bytes(msgs)) / g_bytes_per_token > g_cfg.num_ctx * (ELIDE_PCT / 100.0)) {
-            int first = -1;
-            elide_tool_results(msgs, round_first, &first);
-            drop_edited_thinking(msgs, first);
-        }
+        maybe_elide_worker(msgs, sp_bytes, round_first);
         chat_stats st; bool aborted = false;
         if (rec) rec->rounds = tool_rounds + 1;
         agent_act(rec, "waiting for the model");
@@ -3253,12 +3647,6 @@ typedef struct {
 } sub_run;
 
 static bool same_model(const char *a, const char *b) { return (!a && !b) || (a && b && !strcmp(a, b)); }
-static cJSON *call_args(cJSON *call, cJSON **parsed) {   /* the arguments object (parsed when the model sent a string) */
-    cJSON *fn = cJSON_GetObjectItemCaseSensitive(call, "function");
-    cJSON *args = fn ? cJSON_GetObjectItemCaseSensitive(fn, "arguments") : NULL;
-    *parsed = cJSON_IsString(args) ? cJSON_Parse(args->valuestring) : NULL;
-    return *parsed ? *parsed : args;
-}
 static const char *arg_str(cJSON *args, const char *key) {
     cJSON *v = args ? cJSON_GetObjectItemCaseSensitive(args, key) : NULL;
     return cJSON_IsString(v) ? v->valuestring : NULL;
@@ -3301,14 +3689,35 @@ static bool tasks_batchable(cJSON *calls) {
     return true;
 }
 
+/* Shared async job starter for sub-agents and orchestrate workers (Ollama or hosted provider).
+ * Caller must set ollama_call fields before calling; this resets ollama_call. */
+static http_job *start_model_job(const char *model, cJSON *msgs, cJSON *tools, bool allow_gzip, bool *gz_out, char **plain_out, char *why, size_t why_n) {
+    if (why_n) why[0] = 0;
+    if (gz_out) *gz_out = false;
+    if (plain_out) { free(*plain_out); *plain_out = NULL; }
+    const provider_def *p = provider_find(model, NULL);
+    http_job *job = NULL;
+    char *body = NULL;
+    if (p) {
+        const char *hdrs[4]; sbuf keep; bool gz = false;
+        body = provider_turn_request(msgs, tools);
+        bool ok = body && provider_call_headers(model, hdrs, &keep, why, why_n);
+        if (ok && plain_out) *plain_out = xstrdup(body);
+        job = ok ? provider_turn_start(p, body, hdrs, allow_gzip, &gz) : NULL;
+        if (gz_out) *gz_out = gz;
+        if (ok) sb_free(&keep);
+    } else {
+        body = ollama_chat_request(msgs, tools);
+        job = body ? http_job_start(g_cfg.host, "/api/chat", body, NULL) : NULL;
+    }
+    ollama_call_reset();
+    free(body);
+    return job;
+}
+
 /* one sub-agent's next model call goes out on a thread; false (and its result says why) if it could not */
 static bool sub_run_start(sub_run *r) {
-    if (r->round_first > 0 && g_cfg.num_ctx > 0 &&
-        (double)(r->sp_bytes + tools_bytes() + conv_bytes(r->msgs)) / g_bytes_per_token > g_cfg.num_ctx * (ELIDE_PCT / 100.0)) {
-        int first = -1;
-        elide_tool_results(r->msgs, r->round_first, &first);
-        drop_edited_thinking(r->msgs, first);
-    }
+    maybe_elide_worker(r->msgs, r->sp_bytes, r->round_first);
     if (r->copy.dir && !r->copy.made && !copy_add(r->cs, &r->copy, &r->out)) {   /* a sub-agent that writes: its copy is made when it starts */
         r->rc = 1; r->state = SR_DONE;
         if (r->rec) { r->rec->state = AG_FAILED; agent_say(r->rec, r->out.data); }
@@ -3316,19 +3725,10 @@ static bool sub_run_start(sub_run *r) {
     }
     if (r->sm) { ollama_call.model = r->sm; ollama_call.info = &g_subagent_info; }
     ollama_call.followup = r->iter > 0;
-    char *body, why[512] = "";
-    if (r->prov) {   /* a hosted model: the headers are built here (the thread reads no environment), the body is not gzipped */
-        const char *hdrs[4]; sbuf keep; bool gz;
-        body = provider_turn_request(r->msgs, r->tools);   /* reads ollama_call (the model, its info, followup): set again on every round */
-        bool ok = body && provider_call_headers(r->sm ? r->sm : g_cfg.model, hdrs, &keep, why, sizeof why);
-        r->job = ok ? provider_turn_start(r->prov, body, hdrs, false, &gz) : NULL;
-        if (ok) sb_free(&keep);
-    } else {
-        body = ollama_chat_request(r->msgs, g_model_tools ? r->tools : NULL);
-        r->job = body ? http_job_start(g_cfg.host, "/api/chat", body, NULL) : NULL;
-    }
-    ollama_call_reset();
-    free(body);
+    char why[512] = "";
+    const char *model = r->sm ? r->sm : g_cfg.model;
+    cJSON *tools = r->prov ? r->tools : (g_model_tools ? r->tools : NULL);
+    r->job = start_model_job(model, r->msgs, tools, false, NULL, NULL, why, sizeof why);
     if (!r->job) {
         sb_printf(&r->out, "error: sub-agent model call could not be started%s%s", why[0] ? ": " : "", why);
         r->rc = 1; r->state = SR_DONE;
@@ -3499,7 +3899,7 @@ static bool tasks_batch(cJSON *calls, bool *failed) {
             r->rec->activity[0] = 0;
         }
         printf(C_GREEN "●" C_RESET " " C_BOLD "task" C_RESET C_DIM "(%s)" C_RESET "\n", r->desc);
-        if (r->rc != 0) printf("  ⎿  " C_RED "%s" C_RESET "\n", res);
+        if (r->rc != 0) { fputs("  ⎿  " C_RED, stdout); fputs_clean(res, stdout, true); fputs(C_RESET "\n", stdout); }
         else print_result_folded(res, 8, NULL);
         if (tool_result_failed("task", res, r->rc != 0)) *failed = true;
         g_session.tool_calls++;
@@ -3682,7 +4082,7 @@ static int consult(const char *question, const char *what, sbuf *advice, sbuf *w
     const advisor_guidance_def *g = advisor_guidance();
     struct utsname un; uname(&un);
     sbuf env; sb_init(&env);
-    sb_printf(&env, "Working directory: %s · %s %s · git repository: %s", g_cwd, un.sysname, un.machine, is_dir(".git") ? "yes" : "no");
+    sb_printf(&env, "Working directory: %s · %s %s · git repository: %s", g_cwd, un.sysname, un.machine, in_git_repo() ? "yes" : "no");
     sbuf sys; sb_init(&sys); advisor_system(&sys);
     /* after a compaction in mid-turn nothing points at the request any more: it is in message 0, under the summary */
     char *brief = advisor_brief(g_messages, g_prev_request_first >= 0 ? g_prev_request_first : 0, plan.budget > sys.len + 2048 ? plan.budget - sys.len : 2048,
@@ -3729,8 +4129,7 @@ static int consult(const char *question, const char *what, sbuf *advice, sbuf *w
         sbuf info; sb_init(&info);   /* the head: plain text, so it can be cut to the width */
         sb_printf(&info, "advice · %s tokens · %.0fs%s%s · %d lines", tk, st.total_seconds, cost, st.load_seconds >= 1 ? " (of which loading the model)" : "", count_lines(advice->data));
         int w = term_width() - 8; if (w < 20) w = 20;   /* "    ▸ " prefix */
-        size_t cut = info.len > (size_t)w ? (size_t)w : info.len;
-        while (cut > 0 && cut < info.len && ((unsigned char)info.data[cut] & 0xC0) == 0x80) cut--;   /* don't split UTF-8 */
+        size_t cut = utf8_cut(info.data, info.len, (size_t)w);   /* don't split UTF-8 */
         sbuf head; sb_init(&head);
         sb_printf(&head, "    %s " C_DIM "%.*s%s" C_RESET, TERM_FOLD_CLOSED, (int)cut, info.data, cut < info.len ? "…" : "");
         if (term_fold_begin(head.data)) { fold_body(advice->data, count_lines(advice->data)); term_fold_end(); }   /* a click shows the advice */
@@ -3803,8 +4202,8 @@ static void advisor_inject(cJSON *reply, const char *label, const char *result) 
     cJSON_AddStringToObject(fn, "name", "advisor");
     cJSON *a = cJSON_AddObjectToObject(fn, "arguments"); cJSON_AddStringToObject(a, "question", label);
     cJSON_AddItemToArray(calls, call);
-    /* a reply that already carries the blocks it must be sent back as needs this call in them
-     * too, or the result that follows has no tool_use to match */
+    /* Append tool_use in place: thinking blocks must remain verbatim on the active assistant turn,
+     * otherwise the Anthropic Messages API refuses the next call in thinking mode. */
     cJSON *pc = cJSON_GetObjectItemCaseSensitive(reply, "provider_content");
     if (cJSON_IsArray(pc)) {
         cJSON *b = cJSON_CreateObject(), *in = cJSON_CreateObject();
@@ -4075,10 +4474,12 @@ static void cmd_advisor(const char *arg) {
     int current = 0;
     for (int i = 0; i < n; i++) {
         cJSON *mo = cJSON_GetArrayItem(list, i);
-        names[i + 1] = cJSON_GetObjectItemCaseSensitive(mo, "name")->valuestring;
+        const char *nm = jstr_or(mo, "name", NULL);
+        if (!nm) { names[i + 1] = ""; own[i + 1] = NULL; descs[i + 1] = ""; continue; }
+        names[i + 1] = nm;
         bool cur = g_cfg.advisor && !strcmp(names[i + 1], g_cfg.advisor);
         sbuf d; sb_init(&d);
-        sb_printf(&d, "%-7s%s%s%s", cJSON_GetObjectItemCaseSensitive(mo, "size")->valuestring,
+        sb_printf(&d, "%-7s%s%s%s", jstr_or(mo, "size", ""),
                   cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(mo, "thinking")) ? " · thinking" : "",
                   g_cfg.model && !strcmp(names[i + 1], g_cfg.model) ? " · the model doing the work" : "", cur ? " · current" : "");
         own[i + 1] = sb_detach(&d); descs[i + 1] = own[i + 1];
@@ -4280,7 +4681,6 @@ static bool run_turn_body(void) {
         }
         cJSON_AddItemToArray(g_messages, reply);
         messages_note_thinking(g_messages, cJSON_GetArraySize(g_messages) - 1);   /* the prefix this reply's thinking was signed against */
-        stream_flush();
         cJSON *calls = cJSON_GetObjectItemCaseSensitive(reply, "tool_calls");
         if (aborted || !calls || cJSON_GetArraySize(calls) == 0) {
             /* Nothing to show and nothing to run would end the request in silence, and the user
@@ -4303,6 +4703,7 @@ static bool run_turn_body(void) {
                 printf(C_DIM "  nothing was added to the conversation; send another message to continue, or /model to try a different one" C_RESET "\n");
                 return false;
             }
+            stream_flush();
             if (aborted && calls && cJSON_GetArraySize(calls) > 0) answer_calls_unrun(calls, TOOL_NOT_RUN);
             print_stats(&st);
             /* guidance strong and up: the advisor looks at a request that changed a lot before it
@@ -4311,6 +4712,7 @@ static bool run_turn_body(void) {
             if (!aborted) { check_model_placement(false); maybe_auto_compact(false, NULL); }
             return aborted;
         }
+        stream_flush();
         iters++; total_rounds++;
         if (iters > g_cfg.max_iters) {
             /* The guard does not stop the work: the round runs, and the model is asked how it is going and whether anything
@@ -4335,7 +4737,7 @@ static bool run_turn_body(void) {
             bool stopped = tasks_batch(calls, &failed);
             g_fail_rounds = failed ? g_fail_rounds + 1 : 0;
             session_save();   /* every call of the round is answered: the conversation up to here can be resumed if the program dies */
-            if (advisor_step_in_due()) advisor_step_in(reply);
+            if (advisor_step_in_due()) { advisor_step_in(reply); session_save(); }
             printf("\n");
             if (stopped) return true;
             if (guard_note) { add_loop_note(total_rounds); guard_note = false; }
@@ -4343,12 +4745,9 @@ static bool run_turn_body(void) {
             continue;
         }
         cJSON_ArrayForEach(call, calls) {
-            cJSON *fn = cJSON_GetObjectItemCaseSensitive(call, "function");
-            cJSON *nm = fn ? cJSON_GetObjectItemCaseSensitive(fn, "name") : NULL;
-            cJSON *args = fn ? cJSON_GetObjectItemCaseSensitive(fn, "arguments") : NULL;
-            const char *name = cJSON_IsString(nm) ? nm->valuestring : "?";
+            const char *name = call_name(call);
             cJSON *parsed = NULL;
-            if (cJSON_IsString(args)) { parsed = cJSON_Parse(args->valuestring); args = parsed; }
+            cJSON *args = call_args(call, &parsed);
             char summ[160]; tool_arg_summary(name, args, summ, sizeof summ);
             /* a bash call is one line, grey: its header goes with its result (the fold's head), after the approval;
              * short of that the usual header comes first. The summary is kept to half the width, for the output's count. */
@@ -4360,7 +4759,7 @@ static bool run_turn_body(void) {
                 char head[300];
                 int room = term_width() / 2 - 10; if (room < 20) room = 20;
                 snprintf(head, sizeof head, "%s", summ);
-                if ((int)strlen(head) > room) { size_t cut = (size_t)room - 1; while (cut > 0 && ((unsigned char)head[cut] & 0xC0) == 0x80) cut--; snprintf(head + cut, sizeof head - cut, "…"); }
+                if ((int)strlen(head) > room) { size_t cut = utf8_cut(head, strlen(head), (size_t)room - 1); snprintf(head + cut, sizeof head - cut, "…"); }
                 snprintf(lead, sizeof lead, C_GRAY "● bash(%s)" C_RESET "  ", head);
             } else {
                 printf(C_GREEN "●" C_RESET " " C_BOLD "%s" C_RESET, name);
@@ -4384,7 +4783,7 @@ static bool run_turn_body(void) {
             const char *res = out.data ? out.data : "";
             if (g_advisor_said) {}   /* run_advisor() has said what came of it: the advice is not shown twice */
             else if (ts == TOOL_DENIED) printf("%s" C_RED "denied" C_RESET "\n", bashline && !bash_hidden ? lead : "  ⎿  ");
-            else if (ts == TOOL_ERROR) printf("%s" C_RED "%s" C_RESET "\n", bashline && !bash_hidden ? lead : "  ⎿  ", res);
+            else if (ts == TOOL_ERROR) { printf("%s" C_RED, bashline && !bash_hidden ? lead : "  ⎿  "); fputs_clean(res, stdout, true); fputs(C_RESET "\n", stdout); }
             else if (tool_output_hidden(name)) {}   /* bash: header and result both; read_file, grep: the result only */
             else if (!strcmp(name, "todo_write") && !bashline) print_task_lines(res);
             else print_result_folded(res, (!strcmp(name, "read_file") || !strcmp(name, "web_fetch")) ? 3 : 8, bashline ? lead : NULL);
@@ -4403,7 +4802,34 @@ static bool run_turn_body(void) {
 }
 
 /* ---------- @file mentions ---------- */
+static void sb_put_xml_attr(sbuf *b, const char *s) {
+    for (; s && *s; s++) {
+        if (*s == '"') sb_puts(b, "&quot;");
+        else if (*s == '&') sb_puts(b, "&amp;");
+        else if (*s == '<') sb_puts(b, "&lt;");
+        else if (*s == '>') sb_puts(b, "&gt;");
+        else if ((unsigned char)*s < 0x20 || *s == 0x7f) sb_putc(b, ' ');
+        else sb_putc(b, *s);
+    }
+}
+
+/* Append file/directory body while replacing embedded NULs with U+FFFD and neutralizing closing tag. */
+static void sb_put_xml_body(sbuf *b, const char *s, size_t n, const char *close_tag) {
+    size_t tl = strlen(close_tag);
+    for (size_t i = 0; i < n; ) {
+        if (s[i] == '\0') { sb_puts(b, "\xef\xbf\xbd"); i++; continue; }
+        if (s[i] == '<' && i + tl <= n && !strncasecmp(s + i, close_tag, tl)) {
+            sb_puts(b, "<\\/");
+            sb_append(b, s + i + 2, tl - 2);
+            i += tl;
+            continue;
+        }
+        sb_putc(b, s[i++]);
+    }
+}
+
 static char *expand_mentions(const char *input) {
+    if (!input) return xstrdup("");
     sbuf extra; sb_init(&extra);
     const char *p = input;
     while (*p) {
@@ -4423,14 +4849,23 @@ static char *expand_mentions(const char *input) {
             if (is_file(fp)) {
                 size_t n; char *d = read_whole_file(fp, &n, 128 * 1024);
                 if (d) {
-                    sb_printf(&extra, "\n\n<file path=\"%s\">\n%s%s\n</file>", path, d, n >= 128 * 1024 ? "\n[truncated]" : "");
+                    sb_puts(&extra, "\n\n<file path=\"");
+                    sb_put_xml_attr(&extra, path);
+                    sb_puts(&extra, "\">\n");
+                    sb_put_xml_body(&extra, d, n, "</file>");
+                    if (n >= 128 * 1024) sb_puts(&extra, "\n[truncated]");
+                    sb_puts(&extra, "\n</file>");
                     printf(C_DIM "  (attached %s, %zu bytes)" C_RESET "\n", path, n);
                     free(d);
                 }
             } else if (is_dir(fp)) {
                 cJSON *a = cJSON_CreateObject(); cJSON_AddStringToObject(a, "path", fp);
                 sbuf o; sb_init(&o); tools_execute("list_dir", a, &o);
-                sb_printf(&extra, "\n\n<directory path=\"%s\">\n%s</directory>", path, o.data ? o.data : "");
+                sb_puts(&extra, "\n\n<directory path=\"");
+                sb_put_xml_attr(&extra, path);
+                sb_puts(&extra, "\">\n");
+                if (o.data) sb_put_xml_body(&extra, o.data, o.len, "</directory>");
+                sb_puts(&extra, "</directory>");
                 printf(C_DIM "  (attached listing of %s)" C_RESET "\n", path);
                 sb_free(&o); cJSON_Delete(a);
             }
@@ -4444,6 +4879,14 @@ static char *expand_mentions(const char *input) {
     sbuf r; sb_init(&r); sb_puts(&r, input); sb_append(&r, extra.data, extra.len);
     sb_free(&extra);
     return sb_detach(&r);
+}
+
+/* Expand @mentions only in user-supplied arguments, never inside the skill template body. */
+static char *expand_skill_prompt(const skill_t *sk, const char *arg) {
+    char *exp_arg = expand_mentions(arg && *arg ? arg : "");
+    char *msg = skill_expand(sk, exp_arg);
+    free(exp_arg);
+    return msg;
 }
 
 /* ---------- /orchestrate: a strong model plans and reviews, the local one does the work ----------
@@ -4618,7 +5061,6 @@ typedef struct {
     int cap;                     /* room in tasks[] and w[]: the tasks a workflow adds must fit (stage_add() refuses past it) */
 } orch_run;
 #define GOAL_METRIC_TIMEOUT 900
-#define GOAL_GIT WT_GIT
 static const char *worker_model(const orch_worker *w) { return w->model ? w->model : g_cfg.model; }
 static bool worker_remote(const orch_worker *w) { return provider_find(worker_model(w), NULL) != NULL; }
 static bool task_ok(const orch_worker *w) { return w->state == T_ACCEPTED || w->state == T_UNREVIEWED; }
@@ -4628,30 +5070,12 @@ static void task_end(orch_worker *w, int state, const char *status) { w->state =
 static void worker_call(orch_run *r, int i) {
     orch_worker *w = &r->w[i];
     /* its conversation is its own and nothing in it is measured: kept inside the window on bytes, as a sub-agent's is */
-    if (w->round_first > 0 && g_cfg.num_ctx > 0 &&
-        (double)(w->sp_bytes + tools_bytes() + conv_bytes(w->msgs)) / g_bytes_per_token > g_cfg.num_ctx * (ELIDE_PCT / 100.0)) {
-        int first = -1;
-        elide_tool_results(w->msgs, w->round_first, &first);
-        drop_edited_thinking(w->msgs, first);
-    }
+    maybe_elide_worker(w->msgs, w->sp_bytes, w->round_first);
     ollama_call.followup = w->rounds > 0 || w->attempt > 1;   /* think=auto: think about the task once, not after every tool result */
     if (w->model) { ollama_call.model = w->model; ollama_call.info = w->has_info ? &w->info : NULL; }
-    char *body, why[512] = "";
-    if (worker_remote(w)) {
-        const char *hdrs[4]; sbuf keep;
-        const provider_def *p = provider_find(worker_model(w), NULL);
-        body = provider_turn_request(w->msgs, r->tools);   /* reads ollama_call; the headers are built here, the thread reads nothing */
-        bool ok = body && p && provider_call_headers(worker_model(w), hdrs, &keep, why, sizeof why);
-        free(w->plain); w->plain = ok ? xstrdup(body) : NULL;
-        w->job = ok ? provider_turn_start(p, body, hdrs, true, &w->gz) : NULL;
-        w->gz_retry = false;
-        if (ok) sb_free(&keep);
-    } else {
-        body = ollama_chat_request(w->msgs, r->tools);
-        w->job = http_job_start(g_cfg.host, "/api/chat", body, NULL);
-    }
-    ollama_call_reset();
-    free(body);
+    char why[512] = "";
+    w->gz_retry = false;
+    w->job = start_model_job(worker_model(w), w->msgs, r->tools, true, &w->gz, &w->plain, why, sizeof why);
     if (w->job) w->state = T_RUNNING;
     else { printf("    " C_RED "[%d] ⎿ %s" C_RESET "\n", i + 1, why[0] ? why : "the model call could not be started"); task_end(w, T_FAILED, "failed: the model call could not be started"); }
 }
@@ -4792,7 +5216,7 @@ static void goal_finish(orch_run *r, int i) {
     orch_worker *w = &r->w[i];
     w->verdict = goal_verdict(w->out.data, w->why, sizeof w->why);
     sbuf o; sb_init(&o); bool intr = false;
-    tools_shell_in(w->root, GOAL_GIT "git add -A >/dev/null 2>&1 && " GOAL_GIT "git commit -q --no-verify --allow-empty -m corbie-goal-candidate >/dev/null 2>&1; git rev-parse --verify -q HEAD 2>/dev/null",
+    tools_shell_in(w->root, WT_GIT "git add -A >/dev/null 2>&1 && " WT_GIT "git commit -q --no-verify --allow-empty -m corbie-goal-candidate >/dev/null 2>&1; git rev-parse --verify -q HEAD 2>/dev/null",
                    120, &o, &intr, "committing a candidate", "committing");
     if (intr) { r->aborted = true; task_end(w, T_STOPPED, "stopped by the user before it was measured"); sb_free(&o); return; }
     size_t n = o.data ? strlen(o.data) : 0;
@@ -4854,7 +5278,7 @@ static void worker_step(orch_run *r, int i) {
     if (rc != 0) snprintf(err, sizeof err, "%s", res.err);
     sb_free(&body);
     if (!reply) { printf("    " C_RED "[%d] ⎿ the model call failed: %s" C_RESET "\n", i + 1, err); task_end(w, T_FAILED, "failed: the model call did"); return; }
-    account(&st);
+    account_as(worker_model(w), &st);
     term_status_refresh();
     cJSON_AddItemToArray(w->msgs, reply);
     messages_note_thinking(w->msgs, cJSON_GetArraySize(w->msgs) - 1);
@@ -4877,18 +5301,16 @@ static void worker_step(orch_run *r, int i) {
     w->round_first = cJSON_GetArraySize(w->msgs);
     tools_checkpoint_step(i + 1);   /* what it writes is this task's, whatever the others write meanwhile */
     cJSON_ArrayForEach(call, calls) {
-        cJSON *fn = cJSON_GetObjectItemCaseSensitive(call, "function");
-        cJSON *nm = fn ? cJSON_GetObjectItemCaseSensitive(fn, "name") : NULL;
-        cJSON *args = fn ? cJSON_GetObjectItemCaseSensitive(fn, "arguments") : NULL;
-        const char *name = cJSON_IsString(nm) ? nm->valuestring : "?";
+        const char *name = call_name(call);
         cJSON *parsed = NULL;
-        if (cJSON_IsString(args)) { parsed = cJSON_Parse(args->valuestring); args = parsed; }
+        cJSON *args = call_args(call, &parsed);
         char summ[160]; tool_arg_summary(name, args, summ, sizeof summ);
         printf("    " C_DIM "[%d] ⎿ %s%s%s%s" C_RESET "\n", i + 1, name, summ[0] ? "(" : "", summ, summ[0] ? ")" : "");
         sbuf o; sb_init(&o);
         g_session.tool_calls++;
         bool entered = w->root && tools_enter(w->root);   /* a /goal candidate's calls run in its copy, and stay in it */
-        if (!strcmp(name, "task") || !strcmp(name, "advisor")) sb_printf(&o, "error: %s is not available to a worker; do the task with the other tools and report", name);
+        if (w->root && !entered) sb_puts(&o, "error: the candidate's worktree could not be entered; refusing to run tool in the main working directory");
+        else if (!strcmp(name, "task") || !strcmp(name, "advisor")) sb_printf(&o, "error: %s is not available to a worker; do the task with the other tools and report", name);
         else tools_execute(name, args, &o);
         if (entered) tools_leave();
         cJSON_AddItemToArray(w->msgs, tool_result_message(name, tool_call_id(call), o.data ? o.data : ""));
@@ -5380,7 +5802,7 @@ static int orchestrate_run(const char *arg, bool plan) {
     add_message("user", request);
     struct utsname un; uname(&un);
     sbuf brief; sb_init(&brief);
-    sb_printf(&brief, "# Where the work happens\nWorking directory: %s · %s %s · git repository: %s · the workers are the model %s\n", g_cwd, un.sysname, un.machine, is_dir(".git") ? "yes" : "no", g_cfg.model);
+    sb_printf(&brief, "# Where the work happens\nWorking directory: %s · %s %s · git repository: %s · the workers are the model %s\n", g_cwd, un.sysname, un.machine, in_git_repo() ? "yes" : "no", g_cfg.model);
     if (g_project_instructions) { sb_puts(&brief, "\n# The project's instructions (the workers are given them too)\n"); sb_put_cut(&brief, g_project_instructions, budget / 4); sb_putc(&brief, '\n'); }
     {   cJSON *a = cJSON_CreateObject(); cJSON_AddStringToObject(a, "path", ".");
         sbuf ls; sb_init(&ls); tools_execute("list_dir", a, &ls);
@@ -5413,8 +5835,7 @@ static int orchestrate_run(const char *arg, bool plan) {
             const char *title = tasks[i].title[0] ? tasks[i].title : "(untitled)";
             if (plan && (i == 0 || tasks[i].layer != tasks[i - 1].layer)) printf("    " C_CYAN "layer %d" C_RESET "\n", tasks[i].layer);
             int w = term_width() - 12 - 30; if (w < 20) w = 20;   /* "      12. " prefix + ellipsis + what it waits for */
-            size_t n = strlen(title), cut = n > (size_t)w ? (size_t)w : n;
-            while (cut > 0 && cut < n && ((unsigned char)title[cut] & 0xC0) == 0x80) cut--;   /* don't split UTF-8 */
+            size_t n = strlen(title), cut = utf8_cut(title, n, (size_t)w);   /* don't split UTF-8 */
             char wait[64] = "";   /* said only where the plan departs from "one after another" */
             if (i > 0 && tasks[i].after != (1u << (i - 1))) {
                 size_t wl = (size_t)snprintf(wait, sizeof wait, tasks[i].after ? "  after" : "  with the tasks before it");
@@ -5544,13 +5965,6 @@ static void goal_usage(void) {
            " try the goal at once, on the models named (round-robin); the best score is kept. A candidate may say the goal is IMPOSSIBLE." C_RESET "\n");
 }
 
-/* a string as one shell word */
-static void sbq(sbuf *b, const char *s) {
-    sb_putc(b, '\'');
-    for (; *s; s++) { if (*s == '\'') sb_puts(b, "'\\''"); else sb_putc(b, *s); }
-    sb_putc(b, '\'');
-}
-
 /* git worktree remove of one copy, and nothing else */
 static void goal_remove_copy(const char *top, const char *dir) { wt_remove(top, dir); }
 
@@ -5569,8 +5983,14 @@ static int cmd_goal(const char *arg) {
     if (!arg || !*arg) { goal_usage(); return 0; }
     goal_spec spec; char err[200];
     if (!goal_parse(arg, &spec, err, sizeof err)) { printf(C_RED "✗ %s" C_RESET "\n", err); goal_usage(); return 0; }
-    if (!is_dir(".git")) { printf(C_DIM "/goal needs a git repository: its candidates are git worktrees of it" C_RESET "\n"); goal_spec_free(&spec); return 0; }
-    if (!g_model_tools || g_cfg.no_tools) { printf(C_DIM "/goal needs tools: the candidates work with them (/tools, or another /model)" C_RESET "\n"); goal_spec_free(&spec); return 0; }
+    char *top = wt_toplevel();
+    char rtop[PATH_MAX], rcwd[PATH_MAX];
+    if (!top) { printf(C_DIM "/goal needs a git repository: its candidates are git worktrees of it" C_RESET "\n"); goal_spec_free(&spec); return 0; }
+    if (!realpath(top, rtop) || !realpath(g_cwd, rcwd) || strcmp(rtop, rcwd) != 0) {
+        printf(C_DIM "/goal must be run from the top of the git repository (%s)" C_RESET "\n", top);
+        free(top); goal_spec_free(&spec); return 0;
+    }
+    if (!g_model_tools || g_cfg.no_tools) { printf(C_DIM "/goal needs tools: the candidates work with them (/tools, or another /model)" C_RESET "\n"); free(top); goal_spec_free(&spec); return 0; }
     /* every model named must be usable now: a hosted one has its key, a local one is on the server */
     model_info pre[ORCH_WORKERS_MAX];
     memset(pre, 0, sizeof pre);
@@ -5580,29 +6000,30 @@ static int cmd_goal(const char *arg) {
             const char *hd[4]; sbuf keep; char why[256]; sb_init(&keep);
             bool ok = provider_call_headers(m, hd, &keep, why, sizeof why);
             sb_free(&keep);
-            if (!ok) { printf(C_RED "✗ %s: %s" C_RESET "\n", m, why); goal_spec_free(&spec); return 0; }
-        } else if (ollama_model_show(m, &pre[k]) != 0) { printf(C_RED "✗ %s: ollama does not have that model" C_RESET "\n", m); goal_spec_free(&spec); return 0; }
+            if (!ok) { printf(C_RED "✗ %s: %s" C_RESET "\n", m, why); free(top); goal_spec_free(&spec); return 0; }
+        } else if (ollama_model_show(m, &pre[k]) != 0) { printf(C_RED "✗ %s: ollama does not have that model" C_RESET "\n", m); free(top); goal_spec_free(&spec); return 0; }
     }
 
     char id[64]; snprintf(id, sizeof id, "%ld-%ld", (long)time(NULL), (long)getpid());
     sbuf rb; sb_init(&rb); sb_printf(&rb, "%s/goals/%s", config_dir(), id); char *root = sb_detach(&rb);
     int first = begin_request();
+    { sbuf raw; sb_init(&raw); sb_printf(&raw, "/goal %s", arg); typed_note(raw.data, spec.task); sb_free(&raw); }
     add_message("user", spec.task);
     sbuf o, c; sb_init(&o); sb_init(&c); bool intr = false;
-    sb_puts(&c, "mkdir -p "); sbq(&c, root);
+    sb_puts(&c, "mkdir -p "); sb_put_shq(&c, root);
     tools_shell_in(NULL, c.data, 30, &o, &intr, "preparing the goal", "goal");
     sb_clear(&c); sb_clear(&o);
 
     /* the snapshot: the tree as it is, in a commit of its own */
-    char *top = wt_toplevel();
     char tree[WT_ID] = "", snap[WT_ID] = "";
-    bool snapped = top && wt_snapshot(top, tree, snap);
+    bool snapped = wt_snapshot(top, tree, snap);
     sb_clear(&c); sb_clear(&o);
     if (!snapped) {
         printf(C_RED "✗ cannot snapshot the working tree of this repository" C_RESET "\n");
-        sb_puts(&c, "rm -rf "); sbq(&c, root); tools_shell_in(NULL, c.data, 60, &o, &intr, "cleaning up", "goal");
+        sb_puts(&c, "rm -rf "); sb_put_shq(&c, root); tools_shell_in(NULL, c.data, 60, &o, &intr, "cleaning up", "goal");
         sb_free(&c); sb_free(&o); free(top); free(root); goal_spec_free(&spec);
         add_message("assistant", "[/goal: the working tree could not be snapshotted; nothing was run.]");
+        session_save();
         return 0;
     }
     sb_free(&c); sb_free(&o);
@@ -5744,7 +6165,7 @@ static int cmd_goal(const char *arg) {
 
     /* cleanup on every way out: the copies, the snapshot's worktrees, the folder */
     sb_clear(&c); sb_clear(&o);
-    sb_puts(&c, "git -C "); sbq(&c, top); sb_puts(&c, " worktree prune >/dev/null 2>&1; rm -rf "); sbq(&c, root);
+    sb_puts(&c, "git -C "); sb_put_shq(&c, top); sb_puts(&c, " worktree prune >/dev/null 2>&1; rm -rf "); sb_put_shq(&c, root);
     tools_shell_in(NULL, c.data, 120, &o, &intr, "cleaning up", "goal");
     sb_free(&c); sb_free(&o); sb_free(&prior);
     free(top); free(root); goal_spec_free(&spec);
@@ -6018,10 +6439,11 @@ static void cmd_models(void) {
     cJSON *m;
     printf(C_BOLD "%-52s %-8s %s" C_RESET "\n", "model", "size", "capabilities");
     cJSON_ArrayForEach(m, list) {
-        const char *n = cJSON_GetObjectItemCaseSensitive(m, "name")->valuestring;
+        const char *n = jstr_or(m, "name", NULL);
+        if (!n) continue;
         bool cur = g_cfg.model && (!strcmp(n, g_cfg.model));
         printf("%s%-52s" C_RESET " %-8s %s%s\n", cur ? C_GREEN "▸ " : "  ", n,
-               cJSON_GetObjectItemCaseSensitive(m, "size")->valuestring,
+               jstr_or(m, "size", ""),
                cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "tools")) ? C_CYAN "tools " C_RESET : C_DIM "chat-only " C_RESET,
                cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "thinking")) ? C_MAGENTA "thinking" C_RESET : "");
     }
@@ -6237,18 +6659,21 @@ static void cmd_model_picker(void) {
     const char **descs = xmalloc(sizeof(char*) * (size_t)n);
     char **own = xmalloc(sizeof(char*) * (size_t)n * 2);   /* what this function allocated: descriptions, and the hosted names */
     int nown = 0, current = -1;
+    int k = 0;
     for (int i = 0; i < nl; i++) {
         cJSON *m = cJSON_GetArrayItem(list, i);
-        names[i] = cJSON_GetObjectItemCaseSensitive(m, "name")->valuestring;
+        const char *mn = jstr_or(m, "name", NULL);
+        if (!mn) continue;
+        names[k] = mn;
         bool tools = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "tools"));
         bool think = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "thinking"));
-        const char *size = cJSON_GetObjectItemCaseSensitive(m, "size")->valuestring;
+        const char *size = jstr_or(m, "size", "");
         sbuf d; sb_init(&d);
         sb_printf(&d, "%-7s %s%s", size, tools ? "tools" : "chat-only", think ? " · thinking" : "");
-        char *dt = sb_detach(&d); own[nown++] = dt; descs[i] = dt;
-        if (g_cfg.model && !strcmp(names[i], g_cfg.model)) current = i;
+        char *dt = sb_detach(&d); own[nown++] = dt; descs[k] = dt;
+        if (g_cfg.model && !strcmp(names[k], g_cfg.model)) current = k;
+        k++;
     }
-    int k = nl;   /* the rows so far: a hosted model that is no chat model is not a row */
     for (int h = 0; h < nhp; h++) {
         cJSON *m;
         cJSON_ArrayForEach(m, hl[h]) {
@@ -6495,8 +6920,7 @@ static bool compact_conversation(bool resuming, const char *request) {
     /* a copy: `request` points into the conversation this is about to delete */
     char *ask = NULL; bool ask_cut = false;
     if (request && *request) {
-        size_t len = strlen(request), keep = len > COMPACT_REQUEST_MAX ? COMPACT_REQUEST_MAX : len;
-        while (keep && keep < len && ((unsigned char)request[keep] & 0xC0) == 0x80) keep--;   /* UTF-8 boundary */
+        size_t len = strlen(request), keep = utf8_cut(request, len, COMPACT_REQUEST_MAX);   /* UTF-8 boundary */
         ask = xstrndup(request, keep); ask_cut = keep < len;
     }
     memory_flush();   /* learn from the detail before it is summarised away */
@@ -6538,6 +6962,8 @@ static bool compact_conversation(bool resuming, const char *request) {
     if (!resuming) add_message("assistant", "Understood, I have the context from the summary. How should we continue?");
     sb_free(&b); free(ask); cJSON_Delete(reply);
     g_session.last_prompt_tokens = 0;   /* unknown until the next request; also stops auto-compact re-firing */
+    g_compact_tried_at = -1;
+    g_sug_seen = -1;
     tools_read_cache_clear();
     g_stream_seen = cJSON_GetArraySize(g_messages);   /* the array is a new, shorter one: what follows is written, from here */
     printf(C_GREEN "✓ conversation compacted%s" C_RESET "\n", resuming ? " — continuing" : "");
@@ -6549,11 +6975,10 @@ static bool compact_conversation(bool resuming, const char *request) {
  * is not retried until the usage figure changes (a new request came through).
  * `resuming`/`request`: see compact_conversation(). */
 static bool maybe_auto_compact(bool resuming, const char *request) {
-    static int tried_at = -1;
     if (g_cfg.num_ctx <= 0) return false;
     int est = ctx_estimate(), pct = (int)(100.0 * est / g_cfg.num_ctx);
-    if (pct < AUTO_COMPACT_PCT || est == tried_at) return false;
-    tried_at = est;
+    if (pct < AUTO_COMPACT_PCT || est == g_compact_tried_at) return false;
+    g_compact_tried_at = est;
     printf(C_YELLOW "⚠ context %d%% full — auto-compacting" C_RESET "\n", pct);
     return compact_conversation(resuming, request);
 }
@@ -6565,12 +6990,12 @@ static void cmd_save(const char *arg) {
     sbuf b; sb_init(&b);
     sb_printf(&b, "# corbienest transcript (%s)\n\n", g_cfg.model);
     cJSON *m; cJSON_ArrayForEach(m, g_messages) {
-        const char *role = cJSON_GetObjectItemCaseSensitive(m, "role")->valuestring;
+        const char *role = jstr_or(m, "role", "?");
         cJSON *c = cJSON_GetObjectItemCaseSensitive(m, "content");
         if (!strcmp(role, "tool")) { cJSON *tn = cJSON_GetObjectItemCaseSensitive(m, "tool_name"); sb_printf(&b, "<details><summary>tool result: %s</summary>\n\n```\n%s\n```\n</details>\n\n", cJSON_IsString(tn) ? tn->valuestring : "?", c && cJSON_IsString(c) ? c->valuestring : ""); continue; }
         sb_printf(&b, "## %s\n\n%s\n\n", role, c && cJSON_IsString(c) ? c->valuestring : "");
         cJSON *tc = cJSON_GetObjectItemCaseSensitive(m, "tool_calls");
-        if (tc) { char *s = cJSON_PrintUnformatted(tc); sb_printf(&b, "```json\n%s\n```\n\n", s); free(s); }
+        if (tc) { char *s = cJSON_PrintUnformatted(tc); if (s) { sb_printf(&b, "```json\n%s\n```\n\n", s); free(s); } }
     }
     if (write_whole_file(path, b.data, b.len) == 0) printf(C_GREEN "✓ saved %s" C_RESET "\n", path);
     else printf(C_RED "✗ cannot write %s: %s" C_RESET "\n", path, strerror(errno));
@@ -6588,8 +7013,7 @@ static void cmd_history(const char *arg) {
     int w = term_width() - 8; if (w < 20) w = 20;
     for (int i = total - want; i < total; i++) {
         const char *q = hist_get(i);
-        size_t n = strcspn(q, "\n"), cut = n > (size_t)w ? (size_t)w : n;
-        while (cut > 0 && cut < n && ((unsigned char)q[cut] & 0xC0) == 0x80) cut--;
+        size_t n = strcspn(q, "\n"), cut = utf8_cut(q, n, (size_t)w);
         printf(C_DIM "%4d" C_RESET "  %.*s%s\n", i + 1, (int)cut, q, cut < n || q[n] ? "…" : "");
     }
 }
@@ -6640,7 +7064,7 @@ static const char *self_exe_path(void) {
 }
 
 static void cmd_ui(const char *arg) {
-    const char *now = g_cfg.ui ? "notcurses" : "ansi";
+    const char *now = ui_is_nc(g_cfg.ui) ? "notcurses" : "ansi";
     if (arg && !strncmp(arg, "theme", 5) && (arg[5] == ' ' || !arg[5])) {
         const char *name = arg[5] ? arg + 5 : NULL;
         while (name && *name == ' ') name++;
@@ -6684,12 +7108,15 @@ static void cmd_ui(const char *arg) {
     tools_bg_kill_all();   /* exec runs no atexit: the jobs and the servers are stopped here, the new process starts them again */
     mcp_shutdown();
     execv(self_exe_path(), na);
+    if (!strchr(self_exe_path(), '/')) execvp(self_exe_path(), na);
     /* only reached when the restart failed: the session is saved, and the program is still running. The screen
      * was given back above, so the ANSI one takes the terminal again (a notcurses start on it would fail, and
      * the flag must not say notcurses while there is none). */
     fprintf(stderr, "corbienest: could not restart (%s); continuing on the ANSI screen%s%s\n", strerror(errno),
             g_session_id[0] ? " — restart with --resume " : "", g_session_id);
     if (g_ui_nc) { g_ui_nc = false; term_fullscreen(true); }
+    mcp_load();
+    tools_rebuild();
     free(na);
 }
 
@@ -6706,9 +7133,8 @@ static void cmd_index(const char *arg) {
         idx_stats st; repo_index_stats(g_repo_index, &st);
         printf(C_BOLD "repository index" C_RESET "  %d files · %d symbols · %d reference edges · %d search terms\n",
                st.files, st.symbols, st.edges, st.terms);
-        printf(C_DIM "  repo map in system prompt: %s (%zu bytes) · last build: %.1f ms\n  cache: %s (%lld KB)\n" C_RESET,
-               g_cfg.index_map ? "on" : "off", g_repo_map ? strlen(g_repo_map) : 0, st.build_ms,
-               st.cache_path, (st.cache_bytes + 512) / 1024);
+        printf(C_DIM "  last build: %.1f ms · cache: %s (%lld KB)\n" C_RESET,
+               st.build_ms, st.cache_path, (st.cache_bytes + 512) / 1024);
         if (g_cfg.index_embed && *g_cfg.index_embed)
             printf(C_DIM "  embeddings: %s · %d/%d symbols cached (dim %d, %lld KB)\n" C_RESET,
                    g_cfg.index_embed, st.embed_count, st.symbols, st.embed_dim, (st.embed_bytes + 512) / 1024);
@@ -6719,7 +7145,7 @@ static void cmd_index(const char *arg) {
     }
     if (!strcmp(arg, "rebuild")) {
         if (!g_cfg.index) { printf(C_YELLOW "index is off — run /index on first" C_RESET "\n"); return; }
-        load_repo_index(false, true);
+        load_repo_index(false, true, true);
         idx_stats st; repo_index_stats(g_repo_index, &st);
         printf(C_GREEN "✓ rebuilt index: %d files, %d symbols, %d refs (%.1f ms)" C_RESET "\n", st.files, st.symbols, st.edges, st.build_ms);
         if (g_cfg.index_embed && *g_cfg.index_embed) {
@@ -6737,7 +7163,7 @@ static void cmd_index(const char *arg) {
         bool want = !strcmp(arg, "on");
         if (want != g_cfg.index) {
             g_cfg.index = want;
-            load_repo_index(false, false);
+            load_repo_index(false, false, false);
             tools_rebuild();
             config_save();
         }
@@ -6749,8 +7175,6 @@ static void cmd_index(const char *arg) {
         if (!*v) { printf("repo map in system prompt: %s\n", g_cfg.index_map ? "on" : "off"); return; }
         if (strcmp(v, "on") && strcmp(v, "off")) { printf("usage: /index map on|off\n"); return; }
         g_cfg.index_map = !strcmp(v, "on");
-        free(g_repo_map); g_repo_map = NULL;
-        if (g_cfg.index && g_cfg.index_map && g_repo_index) g_repo_map = repo_index_map(g_repo_index, NULL, 2048);
         config_save();
         printf(C_GREEN "✓ system prompt repo map %s" C_RESET "\n", g_cfg.index_map ? "on" : "off");
         return;
@@ -6774,7 +7198,7 @@ static void cmd_index(const char *arg) {
             return;
         }
         if (!g_cfg.index) { printf(C_YELLOW "index is off — run /index on first" C_RESET "\n"); return; }
-        if (!g_repo_index) load_repo_index(false, false);
+        if (!g_repo_index) load_repo_index(false, false, true);
         int added = 0, reused = 0; char err[512];
         printf(C_DIM "embedding repository symbols with %s…" C_RESET "\n", v);
         fflush(stdout);
@@ -6810,19 +7234,23 @@ static int handle_slash(char *line) {
         else if (tier_command(arg)) cmd_model_tier(arg + 4);
         else {
             char *prev = g_cfg.model;
+            bool prev_bad = g_model_bad;
+            char prev_err[sizeof g_model_err];
+            memcpy(prev_err, g_model_err, sizeof prev_err);
             g_cfg.model = xstrdup(arg);
             refresh_model_caps(false);
             if (g_model_bad) {
-                printf(C_DIM "  model left as %s" C_RESET "\n", prev ? prev : "(none)");
+                printf(C_DIM "  model left as %s" C_RESET "\n", prev && *prev ? prev : "(none)");
                 free(g_cfg.model); g_cfg.model = prev;
-                refresh_model_caps(true);
+                if (prev && *prev) refresh_model_caps(true);
+                else { g_model_bad = prev_bad; memcpy(g_model_err, prev_err, sizeof g_model_err); }
             } else {
                 free(prev); config_save();
                 printf(C_GREEN "✓ model set to %s" C_RESET "%s\n", g_cfg.model, model_effort_note());
             }
         }
     }
-    else if (!strcmp(cmd, "/clear") || !strcmp(cmd, "/new")) { memory_flush(); cJSON_Delete(g_messages); g_messages = cJSON_CreateArray(); free(g_think_fp); g_think_fp = NULL; typed_clear(); tools_todos_set(NULL); g_prev_request_first = -1; tools_reset_permissions(); tools_checkpoint_clear(); g_session.last_prompt_tokens = 0; g_session_id[0] = 0; load_repo_index(false, false); term_clear_screen(); printf(C_GREEN "✓ new conversation" C_RESET "\n"); }
+    else if (!strcmp(cmd, "/clear") || !strcmp(cmd, "/new")) { memory_flush(); g_mem_first = -1; g_mem_pending = 0; g_mem_due = 0; g_sug_seen = -1; g_compact_tried_at = -1; cJSON_Delete(g_messages); g_messages = cJSON_CreateArray(); free(g_think_fp); g_think_fp = NULL; typed_clear(); tools_todos_set(NULL); g_prev_request_first = -1; tools_reset_permissions(); tools_checkpoint_clear(); g_session.last_prompt_tokens = 0; g_session_id[0] = 0; load_repo_index(false, false, false); term_clear_screen(); printf(C_GREEN "✓ new conversation" C_RESET "\n"); }
     else if (!strcmp(cmd, "/compact")) { if (cmd_compact()) session_save(); }
     else if (!strcmp(cmd, "/resume")) cmd_resume(arg);
     else if (!strcmp(cmd, "/permissions")) cmd_permissions(arg);
@@ -6844,7 +7272,7 @@ static int handle_slash(char *line) {
     else if (!strcmp(cmd, "/goal")) return cmd_goal(arg);
     else if (!strcmp(cmd, "/btw")) return cmd_btw(arg);
     else if (!strcmp(cmd, "/suggest")) return cmd_suggest(arg);
-    else if (!strcmp(cmd, "/status") || !strcmp(cmd, "/cost")) cmd_status();
+    else if (!strcmp(cmd, "/status")) cmd_status();
     else if (!strcmp(cmd, "/system")) {
         if (!arg) printf("extra system prompt: %s\n", g_cfg.system_prompt ? g_cfg.system_prompt : C_DIM "(none)" C_RESET);
         else if (!strcmp(arg, "clear")) { free(g_cfg.system_prompt); g_cfg.system_prompt = NULL; printf(C_GREEN "✓ cleared" C_RESET "\n"); }
@@ -6933,7 +7361,15 @@ static int handle_slash(char *line) {
     }
     else if (!strcmp(cmd, "/ctx") || !strcmp(cmd, "/context")) cmd_ctx(arg);
     else if (!strcmp(cmd, "/temp")) {
-        if (!arg) printf("temperature: %g\n", g_cfg.temperature); else { g_cfg.temperature = atof(arg); config_save(); printf(C_GREEN "✓ temperature = %g" C_RESET "\n", g_cfg.temperature); }
+        if (!arg) printf("temperature: %g\n", g_cfg.temperature);
+        else {
+            char *end = NULL;
+            errno = 0;
+            double tv = strtod(arg, &end);
+            if (errno != 0 || end == arg || *end || !isfinite(tv) || (tv < 0 && tv != -1))
+                printf("usage: /temp X   (non-negative number, or -1 for server default)\n");
+            else { g_cfg.temperature = tv; config_save(); printf(C_GREEN "✓ temperature = %g" C_RESET "\n", g_cfg.temperature); }
+        }
     }
     else if (!strcmp(cmd, "/keepalive") || !strcmp(cmd, "/keep-alive")) {
         if (!arg) printf("keep_alive: %s\n", g_cfg.keep_alive ? g_cfg.keep_alive : "server default (5m)");
@@ -6949,7 +7385,7 @@ static int handle_slash(char *line) {
     else if (!strcmp(cmd, "/cd")) {
         char *d = expand_home(arg ? arg : "~");
         memory_flush();   /* the memory file belongs to the directory we are leaving */
-        if (chdir(d) == 0) { if (getcwd(g_cwd, sizeof g_cwd)) {} load_project_instructions(); load_repo_index(true, false); load_memory(); tools_permissions_load(); tools_hooks_load(); skills_load(); agents_load(); printf(C_GREEN "✓ %s" C_RESET "\n", g_cwd); }
+        if (chdir(d) == 0) { if (getcwd(g_cwd, sizeof g_cwd)) {} load_project_instructions(); load_repo_index(true, false, false); load_memory(); tools_permissions_load(); tools_hooks_load(); skills_load(); agents_load(); printf(C_GREEN "✓ %s" C_RESET "\n", g_cwd); }
         else printf(C_RED "✗ cd %s: %s" C_RESET "\n", d, strerror(errno));
         free(d);
     }
@@ -6960,12 +7396,11 @@ static int handle_slash(char *line) {
         const skill_t *sk = skill_find(cmd);
         if (!sk) { printf(C_RED "unknown command %s" C_RESET " — try /help or /skills\n", cmd); return 0; }
         printf(C_DIM "  skill %s: %s" C_RESET "\n", sk->name, *sk->desc ? sk->desc : sk->path);
-        char *prompt = skill_expand(sk, arg);
-        char *msg = expand_mentions(prompt);
+        char *msg = expand_skill_prompt(sk, arg);
         int first = begin_request();
         { sbuf raw; sb_init(&raw); sb_printf(&raw, "/%s%s%s", sk->name, arg && *arg ? " " : "", arg ? arg : ""); typed_note(raw.data, msg); sb_free(&raw); }
         add_message("user", msg);
-        free(msg); free(prompt);
+        free(msg);
         bool aborted = run_turn();
         session_save();
         memory_note(first, aborted);
@@ -7098,7 +7533,6 @@ static bool ollama_needed(void) {   /* the working model is local, or the adviso
 /* The crow: 32x8 braille cells (a 64x32 dot silhouette), one picture per wing position, coloured per cell (SGR in the
  * string, so widths are the braille's). Frames 0-2 are the flap; frame 3 is the folded wing. */
 #define CROW_ROWS 8
-#define CROW_W 32   /* columns */
 static const char *CROW[4][CROW_ROWS] = {
     {   /* wings up */
         "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀[38;2;169;182;204m⢀⣴⣿⣷⡶⠂[0m⠀⠀⠀⠀⠀⠀⠀⠀[0m",
@@ -7164,7 +7598,7 @@ static void crow_out(sbuf *o, const char *art) {
 }
 
 struct box_item { int kind; int crow; sbuf text; };   /* kind: 0 left, 1 centred, 2 a row of the crow */
-static struct { int ml, bw, n, t; struct box_item it[BOX_ITEMS]; } g_box;
+static struct { int bw, n, t; struct box_item it[BOX_ITEMS]; } g_box;
 static sbuf g_box_out[BOX_ROWS];                     /* the lines of the box as drawn now */
 
 static void box_add(int kind, const char *fmt, ...) {
@@ -7284,7 +7718,6 @@ static char g_advisor_note[200] = "";   /* a hosted advisor without its key: sai
 static void banner_size(void) {
     int w = term_width(); if (w < 40) w = 40;
     g_box.bw = w - 1 < BANNER_MAX_W ? w - 1 : BANNER_MAX_W;   /* one column short of the screen: a full row would wrap */
-    g_box.ml = (w - g_box.bw) / 2;
     g_box.n = 0;
 }
 
@@ -7444,14 +7877,6 @@ static cJSON *model_list_get(int slot, const provider_def *p, const char **why) 
     return g_model_lists[slot].list;
 }
 
-static void sug_add(term_sug **v, int *n, const char *text, const char *desc, bool open);
-
-/* What /advisor or /model could be given besides its options: an installed model, or a hosted
- * provider's prefix — and behind the prefix, the models its key can use. /model only offers the
- * providers that can do the work (provider_works: Anthropic, OpenAI, xAI, Google; DeepSeek and Kimi stay advisors),
- * and of their models those a chat can use (provider_model_chat). The providers come before the
- * installed models (those can be many, and a hosted one is what nobody would guess is there);
- * of the models, names that start with what was typed come first, then those that contain it. */
 static void suggest_advisor(const char *word, term_sug **items, int *n, bool working) {
     size_t wl = strlen(word);
     const char *colon = strchr(word, ':');
@@ -7475,12 +7900,13 @@ static void suggest_advisor(const char *word, term_sug **items, int *n, bool wor
             return;
         }
         for (int pass = 0; pass < 2; pass++) cJSON_ArrayForEach(m, list) {
-            cJSON *id = cJSON_GetObjectItemCaseSensitive(m, "id"), *name = cJSON_GetObjectItemCaseSensitive(m, "name");
-            bool starts = !strncasecmp(id->valuestring, rest, rl);
-            if (working && !provider_model_chat(pv, id->valuestring)) continue;
-            if (*n >= MODEL_SUG_MAX || (pass == 0 ? !starts : starts || rl < 2 || !strcasestr(id->valuestring, rest))) continue;
-            sbuf t; sb_init(&t); sb_append(&t, word, (size_t)(colon - word) + 1); sb_puts(&t, id->valuestring);
-            sug_add(items, n, t.data, cJSON_IsString(name) ? name->valuestring : NULL, false);
+            const char *id_s = jstr_or(m, "id", NULL), *name_s = jstr_or(m, "name", NULL);
+            if (!id_s) continue;
+            bool starts = !strncasecmp(id_s, rest, rl);
+            if (working && !provider_model_chat(pv, id_s)) continue;
+            if (*n >= MODEL_SUG_MAX || (pass == 0 ? !starts : starts || rl < 2 || !strcasestr(id_s, rest))) continue;
+            sbuf t; sb_init(&t); sb_append(&t, word, (size_t)(colon - word) + 1); sb_puts(&t, id_s);
+            sug_add(items, n, t.data, name_s, false);
             sb_free(&t);
         }
         return;
@@ -7512,7 +7938,8 @@ static void suggest_advisor(const char *word, term_sug **items, int *n, bool wor
     }
     cJSON *list = model_list_get(0, NULL, NULL);
     for (int pass = 0; pass < 2; pass++) cJSON_ArrayForEach(m, list) {
-        const char *name = cJSON_GetObjectItemCaseSensitive(m, "name")->valuestring, *size = cJSON_GetObjectItemCaseSensitive(m, "size")->valuestring;
+        const char *name = jstr_or(m, "name", NULL), *size = jstr_or(m, "size", "");
+        if (!name) continue;
         bool starts = !strncasecmp(name, word, wl);
         if (*n >= MODEL_SUG_MAX || (pass == 0 ? !starts : starts || wl < 2 || !strcasestr(name, word))) continue;
         char desc[96]; snprintf(desc, sizeof desc, "%s%s%s", size, *size && model_same(name, g_cfg.model) ? " · " : "", model_same(name, g_cfg.model) ? "the model doing the work" : "");
@@ -7838,7 +8265,7 @@ static int stream_prompt(const char *text) {
     const skill_t *sk = NULL;
     if (text[0] == '/') { char *nm = xstrndup(text, strcspn(text, " ")); sk = skill_find(nm); free(nm); }
     char *msg;
-    if (sk) { const char *a = strchr(text, ' '); char *pr = skill_expand(sk, a ? a + 1 : ""); msg = expand_mentions(pr); free(pr); }
+    if (sk) { const char *a = strchr(text, ' '); msg = expand_skill_prompt(sk, a ? a + 1 : ""); }
     else msg = expand_mentions(text);
     int first = begin_request();
     typed_note(text, msg);
@@ -7938,7 +8365,7 @@ static int run_benchmark(int runs, const char *prompt, bool ctx_given, bool json
         cJSON_AddItemToObject(o, "sizes", jrows);
         cJSON_AddBoolToObject(o, "interrupted", rc == 130);
         char *txt = cJSON_PrintUnformatted(o);
-        if (json_fd >= 0) { if (write(json_fd, txt, strlen(txt)) < 0 || write(json_fd, "\n", 1) < 0) {} }
+        if (txt && json_fd >= 0) { if (write(json_fd, txt, strlen(txt)) < 0 || write(json_fd, "\n", 1) < 0) {} }
         free(txt); cJSON_Delete(o);
     }
     return rc;
@@ -8064,24 +8491,24 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     tools_bg_init();
     memset(&g_cfg, 0, sizeof g_cfg);
-    g_cfg.temperature = -1; g_cfg.think = -1; g_cfg.draft = -1; g_cfg.max_iters = 100; g_cfg.num_ctx = 32768; g_cfg.color = true; g_cfg.memory = true; g_cfg.web = true; g_cfg.index = true; g_cfg.index_map = true; g_cfg.memory_every = 5; g_cfg.memory_idle = 15; g_cfg.suggest = true; g_cfg.title = true; g_cfg.show_bash = g_cfg.show_read = g_cfg.show_grep = g_cfg.show_list = g_cfg.show_fetch = g_cfg.show_search = g_cfg.show_edit = g_cfg.show_write = g_cfg.show_index = true; g_cfg.advisor_guidance = GUIDANCE_NORMAL; g_cfg.advisor_window = ADVISOR_WINDOW_DEFAULT;
+    g_cfg.temperature = -1; g_cfg.think = -1; g_cfg.draft = -1; g_cfg.max_iters = 100; g_cfg.num_ctx = 32768; g_cfg.memory = true; g_cfg.web = true; g_cfg.index = true; g_cfg.index_map = true; g_cfg.memory_every = 5; g_cfg.memory_idle = 15; g_cfg.suggest = true; g_cfg.title = true; g_cfg.show_bash = g_cfg.show_read = g_cfg.show_grep = g_cfg.show_list = g_cfg.show_fetch = g_cfg.show_search = g_cfg.show_edit = g_cfg.show_write = g_cfg.show_index = true; g_cfg.advisor_guidance = GUIDANCE_NORMAL; g_cfg.advisor_window = ADVISOR_WINDOW_DEFAULT;
     g_cfg.keep_alive = xstrdup("30m");   /* ollama's own default unloads the model after 5 idle minutes */
     g_cfg.interactive = isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
     config_load();
-    if (argc == 4 && !strcmp(argv[1], "--memory-worker")) return memory_worker(argv[2], atoi(argv[3]));   /* a memory update, see memory_spawn() */
+    if (argc == 4 && !strcmp(argv[1], "--memory-worker")) return memory_worker(argv[2], argv[3]);   /* a memory update, see memory_spawn() */
     const char *env_host = getenv("OLLAMA_HOST");
     if (env_host && *env_host && !g_cfg.host) g_cfg.host = xstrdup(env_host);
     if (!g_cfg.host) g_cfg.host = xstrdup("http://127.0.0.1:11434");
     const char *env_model = getenv("CORBIENEST_MODEL");
     if (env_model && *env_model) { free(g_cfg.model); g_cfg.model = xstrdup(env_model); }
 
-    const char *oneshot = NULL, *resume_id = NULL, *cli_effort = NULL, *ui_arg = NULL; bool stream_out = false, stream_in = false; bool resume_latest = false, json_out = false, ctx_given = false, cli_embed = false; int bench_runs = 0;
+    const char *oneshot = NULL, *resume_id = NULL, *cli_effort = NULL, *ui_arg = NULL; bool stream_out = false, stream_in = false; bool resume_latest = false, json_out = false, ctx_given = false, ctx_max = false, cli_embed = false; int bench_runs = 0;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         #define NEEDARG() (i + 1 < argc ? argv[++i] : (usage(), exit(2), (char*)NULL))
         if (!strcmp(a, "-m") || !strcmp(a, "--model")) { free(g_cfg.model); g_cfg.model = xstrdup(NEEDARG()); }
         else if (!strcmp(a, "-H") || !strcmp(a, "--host")) { free(g_cfg.host); g_cfg.host = xstrdup(NEEDARG()); }
-        else if (!strcmp(a, "-c") || !strcmp(a, "--ctx")) { const char *cv = NEEDARG(); int n = parse_ctx_arg(cv); if (n < 0) { fprintf(stderr, "bad context size %s (use e.g. 32768, 64k, default)\n", cv); return 2; } g_cfg.num_ctx = n; ctx_given = true; }
+        else if (!strcmp(a, "-c") || !strcmp(a, "--ctx")) { const char *cv = NEEDARG(); if (!strcasecmp(cv, "max")) { ctx_max = true; ctx_given = true; } else { int n = parse_ctx_arg(cv); if (n < 0) { fprintf(stderr, "bad context size %s (use e.g. 32768, 64k, max, default)\n", cv); return 2; } g_cfg.num_ctx = n; ctx_given = true; ctx_max = false; } }
         else if (!strcmp(a, "-s") || !strcmp(a, "--system")) { free(g_cfg.system_prompt); g_cfg.system_prompt = xstrdup(NEEDARG()); }
         else if (!strcmp(a, "-p") || !strcmp(a, "--prompt")) oneshot = NEEDARG();
         else if (!strcmp(a, "-y") || !strcmp(a, "--yolo")) g_cfg.mode = MODE_AUTO;
@@ -8103,7 +8530,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--advisor")) { const char *av = NEEDARG(); free(g_cfg.advisor); g_cfg.advisor = strcmp(av, "off") && strcmp(av, "none") ? xstrdup(av) : NULL; }
         else if (!strcmp(a, "--advisor-window")) { const char *wv = NEEDARG(); char *we = NULL; double m = !strcmp(wv, "off") ? 0 : strtod(wv, &we); if ((we && (*we || we == wv)) || m < 0 || m > 24 * 60) { fprintf(stderr, "bad advisor window %s (minutes, or off)\n", wv); return 2; } g_cfg.advisor_window = (int)(m * 60 + 0.5); }
         else if (!strcmp(a, "--advisor-guidance")) { const char *gv = NEEDARG(); int n = advisor_guidance_parse(gv); if (n < 0) { fprintf(stderr, "bad advisor guidance %s (light, normal, strong or max)\n", gv); return 2; } g_cfg.advisor_guidance = n; }
-        else if (!strcmp(a, "--draft")) { const char *dv = NEEDARG(); if (strspn(dv, "0123456789") != strlen(dv) || !*dv) { fprintf(stderr, "bad draft count %s (a number of tokens, 0 = off)\n", dv); return 2; } g_cfg.draft = atoi(dv); }
+        else if (!strcmp(a, "--draft")) { const char *dv = NEEDARG(); char *de = NULL; errno = 0; long v = strtol(dv, &de, 10); if (strspn(dv, "0123456789") != strlen(dv) || !*dv || errno != 0 || !de || *de || v > INT_MAX) { fprintf(stderr, "bad draft count %s (a number of tokens, 0 = off)\n", dv); return 2; } g_cfg.draft = (int)v; }
         else if (!strcmp(a, "--benchmark")) { bench_runs = 3; if (i + 1 < argc && argv[i+1][0] >= '1' && argv[i+1][0] <= '9' && strspn(argv[i+1], "0123456789") == strlen(argv[i+1])) bench_runs = atoi(argv[++i]); }
         else if (!strcmp(a, "-h") || !strcmp(a, "--help")) { usage(); return 0; }
         else if (!strcmp(a, "-v") || !strcmp(a, "--version")) { printf("corbienest %s%s\n", CORBIE_VERSION, nc_compiled() ? " (notcurses screen)" : ""); return 0; }
@@ -8114,7 +8541,7 @@ int main(int argc, char **argv) {
     g_session.started = time(NULL);
     /* the screen: --ui, else ui= in the config. Only an interactive session gets it: a pipe, -p and
      * --benchmark have no screen to draw, and the notcurses one would draw over their output */
-    const char *want_ui = ui_arg ? ui_arg : g_cfg.ui ? "notcurses" : "ansi";
+    const char *want_ui = ui_arg ? ui_arg : ui_is_nc(g_cfg.ui) ? "notcurses" : "ansi";
     if (!strcmp(want_ui, "notcurses") && g_cfg.interactive && !oneshot && !bench_runs && !json_out) {
         if (nc_compiled()) g_ui_nc = true;
         else fprintf(stderr, "corbienest: this build has no notcurses screen (notcurses was not installed when it was built); using the ANSI one\n");
@@ -8128,7 +8555,7 @@ int main(int argc, char **argv) {
     term_run_while_busy = run_slash_while_busy;
     load_project_instructions();
     if (!bench_runs) {
-        load_repo_index(false, false);
+        load_repo_index(false, false, cli_embed);
         if (cli_embed && g_repo_index && g_cfg.index_embed) {
             char eerr[256];
             repo_index_embed_sync(g_repo_index, g_cfg.index_embed, NULL, NULL, eerr, sizeof eerr);
@@ -8160,6 +8587,11 @@ int main(int argc, char **argv) {
      * this screen (it is drawn before the check), so it is not said again here. A send is refused (run_turn_body)
      * and /model switches. The configured name stays, so a later config save does not lose it */
     if (g_model_bad && quiet_caps) { fprintf(stderr, "corbienest: %s\n", g_model_err); term_restore(); return 1; }
+    if (ctx_max) {
+        if (g_model_max_ctx > 0) g_cfg.num_ctx = g_model_max_ctx;
+        else if (quiet_caps) { fprintf(stderr, "corbienest: --ctx max: the model's maximum context length is unknown; give a size (e.g. 64k)\n"); term_restore(); return 2; }
+        else printf(C_YELLOW "corbienest: --ctx max: the model's maximum context length is unknown yet; using default context size" C_RESET "\n");
+    }
     if (cli_effort) {   /* only now is it known what the model offers */
         if (!strcmp(cli_effort, "default")) effort_set(g_cfg.model, NULL);
         else if (!effort_resolve(&g_model_info, cli_effort, NULL)) {
@@ -8190,7 +8622,6 @@ int main(int argc, char **argv) {
         fflush(stdout);
         int fd = dup(STDOUT_FILENO);
         if (!freopen("/dev/null", "w", stdout)) { fprintf(stderr, "corbienest: cannot redirect stdout\n"); return 1; }
-        g_cfg.color = false;
         if (json_out) json_fd = fd; else stream_fd = fd;
     }
     if (resume_latest) {
@@ -8216,7 +8647,7 @@ int main(int argc, char **argv) {
         char *msg;
         const skill_t *sk = NULL;
         if (oneshot[0] == '/') { char *nm = xstrndup(oneshot, strcspn(oneshot, " ")); sk = skill_find(nm); free(nm); }
-        if (sk) { const char *a = strchr(oneshot, ' '); char *pr = skill_expand(sk, a ? a + 1 : ""); msg = expand_mentions(pr); free(pr); }
+        if (sk) { const char *a = strchr(oneshot, ' '); msg = expand_skill_prompt(sk, a ? a + 1 : ""); }
         else msg = expand_mentions(oneshot);
         int first = begin_request();
         typed_note(oneshot, msg);
@@ -8248,7 +8679,7 @@ int main(int argc, char **argv) {
             cJSON_AddNumberToObject(o, "duration_s", difftime(time(NULL), t0));
             cJSON_AddNumberToObject(o, "num_messages", cJSON_GetArraySize(g_messages) - first);
             char *txt = cJSON_PrintUnformatted(o);
-            if (json_fd >= 0) { if (write(json_fd, txt, strlen(txt)) < 0 || write(json_fd, "\n", 1) < 0) {} }
+            if (txt && json_fd >= 0) { if (write(json_fd, txt, strlen(txt)) < 0 || write(json_fd, "\n", 1) < 0) {} }
             free(txt); cJSON_Delete(o);
         }
         return aborted ? 130 : g_turn_failed ? 1 : 0;   /* -p: an error (the model did not answer) is a failed run */
@@ -8297,7 +8728,6 @@ int main(int argc, char **argv) {
     session_save();
     tools_index_set(NULL);
     repo_index_free(g_repo_index); g_repo_index = NULL;
-    free(g_repo_map); g_repo_map = NULL;
     term_finish();    /* leaves the alternate screen: say goodbye on the normal one */
     printf(C_DIM "bye" C_RESET " · corbienest used %ld tokens this session (%ld in · %ld out) with %s\n",
            g_session.prompt_tokens + g_session.eval_tokens, g_session.prompt_tokens, g_session.eval_tokens, g_cfg.model);

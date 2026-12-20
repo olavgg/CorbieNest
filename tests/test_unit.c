@@ -4917,6 +4917,74 @@ static void test_net_util_fixes(void) {
     CHECK(http_request_opts("http://127.0.0.1:1", "GET", "/", NULL, NULL, NULL, NULL, &ho, &hres) != 0 && strstr(hres.err, "CR/LF"));
 }
 
+static void test_core_fixes(void) {
+    /* CLI-level checks against ./corbie (strip provider env vars and use an unreachable host so no network/model is hit). */
+    if (access("./corbie", X_OK) != 0) {
+        fprintf(stderr, "(skipped: ./corbie not built) ");
+        return;
+    }
+    static const char *const clean_env =
+        "env -u ANTHROPIC_API_KEY -u OPENAI_API_KEY -u XAI_API_KEY -u GEMINI_API_KEY "
+        "-u GOOGLE_API_KEY -u DEEPSEEK_API_KEY -u KIMI_API_KEY -u MOONSHOT_API_KEY -u CORBIENEST_MODEL";
+    char dir[] = "/tmp/corbie_core_XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+    char cfg[512], jobs[600], victim[600], badjson[600], ext[600], cmd[2048];
+    snprintf(cfg, sizeof cfg, "%s/xdg", dir);
+    snprintf(jobs, sizeof jobs, "%s/corbienest/memory-jobs", cfg);
+    snprintf(victim, sizeof victim, "%s/victim.json", dir);
+    snprintf(badjson, sizeof badjson, "%s/bad.json", jobs);
+    snprintf(ext, sizeof ext, "%s/ext.json", dir);
+    CHECK(mkdir_p(jobs) == 0);
+    CHECK(write_whole_file(victim, "{\"messages\":[]}", 15) == 0);
+    CHECK(write_whole_file(badjson, "not valid json", 14) == 0);
+    CHECK(write_whole_file(ext, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", 45) == 0);
+
+    /* 1. --memory-worker must reject invalid fd (0, non-numeric) without unlinking snapshot. */
+    snprintf(cmd, sizeof cmd, "%s XDG_CONFIG_HOME='%s' ./corbie --memory-worker '%s' 0 >/dev/null 2>&1", clean_env, cfg, victim);
+    CHECK(system(cmd) != 0);
+    CHECK(is_file(victim));
+    snprintf(cmd, sizeof cmd, "%s XDG_CONFIG_HOME='%s' ./corbie --memory-worker '%s' abc >/dev/null 2>&1", clean_env, cfg, victim);
+    CHECK(system(cmd) != 0);
+    CHECK(is_file(victim));
+
+    /* 2. --memory-worker must reject a file outside memory-jobs/ without unlinking it. */
+    snprintf(cmd, sizeof cmd, "%s XDG_CONFIG_HOME='%s' ./corbie --memory-worker '%s' 3 3>/dev/null >/dev/null 2>&1", clean_env, cfg, victim);
+    CHECK(system(cmd) != 0);
+    CHECK(is_file(victim));
+
+    /* 3. --memory-worker must reject invalid JSON inside memory-jobs/ without unlinking it. */
+    snprintf(cmd, sizeof cmd, "%s XDG_CONFIG_HOME='%s' ./corbie --memory-worker '%s' 3 3>/dev/null >/dev/null 2>&1", clean_env, cfg, badjson);
+    CHECK(system(cmd) != 0);
+    CHECK(is_file(badjson));
+
+    /* 4. --resume must reject path traversal IDs (cannot load ext.json outside sessions/). */
+    snprintf(cmd, sizeof cmd, "%s XDG_CONFIG_HOME='%s' ./corbie --host http://127.0.0.1:1 -m x --resume '../../ext' -p hi >/dev/null 2>&1", clean_env, cfg);
+    CHECK(system(cmd) != 0);
+    snprintf(cmd, sizeof cmd, "%s XDG_CONFIG_HOME='%s' ./corbie --host http://127.0.0.1:1 -m x --resume '%s' -p hi >/dev/null 2>&1", clean_env, cfg, ext);
+    CHECK(system(cmd) != 0);
+
+    /* 5. --ctx max must defer past CLI arg parsing (not fail with "bad context size max"). */
+    snprintf(cmd, sizeof cmd, "%s XDG_CONFIG_HOME='%s' ./corbie --host http://127.0.0.1:1 -m x --ctx max -p hi 2>&1", clean_env, cfg);
+    FILE *fp = popen(cmd, "r");
+    CHECK(fp != NULL);
+    if (fp) {
+        char out[512] = "";
+        size_t n = fread(out, 1, sizeof out - 1, fp);
+        out[n] = 0;
+        int rc = pclose(fp);
+        CHECK(rc != 0);
+        CHECK(strstr(out, "bad context size") == NULL);
+    }
+
+    /* 6. --draft must reject overflowing integer values. */
+    snprintf(cmd, sizeof cmd, "%s XDG_CONFIG_HOME='%s' ./corbie --host http://127.0.0.1:1 -m x --draft 99999999999999999999 -p hi >/dev/null 2>&1", clean_env, cfg);
+    CHECK(system(cmd) != 0);
+
+    unlink(victim); unlink(badjson); unlink(ext);
+    snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);
+    CHECK(system(cmd) == 0);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     memset(&g_cfg, 0, sizeof g_cfg);
@@ -4926,7 +4994,7 @@ int main(void) {
         { "text_tool_calls", test_text_tool_calls }, { "tools", test_tools }, { "write preview", test_write_preview }, { "fold head", test_fold_head }, { "scrollback spill", test_sb_spill }, { "modes", test_modes },
         { "close button", test_close_x }, { "queue", test_queue }, { "skills", test_skills }, { "files", test_files }, { "http", test_http },
         { "web", test_web }, { "model_info", test_model_info }, { "transcript", test_transcript },
-        { "config merge", test_config_merge }, { "effort", test_effort }, { "suggest", test_suggest }, { "advisor", test_advisor }, { "provider", test_provider }, { "cc stream", test_cc_stream }, { "hosts", test_hosts }, { "base64", test_base64 }, { "gzip round trip", test_gzip_round_trip }, { "gzip verdicts", test_gzip_judge }, { "gzip setting", test_gzip_setting }, { "service tier", test_service_tier }, { "orchestrate", test_orchestrate }, { "workflow", test_workflow }, { "goal", test_goal }, { "agent log", test_agent_log }, { "strip", test_strip }, { "paste", test_paste }, { "paste more", test_paste_more }, { "wellformed", test_wellformed }, { "copy key", test_copy_key }, { "notcurses pure", test_nc_pure }, { "ui security", test_ui_security_fixes }, { "word wrap", test_wrap }, { "menu rows", test_menu_rows }, { "themes", test_theme }, { "title", test_title }, { "worktree", test_worktree }, { "repo index", test_repo_index }, { "codeindex lib", test_codeindex_lib }, { "tools hardening", test_tools_hardening }, { "net util fixes", test_net_util_fixes },
+        { "config merge", test_config_merge }, { "effort", test_effort }, { "suggest", test_suggest }, { "advisor", test_advisor }, { "provider", test_provider }, { "cc stream", test_cc_stream }, { "hosts", test_hosts }, { "base64", test_base64 }, { "gzip round trip", test_gzip_round_trip }, { "gzip verdicts", test_gzip_judge }, { "gzip setting", test_gzip_setting }, { "service tier", test_service_tier }, { "orchestrate", test_orchestrate }, { "workflow", test_workflow }, { "goal", test_goal }, { "agent log", test_agent_log }, { "strip", test_strip }, { "paste", test_paste }, { "paste more", test_paste_more }, { "wellformed", test_wellformed }, { "copy key", test_copy_key }, { "notcurses pure", test_nc_pure }, { "ui security", test_ui_security_fixes }, { "word wrap", test_wrap }, { "menu rows", test_menu_rows }, { "themes", test_theme }, { "title", test_title }, { "worktree", test_worktree }, { "repo index", test_repo_index }, { "codeindex lib", test_codeindex_lib }, { "tools hardening", test_tools_hardening }, { "net util fixes", test_net_util_fixes }, { "core fixes", test_core_fixes },
     };
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
         int before = g_fail;

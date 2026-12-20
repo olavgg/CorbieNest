@@ -198,7 +198,7 @@ tests/test_unit: tests/test_unit.c $(LIBOBJ) src/common.h $(CI_HDR)
 # on request, with `make test-integration`.
 test: test-unit
 
-test-unit: tests/test_unit
+test-unit: corbie tests/test_unit
 	./tests/test_unit
 
 test-integration: corbie
