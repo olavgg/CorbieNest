@@ -12,8 +12,9 @@ struct repo_index {
     codeindex *ci;
 };
 
-static void corbie_cache_dir(char *out, size_t n) {
-    snprintf(out, n, "%s/index", config_dir());
+static bool corbie_cache_dir(char *out, size_t n) {
+    int k = snprintf(out, n, "%s/index", config_dir());
+    return k > 0 && (size_t)k < n;
 }
 
 static int corbie_embed_cb(const char *model, const char *const *inputs, int n,
@@ -31,7 +32,7 @@ static void sync_embed_cfg(repo_index *idx) {
 
 repo_index *repo_index_open(const char *root) {
     char cdir[1100];
-    corbie_cache_dir(cdir, sizeof cdir);
+    if (!corbie_cache_dir(cdir, sizeof cdir)) return NULL;
     ci_options opts = {
         .cache_dir = cdir,
         .embed_model = g_cfg.index_embed,
@@ -61,7 +62,7 @@ void repo_index_mark_dirty(repo_index *idx, const char *path) {
 
 void repo_index_clear_cache(const char *root) {
     char cdir[1100];
-    corbie_cache_dir(cdir, sizeof cdir);
+    if (!corbie_cache_dir(cdir, sizeof cdir)) return;
     codeindex_clear_cache(root, cdir);
 }
 
@@ -93,6 +94,7 @@ void repo_index_symbol(repo_index *idx, const char *name, const char *file_hint,
 }
 
 void repo_index_stats(const repo_index *idx, idx_stats *st) {
+    if (!st) return;
     memset(st, 0, sizeof *st);
     if (!idx) return;
     ci_stats cs;
@@ -121,8 +123,6 @@ void repo_index_embed_clear(repo_index *idx) {
 }
 
 /* Pure test helpers forwarded to lib/codeindex */
-const char *sym_kind_name(sym_kind k) { return ci_sym_kind_name((ci_sym_kind)k); }
-int         sym_kind_parse(const char *s) { return ci_sym_kind_parse(s); }
 int         idx_tokenize_code(const char *text, size_t len, char **out, int max) { return ci_tokenize_code(text, len, out, max); }
 bool        idx_gitignore_match(const char *rules, const char *rel_path, bool is_dir) { return ci_gitignore_match(rules, rel_path, is_dir); }
 

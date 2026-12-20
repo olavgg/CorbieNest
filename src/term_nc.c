@@ -10,6 +10,7 @@
 #define _GNU_SOURCE   /* notcurses.h declares wcwidth() behind it */
 #include "common.h"
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,18 +48,18 @@ size_t nc_sgr_parse(const char *s, size_t n, nc_style *st) {
     if (n < 2 || s[0] != 0x1b || s[1] != '[') return 0;
     if (n > 2 && strchr("?<=>", s[2])) {   /* private sequences (modes) are not SGR: skip them */
         size_t i = 3;
-        while (i < n && (s[i] < 0x40 || s[i] > 0x7e)) i++;
+        while (i < n && ((unsigned char)s[i] < 0x40 || (unsigned char)s[i] > 0x7e)) i++;
         return i < n ? i + 1 : n;
     }
     size_t i = 2;
-    while (i < n && (s[i] < 0x40 || s[i] > 0x7e)) i++;   /* parameters and intermediates: 0x20..0x3f */
+    while (i < n && ((unsigned char)s[i] < 0x40 || (unsigned char)s[i] > 0x7e)) i++;   /* parameters and intermediates: 0x20..0x3f */
     if (i >= n) return n;                               /* unterminated: the rest is the escape */
-    if (s[i] != 'm' || !st) return i + 1;
+    if (s[i] != 'm' || !st || memchr(s + 2, ':', i - 2)) return i + 1;   /* sub-parameters (4:3, 38:2::...): skip */
     int p[32], np = 0, cur = -1;
     for (size_t k = 2; k < i; k++) {
         char c = s[k];
         if (c >= '0' && c <= '9') { cur = (cur < 0 ? 0 : cur) * 10 + (c - '0'); if (cur > 9999) cur = 9999; }
-        else if (c == ';' || c == ':') { if (np < 32) p[np++] = cur < 0 ? 0 : cur; cur = -1; }
+        else if (c == ';') { if (np < 32) p[np++] = cur < 0 ? 0 : cur; cur = -1; }
     }
     if (np < 32) p[np++] = cur < 0 ? 0 : cur;
     for (int k = 0; k < np; k++) {
@@ -75,27 +76,25 @@ size_t nc_sgr_parse(const char *s, size_t n, nc_style *st) {
         else if (v == 23) st->styles &= ~NC_ST_ITALIC;
         else if (v == 24) st->styles &= ~NC_ST_UNDER;
         else if (v == 27) st->styles &= ~NC_ST_REVERSE;
-        else if (v >= 30 && v <= 37) { unsigned rgb; st->fg = theme_fg_code(v, &rgb) ? rgb : NC_BASE[v - 30]; }
+        else if (v >= 30 && v <= 37) { unsigned rgb = 0; theme_fg_code(v, &rgb); st->fg = rgb; }
         else if (v == 39) st->fg = NC_DEFAULT;
         else if (v >= 40 && v <= 47) st->bg = NC_BASE[v - 40];
         else if (v == 49) st->bg = NC_DEFAULT;
-        else if (v >= 90 && v <= 97) { unsigned rgb; st->fg = theme_fg_code(v, &rgb) ? rgb : NC_BASE[v - 90 + 8]; }
+        else if (v >= 90 && v <= 97) { unsigned rgb = 0; theme_fg_code(v, &rgb); st->fg = rgb; }
         else if (v >= 100 && v <= 107) st->bg = NC_BASE[v - 100 + 8];
         else if (v == 38 || v == 48) {
             unsigned *dst = v == 38 ? &st->fg : &st->bg;
             if (k + 2 < np && p[k + 1] == 5) { *dst = v == 38 && p[k + 2] == 208 ? g_theme->accent : nc_color256(p[k + 2]); k += 2; }
             else if (k + 4 < np && p[k + 1] == 2) {
-                *dst = ((unsigned)(p[k + 2] & 255) << 16) | ((unsigned)(p[k + 3] & 255) << 8) | (unsigned)(p[k + 4] & 255);
+                unsigned r = (unsigned)(p[k + 2] < 0 ? 0 : p[k + 2] > 255 ? 255 : p[k + 2]);
+                unsigned g = (unsigned)(p[k + 3] < 0 ? 0 : p[k + 3] > 255 ? 255 : p[k + 3]);
+                unsigned b = (unsigned)(p[k + 4] < 0 ? 0 : p[k + 4] > 255 ? 255 : p[k + 4]);
+                *dst = (r << 16) | (g << 8) | b;
                 k += 4;
             } else break;   /* malformed: the rest is not ours to guess at */
         }
     }
     return i + 1;
-}
-
-/* one character of the conversation, as drawn: its UTF-8 (a base character and its combining marks) */
-static size_t utf8_len(unsigned char c) {
-    return c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 1;
 }
 
 /* Columns of a code point: wide East Asian and emoji take two, combining marks none. A table, not
@@ -112,12 +111,17 @@ static int cp_width(unsigned cp) {
 /* the code point at s (len bytes, a whole sequence), or 0xFFFD when it is not valid UTF-8 */
 static unsigned utf8_cp(const char *s, size_t len) {
     const unsigned char *p = (const unsigned char *)s;
-    if (len == 1) return p[0];
+    if (len == 0) return 0xFFFD;
+    size_t want = u8_char_len(p[0]);
+    if (len != want) return 0xFFFD;
+    if (len == 1) return p[0] < 0x80 ? p[0] : 0xFFFD;
     unsigned cp = len == 2 ? (p[0] & 0x1F) : len == 3 ? (p[0] & 0x0F) : (p[0] & 0x07);
     for (size_t i = 1; i < len; i++) {
         if ((p[i] & 0xC0) != 0x80) return 0xFFFD;
         cp = (cp << 6) | (p[i] & 0x3F);
     }
+    if ((len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000)) return 0xFFFD;
+    if ((cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF) return 0xFFFD;
     return cp;
 }
 
@@ -128,16 +132,22 @@ int nc_cells(const char *s, size_t n, nc_cell *out, int max, nc_style *st) {
     if (!st) st = &local;
     while (i < n) {
         unsigned char c = (unsigned char)s[i];
-        if (c == 0x1b) { size_t u = nc_sgr_parse(s + i, n - i, st); i += u ? u : 1; continue; }
+        if (c == 0x1b) {
+            size_t u = nc_sgr_parse(s + i, n - i, st);
+            if (!u) u = term_esc_skip(s + i, n - i);
+            i += u ? u : 1; continue;
+        }
         if (c == '\t') {   /* to the next tab stop, in cells of this line */
             int stop = 8 - (cnt % 8);
             for (int k = 0; k < stop; k++, cnt++) if (out && cnt < max) { memcpy(out[cnt].egc, " ", 2); out[cnt].w = 1; out[cnt].st = *st; }
             i++; continue;
         }
         if (c < 0x20 || c == 0x7f) { i++; continue; }   /* CR, BEL and the rest are not drawn */
-        size_t len = utf8_len(c);
+        if (c >= 0x80 && c <= 0x9f) { size_t u = term_esc_skip(s + i, n - i); i += u ? u : 1; continue; }   /* raw C1 control/introducer */
+        size_t len = u8_char_len(c);
         if (i + len > n) len = n - i;
         unsigned cp = utf8_cp(s + i, len);
+        if (cp >= 0x80 && cp <= 0x9f) { size_t u = term_esc_skip(s + i, n - i); i += u ? u : len; continue; }   /* UTF-8 C1 control */
         int cw = cp == 0xFFFD ? 1 : cp_width(cp);
         if (cw == 0 && cnt > 0) {   /* a combining mark belongs to the cell before it */
             if (out && cnt - 1 < max) { size_t have = strlen(out[cnt - 1].egc); if (have + len < sizeof out[0].egc) memcpy(out[cnt - 1].egc + have, s + i, len), out[cnt - 1].egc[have + len] = 0; }
@@ -145,7 +155,8 @@ int nc_cells(const char *s, size_t n, nc_cell *out, int max, nc_style *st) {
         }
         if (cw == 0) cw = 1;
         if (out && cnt < max) {
-            memcpy(out[cnt].egc, s + i, len); out[cnt].egc[len] = 0;
+            if (cp == 0xFFFD) { memcpy(out[cnt].egc, "\xef\xbf\xbd", 4); }
+            else { memcpy(out[cnt].egc, s + i, len); out[cnt].egc[len] = 0; }
             out[cnt].w = (unsigned char)cw; out[cnt].st = *st;
         }
         cnt++; i += len;
@@ -163,14 +174,18 @@ int nc_line_rows(const nc_cell *c, int n, int width) {
     return rows;
 }
 
-int nc_text_width(const char *s) {
+static int nc_text_width_n(const char *s, size_t n) {
     int w = 0;
-    size_t n = strlen(s);
-    nc_cell *tmp = xmalloc(sizeof *tmp * (n + 1));
-    int cnt = nc_cells(s, n, tmp, (int)n, NULL);
+    int cnt = nc_cells(s, n, NULL, 0x7fffffff, NULL);
+    nc_cell *tmp = xmalloc(sizeof *tmp * (size_t)(cnt ? cnt : 1));
+    cnt = nc_cells(s, n, tmp, cnt, NULL);
     for (int i = 0; i < cnt; i++) w += tmp[i].w;
     free(tmp);
     return w;
+}
+
+int nc_text_width(const char *s) {
+    return nc_text_width_n(s, strlen(s));
 }
 
 /* Does this key copy a highlight? Ctrl+C, or Cmd+C (super), where the terminal passes it on. A letter with Ctrl
@@ -195,7 +210,6 @@ void   nc_render_soon(void) {}
 void   nc_banner_set(const char **lines, int n, int bw, bool on) { (void)lines; (void)n; (void)bw; (void)on; }
 bool   nc_banner_open(void) { return false; }
 void   nc_overlay_set(const char *text) { (void)text; }
-bool   nc_overlay_open(void) { return false; }
 void   nc_output(void) {}
 void   nc_clear(void) {}
 bool   nc_scrolled_back(void) { return false; }
@@ -345,31 +359,12 @@ static void ed_insert(const char *s, size_t n) {
     memcpy(g_ed + g_cur, s, n);
     g_len += n; g_cur += n; g_ed[g_len] = 0;
 }
-static size_t ed_prev(size_t at) {   /* the start of the character before `at` */
-    if (at == 0) return 0;
-    at--;
-    while (at > 0 && ((unsigned char)g_ed[at] & 0xC0) == 0x80) at--;
-    return at;
-}
-static size_t ed_next(size_t at) {
-    if (at >= g_len) return g_len;
-    at++;
-    while (at < g_len && ((unsigned char)g_ed[at] & 0xC0) == 0x80) at++;
-    return at;
-}
 static void ed_delete(size_t from, size_t to) {
     memmove(g_ed + from, g_ed + to, g_len - to);
     g_len -= to - from; g_cur = from; g_ed[g_len] = 0;
 }
 static size_t ed_line_start(size_t at) { while (at > 0 && g_ed[at - 1] != '\n') at--; return at; }
 static size_t ed_line_end(size_t at) { while (at < g_len && g_ed[at] != '\n') at++; return at; }
-static int utf8_put(unsigned cp, char *b) {
-    if (cp < 0x80) { b[0] = (char)cp; return 1; }
-    if (cp < 0x800) { b[0] = (char)(0xC0 | (cp >> 6)); b[1] = (char)(0x80 | (cp & 0x3F)); return 2; }
-    if (cp < 0x10000) { b[0] = (char)(0xE0 | (cp >> 12)); b[1] = (char)(0x80 | ((cp >> 6) & 0x3F)); b[2] = (char)(0x80 | (cp & 0x3F)); return 3; }
-    b[0] = (char)(0xF0 | (cp >> 18)); b[1] = (char)(0x80 | ((cp >> 12) & 0x3F)); b[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); b[3] = (char)(0x80 | (cp & 0x3F));
-    return 4;
-}
 
 /* ---------- keys ---------- */
 static int nc_key_code(const ncinput *ni) {
@@ -491,19 +486,7 @@ static bool sel_copy_key(const ncinput *ni) {
 static void sel_copy(sel_pt a, sel_pt b) {
     char *t = sel_text(a, b);
     if (!t || !*t) { free(t); return; }
-    size_t n = strlen(t);
-    char *enc = base64_encode(t, n);
-    if (enc) {
-        sbuf osc; sb_init(&osc);
-        sb_printf(&osc, "\x1b]52;c;%s\x07", enc);   /* the terminal's clipboard (OSC 52) */
-        term_write_tty(osc.data, osc.len);   /* whole: a dprintf cut short by a full non-blocking tty left the sequence open */
-        sb_free(&osc);
-        free(enc);
-    }
-    if (access("/usr/bin/pbcopy", X_OK) == 0) {   /* and the macOS one, for terminals that ignore OSC 52 */
-        FILE *f = popen("/usr/bin/pbcopy", "w");
-        if (f) { fwrite(t, 1, n, f); pclose(f); }
-    }
+    term_copy_clipboard(t, strlen(t));
     free(t);
 }
 
@@ -543,13 +526,13 @@ static void nc_mouse(const ncinput *ni) {
         if (!g_sel_moved) {
             sel_clear();
             if (g_pane_epoch != term_sb_epoch()) return;
-            int line = (ni->y >= 0 && ni->y < g_pane_cap) ? g_pane_line[ni->y] : -1;
+            int line = (ni->y >= 0 && ni->y < g_field_top && ni->y < g_pane_cap) ? g_pane_line[ni->y] : -1;
             if (line < 0) return;
             int nb = term_fold_toggle(line);   /* the body lines flipped; -1 when the row is no fold's head */
             if (nb < 0) return;
             if (nb > 0 && g_top > 0) {   /* scrolled back: the head keeps its place on the screen */
-                int d = 0;
-                for (int i = line + 1; i <= line + nb; i++) d += sb_line_rows(i);
+                int d = 0, total = term_sb_nlines();
+                for (int i = line + 1; i <= line + nb && i < total; i++) d += sb_line_rows(i);
                 g_top += term_sb_hidden(line + 1) ? -d : d;
                 if (g_top < 0) g_top = 0;
             }
@@ -605,6 +588,7 @@ static const int PM_END[6]   = { 27, '[', '2', '0', '1', '~' };
 #define PM_MAX 16
 static bool g_pm_in;                   /* inside the pasted text */
 static int g_pm_held[6], g_pm_nheld;   /* keys that may be a marker, not yet told apart */
+static double g_pm_held_at;            /* monotonic time when the first held key arrived */
 static sbuf g_pm_text;                 /* the text of the paste being read */
 static char *g_pq[PM_MAX];             /* the pastes, in the order their NK_PASTE keys were queued */
 static int g_pq_head, g_pq_n;
@@ -650,14 +634,15 @@ static void pm_text(int k) {
         return;
     }
     if (k >= 0x110000) return;
-    char b[4]; int n = utf8_put((unsigned)k, b);
+    char b[4]; int n = u8_encode((unsigned)k, b);
     sb_append(&g_pm_text, b, (size_t)n);
 }
 
 static void pm_queue_paste(void) {
-    if (g_pq_n >= PM_MAX || g_kq_n >= KQ_MAX) return;   /* no room: the paste is dropped */
+    if (g_pq_n >= PM_MAX || g_kq_n >= KQ_MAX) { sb_free(&g_pm_text); return; }   /* no room: the paste is dropped */
     size_t cl = 0;
     char *text = paste_clean(g_pm_text.data ? g_pm_text.data : "", g_pm_text.data ? g_pm_text.len : 0, &cl);
+    sb_free(&g_pm_text);
     g_pq[(g_pq_head + g_pq_n++) % PM_MAX] = text;
     g_kq[(g_kq_head + g_kq_n++) % KQ_MAX] = NK_PASTE;
 }
@@ -667,6 +652,7 @@ static bool pm_feed(int k) {
     for (;;) {
         if (!g_pm_in) {
             if (g_pm_nheld < 6 && k == PM_START[g_pm_nheld]) {
+                if (g_pm_nheld == 0) g_pm_held_at = now_s();
                 g_pm_held[g_pm_nheld++] = k;
                 if (g_pm_nheld == 6) { g_pm_nheld = 0; g_pm_in = true; sb_free(&g_pm_text); sb_init(&g_pm_text); }
                 return true;
@@ -691,8 +677,16 @@ static bool pm_feed(int k) {
     }
 }
 
+static void pm_flush_held(void) {
+    if (!g_pm_in && g_pm_nheld && now_s() - g_pm_held_at >= 0.04) {
+        for (int i = 0; i < g_pm_nheld; i++) key_out(g_pm_held[i]);
+        g_pm_nheld = 0;
+    }
+}
+
 static int nc_getkey(int ms) {
     if (!g_nc) return NK_NONE;
+    pm_flush_held();
     if (g_kq_n) return kq_take();
     nc_flush_due();
     int fd = notcurses_inputready_fd(g_nc);
@@ -700,7 +694,7 @@ static int nc_getkey(int ms) {
     fd_set rf; FD_ZERO(&rf); FD_SET(fd, &rf);
     struct timeval tv = { ms / 1000, (ms % 1000) * 1000 };
     int r = select(fd + 1, &rf, NULL, NULL, &tv);
-    if (r <= 0) return NK_NONE;
+    if (r <= 0) { pm_flush_held(); return g_kq_n ? kq_take() : NK_NONE; }
     for (;;) {
         ncinput ni; memset(&ni, 0, sizeof ni);
         uint32_t id = notcurses_get_nblock(g_nc, &ni);
@@ -712,7 +706,7 @@ static int nc_getkey(int ms) {
             nc_render_soon();
             continue;
         }
-        if (g_sel_on && sel_copy_key(&ni)) {   /* Ctrl+C (Linux) or Cmd+C (macOS, where the terminal passes it on): copy the highlight */
+        if (g_sel_on && g_sel_epoch == term_sb_epoch() && sel_copy_key(&ni)) {   /* Ctrl+C (Linux) or Cmd+C (macOS, where the terminal passes it on): copy the highlight */
             sel_copy(g_sel_a, g_sel_b);
             continue;
         }
@@ -722,10 +716,7 @@ static int nc_getkey(int ms) {
         if (g_sel_on) { g_sel_on = false; nc_render_soon(); }   /* a key ends the highlight */
         key_out(k);
     }
-    if (!g_pm_in && g_pm_nheld) {                   /* an Esc on its own, held for a marker: it is a key after all */
-        for (int i = 0; i < g_pm_nheld; i++) key_out(g_pm_held[i]);
-        g_pm_nheld = 0;
-    }
+    pm_flush_held();
     return g_kq_n ? kq_take() : NK_SKIP;
 }
 
@@ -822,7 +813,7 @@ static void draw_pane(int view) {
     g_pane_epoch = -1;
     if (view <= 0) return;
     if (view > g_pane_cap) { g_pane_line = xrealloc(g_pane_line, sizeof *g_pane_line * (size_t)view); g_pane_cap = view; }
-    for (int y = 0; y < view; y++) g_pane_line[y] = -1;
+    for (int y = 0; y < g_pane_cap; y++) g_pane_line[y] = -1;
     if (view * g_cols > g_pane_cells_n) { g_pane_cells = xrealloc(g_pane_cells, sizeof *g_pane_cells * (size_t)(view * g_cols)); g_pane_cells_n = view * g_cols; }
     for (int k = 0; k < view * g_cols; k++) g_pane_cells[k] = (pane_cell){ -1, -1, { NC_DEFAULT, NC_DEFAULT, 0 }, "" };
     typedef struct { nc_cell *c; int n; int rows; int idx; } lline;
@@ -916,13 +907,8 @@ static int field_height(void) {
     return (rows > FIELD_MAX ? FIELD_MAX : rows) + 2;
 }
 
-/* where the editor's caret cell is drawn this frame (-1: none shows); the hardware cursor is parked there */
-static int g_caret_y = -1, g_caret_x = -1;
-static bool g_hwcur = false;           /* the hardware cursor is enabled */
-
 static void draw_field(int top) {
     int width = field_text_width();
-    g_caret_y = -1;
     int rows, cr, cc;
     field_layout(width, &rows, &cr, &cc);
     int nrows = 0; size_t *starts = field_starts(width, &nrows);
@@ -983,15 +969,34 @@ static void draw_field(int top) {
             if (here && shows) { nc_style st = { C_BAR_A, C_TEXT, 0 }; paint(g_std, &st, C_BAR_A, C_TEXT); ncplane_putstr_yx(g_std, y, x, " "); }
             at++; continue;   /* the row changes where the walker says: the next row starts after it */
         }
-        size_t len = utf8_len(ch);
+        size_t len = u8_char_len(ch);
         if (at + len > g_len) len = g_len - at;
-        nc_cell cell; int w = nc_cells(g_ed + at, len, &cell, 1, NULL) ? cell.w : 1;
         bool inmention = false;
         for (int q = 0; q < nm; q++) if (at >= ms[q][0] && at < ms[q][1]) { inmention = true; break; }
         int tk = 0;
         for (size_t q = 0; q < np; q++) if (at >= ps[q][0] && at < ps[q][1]) { tk = pk[q]; break; }
+        if (ch == '\t') {
+            if (shows) {
+                nc_style st = here ? (nc_style){ C_BAR_A, C_TEXT, 0 } : tk ? (nc_style){ C_BAR_A, C_TEXT, 0 } : (nc_style){ inmention ? C_MENTION : ink, NC_DEFAULT, 0 };
+                paint(g_std, &st, ink, C_FIELD_BG);
+                ncplane_putstr_yx(g_std, y, x, " ");
+                if (tk && y >= 0 && y < g_rows && x >= 0 && x < g_cols) g_tokmap[(size_t)y * (size_t)g_cols + (size_t)x] = (unsigned char)tk;
+            }
+            col += 1; at += len; continue;
+        }
+        nc_cell cell; memset(&cell, 0, sizeof cell);
+        if (!nc_cells(g_ed + at, len, &cell, 1, NULL) || !cell.egc[0]) {
+            if (shows) {
+                nc_style st = here ? (nc_style){ C_BAR_A, C_TEXT, 0 } : tk ? (nc_style){ C_BAR_A, C_TEXT, 0 } : (nc_style){ inmention ? C_MENTION : ink, NC_DEFAULT, 0 };
+                paint(g_std, &st, ink, C_FIELD_BG);
+                ncplane_putstr_yx(g_std, y, x, " ");
+                if (tk && y >= 0 && y < g_rows && x >= 0 && x < g_cols) g_tokmap[(size_t)y * (size_t)g_cols + (size_t)x] = (unsigned char)tk;
+            }
+            col += 1; at += len; continue;
+        }
+        int w = cell.w;
         if (shows) {
-            /* the caret is a light cell with a dark letter (reverse video does not show here, and the hardware cursor is not moved: see nc_render); a paste token is the same look */
+            /* the caret is a light cell with a dark letter (reverse video does not show here) ; a paste token is the same look */
             nc_style st = here ? (nc_style){ C_BAR_A, C_TEXT, 0 } : tk ? (nc_style){ C_BAR_A, C_TEXT, 0 } : (nc_style){ inmention ? C_MENTION : ink, NC_DEFAULT, 0 };
             paint(g_std, &st, ink, C_FIELD_BG);
             ncplane_putstr_yx(g_std, y, x, cell.egc);
@@ -1107,7 +1112,9 @@ void nc_banner_set(const char **lines, int n, int bw, bool on) {
 bool nc_banner_open(void) { return g_bn_on; }
 static void nc_banner_close(void) { nc_banner_set(NULL, 0, 0, false); }
 static void draw_banner(void) {
-    int region = g_field_top, top = (region - g_bn_n) / 2, left = (g_cols - g_bn_bw) / 2;
+    int region = g_field_top;
+    if (g_bn_n <= 0 || region < g_bn_n || g_cols < g_bn_bw) { g_bn_xr = g_bn_xc0 = g_bn_xc1 = -1; return; }
+    int top = (region - g_bn_n) / 2, left = (g_cols - g_bn_bw) / 2;
     if (top < 0) top = 0;
     if (left < 0) left = 0;
     g_bn_xr = top; close_x_cols(left, g_bn_bw, &g_bn_xc0, &g_bn_xc1);
@@ -1132,44 +1139,45 @@ void nc_overlay_set(const char *text) {
         for (int i = 0; i < n; i++) {
             const char *e = strchr(p, '\n'); size_t len = e ? (size_t)(e - p) : strlen(p);
             sb_init(&g_ov_lines[i]); sb_append(&g_ov_lines[i], p, len);
-            int w = nc_cells(p, len, NULL, 0x7fffffff, NULL);
+            int w = nc_text_width_n(p, len);
             if (w > g_ov_w) g_ov_w = w;
             g_ov_n++;
             if (!e) break;
             p = e + 1;
         }
-        int cap = g_cols - 8; if (g_ov_w > cap) g_ov_w = cap > 1 ? cap : 1;
         g_ov_on = g_ov_n > 0;
     }
     nc_render_soon();
 }
-bool nc_overlay_open(void) { return g_ov_on; }
 static void draw_overlay(void) {
-    int H = g_ov_n + 2, W = g_ov_w + 4, region = g_field_top;
+    int cap = g_cols - 8; if (cap < 1) cap = 1;
+    int ov_w = g_ov_w > cap ? cap : g_ov_w;
+    int H = g_ov_n + 2, W = ov_w + 4, region = g_field_top;
     if (W > g_cols || H > region) return;
     int top = (region - H) / 2, left = (g_cols - W) / 2;
     if (top < 0) top = 0;
     if (left < 0) left = 0;
     for (int r = 0; r < H; r++) fill_row(top + r, left, left + W, C_BAR_A, false);
     nc_style carry = { NC_DEFAULT, NC_DEFAULT, 0 };
-    char edge[3 * (size_t)W + 8];   /* "╭" + (W - 2) * "─" + "╮", three bytes each */
-    snprintf(edge, sizeof edge, "╭");
-    for (int i = 0; i < W - 2; i++) strcat(edge, "─");
-    strcat(edge, "╮");
-    put_text(top, left, edge, W, C_RULE, C_BAR_A, false, &carry);
+    sbuf edge; sb_init(&edge);
+    sb_puts(&edge, "╭");
+    for (int i = 0; i < W - 2; i++) sb_puts(&edge, "─");
+    sb_puts(&edge, "╮");
+    put_text(top, left, edge.data, W, C_RULE, C_BAR_A, false, &carry);
     if (W >= 12) { int c0, c1; close_x_cols(left, W, &c0, &c1); draw_close_x(top, c0, C_BAR_A, 1); }   /* in the top border, as the banner's box has it */
     for (int i = 0; i < g_ov_n; i++) {
         int y = top + 1 + i;
         put_text(y, left, "│ ", 2, C_RULE, C_BAR_A, false, &carry);
         nc_style c2 = { NC_DEFAULT, NC_DEFAULT, 0 };
-        put_text(y, left + 2, g_ov_lines[i].data ? g_ov_lines[i].data : "", g_ov_w, NC_DEFAULT, C_BAR_A, false, &c2);
+        put_text(y, left + 2, g_ov_lines[i].data ? g_ov_lines[i].data : "", ov_w, NC_DEFAULT, C_BAR_A, false, &c2);
         put_text(y, left + W - 2, " │", 2, C_RULE, C_BAR_A, false, &carry);
     }
-    edge[0] = 0;
-    strcat(edge, "╰");
-    for (int i = 0; i < W - 2; i++) strcat(edge, "─");
-    strcat(edge, "╯");
-    put_text(top + H - 1, left, edge, W, C_RULE, C_BAR_A, false, &carry);
+    sb_clear(&edge);
+    sb_puts(&edge, "╰");
+    for (int i = 0; i < W - 2; i++) sb_puts(&edge, "─");
+    sb_puts(&edge, "╯");
+    put_text(top + H - 1, left, edge.data, W, C_RULE, C_BAR_A, false, &carry);
+    sb_free(&edge);
 }
 
 /* the agents strip: one row per running sub-agent, the selected one on a dark band */
@@ -1282,14 +1290,11 @@ static int sug_height(int avail) {
 static void draw_suggest(int y, int h) {
     if (h < 2) return;
     int show = h - 1;
-    if (g_sug_sel >= 0 && g_sug_sel < g_sug_top) g_sug_top = g_sug_sel;
-    if (g_sug_sel >= g_sug_top + show) g_sug_top = g_sug_sel - show + 1;
-    if (g_sug_top > g_sug_n - show) g_sug_top = g_sug_n - show;
-    if (g_sug_top < 0) g_sug_top = 0;
+    g_sug_top = term_sug_clamp(g_sug_n, g_sug_sel, g_sug_top, show);
     for (int r = 0; r < h; r++) fill_row(y + r, 0, g_cols, C_MENU, false);
     int namew = 0;
     for (int i = g_sug_top; i < g_sug_top + show; i++) {
-        int l = (int)strlen(g_sug_items[i].text);
+        int l = nc_text_width(g_sug_items[i].text);
         if (l > namew) namew = l;
     }
     if (namew > g_cols / 2) namew = g_cols / 2;
@@ -1338,7 +1343,6 @@ void nc_render(void) {
     unsigned r = 0, c = 0;
     ncplane_dim_yx(g_std, &r, &c);
     g_rows = (int)r; g_cols = (int)c;
-    g_caret_y = -1;
     g_mx_kind = 0;   /* the modals below set it again */
     g_pill_y = -1;
     tok_clear();
@@ -1369,11 +1373,6 @@ void nc_render(void) {
         if (g_bn_on) draw_banner();
         if (g_pv_on) draw_pasteview();
     }
-    /* the hardware cursor sits on the caret, so it blinks where the input is — also while the model
-     * works (the field keeps the text typed then). A menu has its own keys: no cursor there. */
-    if (g_caret_y >= 0 && !g_menu_on && !g_pv_on && g_caret_y < g_rows && g_caret_x < g_cols) {
-        notcurses_cursor_enable(g_nc, g_caret_y, g_caret_x); g_hwcur = true;
-    } else if (g_hwcur) { notcurses_cursor_disable(g_nc); g_hwcur = false; }
     notcurses_render(g_nc);
 }
 
@@ -1410,9 +1409,13 @@ static void tty_drain_quiet(void) {
         int ms = left < 0.06 ? (int)(left * 1000) : 60;
         fd_set rf; FD_ZERO(&rf); FD_SET(STDIN_FILENO, &rf);
         struct timeval tv = { 0, ms * 1000 };
-        if (select(STDIN_FILENO + 1, &rf, NULL, NULL, &tv) <= 0) break;   /* quiet: done */
+        int r = select(STDIN_FILENO + 1, &rf, NULL, NULL, &tv);
+        if (r < 0) { if (errno == EINTR) continue; break; }
+        if (r == 0) break;   /* quiet: done */
         char junk[512];
-        if (read(STDIN_FILENO, junk, sizeof junk) <= 0) break;
+        ssize_t got = read(STDIN_FILENO, junk, sizeof junk);
+        if (got < 0) { if (errno == EINTR) continue; break; }
+        if (got == 0) break;
     }
 }
 
@@ -1442,7 +1445,9 @@ static bool nc_probe(const notcurses_options *o) {
     int st = 0;
     bool back = false;
     while (!back) {
-        if (waitpid(pid, &st, WNOHANG) == pid) { back = true; break; }
+        pid_t w = waitpid(pid, &st, WNOHANG);
+        if (w == pid) { back = true; break; }
+        if (w < 0 && errno != EINTR) { back = true; break; }
         if (now_s() - t0 > NC_PROBE_MS / 1000.0) break;
         usleep(10000);
     }
@@ -1454,14 +1459,14 @@ static bool nc_probe(const notcurses_options *o) {
         return true;
     }
     kill(pid, SIGKILL);
-    waitpid(pid, &st, 0);
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     if (have) {   /* the terminal as it was: the ANSI UI runs on it */
         tty_drain_quiet();
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved);
     }
     int tty = open("/dev/tty", O_WRONLY | O_NOCTTY);
-    if (tty >= 0) {   /* leave the alternate screen and the keyboard mode the child pushed */
-        const char undo[] = "\x1b[<u\x1b[>4m\x1b[?1049l";
+    if (tty >= 0) {   /* leave mouse, keyboard, paste, cursor and alternate screen modes the child pushed */
+        static const char undo[] = TERM_FATAL_UNDO;
         if (write(tty, undo, sizeof undo - 1) < 0) { /* nothing more to do */ }
         close(tty);
     }
@@ -1522,7 +1527,10 @@ bool nc_start(void) {
     if (tcgetattr(STDIN_FILENO, &tios) == 0) { tios.c_lflag &= ~(tcflag_t)IEXTEN; (void)tcsetattr(STDIN_FILENO, TCSANOW, &tios); }
     fputs("\x1b[?2004h", g_nc_out); fflush(g_nc_out);   /* bracketed paste on for the session: a paste comes as one marked block (see the paste section) */
     (void)notcurses_mice_enable(g_nc, NCMICE_BUTTON_EVENT | NCMICE_DRAG_EVENT);   /* drags too: a selection needs the moves while the button is held (press alone reports one cell) */   /* clicks (folds) and the wheel (the pane); without it the terminal keeps its own */
-    g_top = 0; g_clear_at = 0; g_pending = false; g_kq_n = 0;
+    g_top = 0; g_clear_at = 0; g_pending = false; g_kq_head = g_kq_n = 0;
+    g_pq_head = g_pq_n = 0; g_pm_in = false; g_pm_nheld = 0;
+    g_sel_on = g_sel_down = g_sel_moved = false;
+    g_pv_on = false; g_pv_req = 0; g_close_req = false; g_menu_on = false;
     notcurses_refresh(g_nc, NULL, NULL);   /* a full repaint: notcurses redraws only what changed, and echoed text is not its */
     nc_render();
     return true;
@@ -1532,7 +1540,7 @@ void nc_stop(void) {
     if (!g_nc) return;
     if (g_nc_out) { fputs("\x1b[?2004l", g_nc_out); fflush(g_nc_out); }   /* bracketed paste off (nc_start) */
     notcurses_stop(g_nc);
-    g_nc = NULL; g_std = NULL; g_hwcur = false;
+    g_nc = NULL; g_std = NULL;
     if (g_nc_out) { fclose(g_nc_out); g_nc_out = NULL; }
     free(g_draft); g_draft = NULL;
 }
@@ -1603,15 +1611,15 @@ static void fold_all_key(void) {
 static void edit_key(int k) {
     char b[4];
     switch (k) {
-        case NK_LEFT:  g_cur = ed_prev(g_cur); break;
-        case NK_RIGHT: g_cur = ed_next(g_cur); break;
+        case NK_LEFT:  g_cur = u8_prev_pos(g_ed ? g_ed : "", g_cur); break;
+        case NK_RIGHT: g_cur = u8_next_pos(g_ed ? g_ed : "", g_cur, g_len); break;
         case NK_HOME:
         case 1:        g_cur = g_len ? ed_line_start(g_cur) : 0; break;   /* Home, Ctrl-A */
         case NK_END:
         case 5:        g_cur = ed_line_end(g_cur); break;                  /* End, Ctrl-E */
         case 127:
-        case 8:        if (!tok_del(true) && g_cur > 0) ed_delete(ed_prev(g_cur), g_cur); break;
-        case NK_DEL:   if (!tok_del(false) && g_cur < g_len) ed_delete(g_cur, ed_next(g_cur)); break;
+        case 8:        if (!tok_del(true) && g_cur > 0) ed_delete(u8_prev_pos(g_ed ? g_ed : "", g_cur), g_cur); break;
+        case NK_DEL:   if (!tok_del(false) && g_cur < g_len) ed_delete(g_cur, u8_next_pos(g_ed ? g_ed : "", g_cur, g_len)); break;
         case 11: { size_t e = ed_line_end(g_cur); if (e > g_cur) ed_delete(g_cur, e); break; }   /* Ctrl-K */
         case 21: { size_t s = ed_line_start(g_cur); if (s < g_cur) ed_delete(s, g_cur); break; } /* Ctrl-U */
         case 10:       ed_insert("\n", 1); break;                            /* Ctrl-J: a newline in the line */
@@ -1628,7 +1636,7 @@ static void edit_key(int k) {
         case NK_PGUP:  g_top += pane_rows() / 2; nc_render(); break;
         case NK_PGDN:  g_top -= pane_rows() / 2; if (g_top < 0) g_top = 0; nc_render(); break;
         default:
-            if (k >= 32 && k < 0x110000) { int n = utf8_put((unsigned)k, b); ed_insert(b, (size_t)n); }
+            if (k >= 32 && k < 0x110000) { int n = u8_encode((unsigned)k, b); ed_insert(b, (size_t)n); }
             break;
     }
 }
@@ -1858,14 +1866,11 @@ static void menu_close(void) { g_menu_on = false; fflush(stdout); nc_render(); }
 
 int nc_confirm(const char *question, const char *always_label, const char *project_label, char **reason) {
     if (reason) *reason = NULL;
-    const char *labels[4] = { "Yes", always_label ? always_label : "Yes, and don't ask again this session",
-                              project_label ? project_label : "No, and tell the model what to do instead",
-                              "No, and tell the model what to do instead" };
-    const char *keys[4] = { "y", "a", project_label ? "p" : "n", "n" };
-    int nopt = project_label ? 4 : 3, no_i = nopt - 1;
-    int sel = 0, choice = -1;
-    if (!g_nc) { if (reason) *reason = NULL; return 0; }
-    while (choice < 0) {
+    const char *labels[4], *keys[4]; int no_i = 0;
+    int nopt = term_confirm_opts(always_label, project_label, labels, keys, &no_i);
+    int sel = 0, choice = -2;
+    if (!g_nc) return 0;
+    while (choice < -1) {
         menu_open(question, "↑/↓ move · Enter choose · y/a/p/n · Esc: no");
         for (int i = 0; i < nopt; i++) {
             char line[256];
@@ -1883,7 +1888,8 @@ int nc_confirm(const char *question, const char *always_label, const char *proje
         else if (k == '2' || k == 'a' || k == 'A') choice = 1;
         else if (nopt == 4 && (k == '3' || k == 'p' || k == 'P')) choice = 2;
         else if (k == '0' + nopt || k == 'n' || k == 'N') choice = no_i;
-        else if (k == 27 || k == 3 || k == 4) choice = no_i;   /* Esc, Ctrl-C, Ctrl-D: no (never yes) */
+        else if (k == 27) choice = no_i;           /* Esc: no (prompts for reason) */
+        else if (k == 3 || k == 4) choice = -1;    /* Ctrl-C, Ctrl-D: abort (no reason prompt) */
     }
     menu_close();
     int rc = choice == 0 ? 1 : choice == 1 ? 2 : (nopt == 4 && choice == 2) ? 3 : 0;
@@ -1936,17 +1942,13 @@ int nc_select(const char *title, const char **items, const char **descs, int n, 
     if (n <= 0 || !g_nc) return -1;
     char filter[128] = {0};
     int flen = 0, sel = current >= 0 && current < n ? current : 0, result = -1;
+    int *vis = xmalloc(sizeof *vis * (size_t)n);
+    int *ih = xmalloc(sizeof *ih * (size_t)n);
     for (;;) {
         /* the items that match the filter (case-insensitive substring) */
-        int vis[256], nvis = 0;
-        for (int i = 0; i < n && nvis < 256; i++) {
-            if (flen == 0) { vis[nvis++] = i; continue; }
-            char a[256], b[128]; size_t j = 0;
-            for (size_t k = 0; items[i][k] && j < sizeof a - 1; k++) a[j++] = (char)tolower((unsigned char)items[i][k]);
-            a[j] = 0; j = 0;
-            for (size_t k = 0; filter[k] && j < sizeof b - 1; k++) b[j++] = (char)tolower((unsigned char)filter[k]);
-            b[j] = 0;
-            if (strstr(a, b)) vis[nvis++] = i;
+        int nvis = 0;
+        for (int i = 0; i < n; i++) {
+            if (flen == 0 || strcasestr(items[i], filter)) vis[nvis++] = i;
         }
         if (sel >= nvis) sel = nvis > 0 ? nvis - 1 : 0;
         /* a row is the label, and under it the description indented, wrapped to the width the box can have (the box is
@@ -1954,7 +1956,6 @@ int nc_select(const char *title, const char **items, const char **descs, int n, 
          * the field, a blank row between two items with descriptions. */
         int tw = g_cols - 10; if (tw < 20) tw = 20;
         int namew = menu_label_width(items, n, tw);
-        int ih[256];
         for (int v = 0; v < nvis; v++)
             ih[v] = menu_item_rows(items[vis[v]], descs ? descs[vis[v]] : NULL, tw, namew, block, NULL, NULL, 0)
                   + (block && v > 0 && menu_item_sep(descs, vis[v - 1], vis[v]));
@@ -1996,8 +1997,9 @@ int nc_select(const char *title, const char **items, const char **descs, int n, 
         if (k == NK_UP) { if (sel > 0) sel--; continue; }
         if (k == NK_DOWN) { if (sel + 1 < nvis) sel++; continue; }
         if (k == 127 || k == 8) { if (flen > 0) { do flen--; while (flen > 0 && ((unsigned char)filter[flen] & 0xC0) == 0x80); filter[flen] = 0; sel = 0; } continue; }
-        if (k >= 32 && k < 0x110000 && flen < (int)sizeof filter - 5) { flen += utf8_put((unsigned)k, filter + flen); filter[flen] = 0; sel = 0; }
+        if (k >= 32 && k < 0x110000 && flen < (int)sizeof filter - 5) { flen += u8_encode((unsigned)k, filter + flen); filter[flen] = 0; sel = 0; }
     }
+    free(vis); free(ih);
     menu_close();
     return result;
 }

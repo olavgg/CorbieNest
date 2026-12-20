@@ -47,8 +47,11 @@ void stream_messages(stream_st *st, cJSON *msgs, int from, const char *session_i
                 cJSON *input = cJSON_IsString(args) ? cJSON_Parse(args->valuestring) : cJSON_Duplicate(args, 1);
                 if (!input) input = cJSON_CreateObject();
                 char gen[48]; const char *cid = call_id(call);
-                if (!cid || !*cid) { snprintf(gen, sizeof gen, "toolu_%d_%d", idx, st->npend); cid = gen; }
-                if (st->npend < STREAM_PEND_MAX) st->pend[st->npend++] = xstrdup(cid);
+                if (!cid || !*cid) {
+                    snprintf(gen, sizeof gen, "toolu_%d_%d", idx, st->npend);
+                    cid = gen;
+                    if (st->npend < STREAM_PEND_MAX) st->pend[st->npend++] = xstrdup(cid);
+                }
                 cJSON *t = cJSON_CreateObject();
                 cJSON_AddStringToObject(t, "type", "tool_use"); cJSON_AddStringToObject(t, "id", cid);
                 cJSON_AddStringToObject(t, "name", call_fn_name(call)); cJSON_AddItemToObject(t, "input", input);
@@ -80,7 +83,13 @@ void stream_messages(stream_st *st, cJSON *msgs, int from, const char *session_i
  * content a string or a list of text blocks. NULL (and a message on stderr) for anything else. Malloc'd. */
 char *stream_input_text(const char *line) {
     cJSON *o = cJSON_Parse(line);
-    if (!o) { fprintf(stderr, "corbienest: a stream-json input line is not JSON: %.80s\n", line); return NULL; }
+    if (!o) {
+        sbuf clean; sb_init(&clean);
+        sb_put_clean(&clean, line ? line : "", line ? strlen(line) : 0, 0);
+        fprintf(stderr, "corbienest: a stream-json input line is not JSON: %.80s\n", clean.data ? clean.data : "");
+        sb_free(&clean);
+        return NULL;
+    }
     cJSON *m = cJSON_GetObjectItemCaseSensitive(o, "message");
     cJSON *c = cJSON_GetObjectItemCaseSensitive(m ? m : o, "content");
     char *text = NULL;

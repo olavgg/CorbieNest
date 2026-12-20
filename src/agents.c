@@ -18,6 +18,7 @@
  * start a sub-agent or ask the advisor. Its writes, shell commands and fetches are confirmed like anyone's. */
 #include "common.h"
 #include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <dirent.h>
@@ -31,84 +32,81 @@
 static agent_t g_agent[AGENT_MAX];
 static int g_nagent = 0;
 
-static char *trim_dup_a(const char *s, size_t n) {
-    while (n && (*s == ' ' || *s == '\t')) { s++; n--; }
-    while (n && (s[n-1] == ' ' || s[n-1] == '\t' || s[n-1] == '\r')) n--;
-    char *d = xmalloc(n + 1); memcpy(d, s, n); d[n] = 0;
-    return d;
+static void agent_fm_kv(const char *k, const char *v, void *ud) {
+    agent_t *a = ud;
+    if (!strcmp(k, "name")) { free(a->name); a->name = xstrdup(v); }
+    else if (!strcmp(k, "description")) { free(a->description); a->description = xstrdup(v); }
+    else if (!strcmp(k, "tools")) { free(a->tools); a->tools = xstrdup(v); }
+    else if (!strcmp(k, "model")) { free(a->model); a->model = xstrdup(v); }
+    else if (!strcmp(k, "skills")) { free(a->skills); a->skills = xstrdup(v); }
+    else if (!strcmp(k, "isolation")) { free(a->isolation); a->isolation = xstrdup(v); }
 }
 /* "---\nkey: value\n---\nbody"; a file without frontmatter is all body. */
 static void parse_agent(const char *text, agent_t *a) {
-    const char *p = text;
-    if (strncmp(p, "---", 3) != 0 || (p[3] != '\n' && p[3] != '\r')) { a->body = xstrdup(text); return; }
-    p += 3; while (*p == '\r') p++;
-    p++;   /* the newline */
-    for (;;) {
-        const char *e = strchr(p, '\n');
-        size_t n = e ? (size_t)(e - p) : strlen(p);
-        if (n >= 3 && !strncmp(p, "---", 3)) { p = e ? e + 1 : p + n; break; }
-        const char *colon = memchr(p, ':', n);
-        if (colon) {
-            char *k = trim_dup_a(p, (size_t)(colon - p));
-            char *v = trim_dup_a(colon + 1, n - (size_t)(colon - p) - 1);
-            if (!strcmp(k, "name")) { free(a->name); a->name = v; v = NULL; }
-            else if (!strcmp(k, "description")) { free(a->description); a->description = v; v = NULL; }
-            else if (!strcmp(k, "tools")) { free(a->tools); a->tools = v; v = NULL; }
-            else if (!strcmp(k, "model")) { free(a->model); a->model = v; v = NULL; }
-            else if (!strcmp(k, "skills")) { free(a->skills); a->skills = v; v = NULL; }
-            else if (!strcmp(k, "isolation")) { free(a->isolation); a->isolation = v; v = NULL; }
-            free(k); free(v);
-        }
-        if (!e) { p += n; break; }
-        p = e + 1;
-    }
-    while (*p == '\n' || *p == '\r') p++;
-    a->body = xstrdup(p);
+    a->body = frontmatter_parse(text, false, agent_fm_kv, a);
 }
 static bool valid_name(const char *s) {
     if (!*s || strlen(s) > 40) return false;
     for (const char *p = s; *p; p++) if (!(isalnum((unsigned char)*p) || *p == '_' || *p == '-')) return false;
     return true;
 }
+static int cmp_agent_name(const void *a, const void *b) { return strcmp(*(const char *const *)a, *(const char *const *)b); }
 static bool have(const char *name) { for (int i = 0; i < g_nagent; i++) if (!strcmp(g_agent[i].name, name)) return true; return false; }
-static void read_dir(const char *dir) {
+static void read_dir(const char *dir, bool allow_symlinks) {
     DIR *d = opendir(dir);
     if (!d) return;
+    char **names = NULL; int nn = 0, cap = 0;
     struct dirent *e;
-    while ((e = readdir(d)) && g_nagent < AGENT_MAX) {
+    while ((e = readdir(d))) {
         size_t n = strlen(e->d_name);
         if (n < 4 || strcmp(e->d_name + n - 3, ".md")) continue;
-        char path[1400]; snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
+        if (nn == cap) { cap = cap ? cap * 2 : 16; names = xrealloc(names, sizeof *names * (size_t)cap); }
+        names[nn++] = xstrdup(e->d_name);
+    }
+    closedir(d);
+    if (nn > 1) qsort(names, (size_t)nn, sizeof *names, cmp_agent_name);
+    int i = 0;
+    for (; i < nn && g_nagent < AGENT_MAX; i++) {
+        size_t n = strlen(names[i]);
+        char path[PATH_MAX + 64];
+        int pn = snprintf(path, sizeof path, "%s/%s", dir, names[i]);
+        if (pn <= 0 || (size_t)pn >= sizeof path) { free(names[i]); continue; }
+        /* regular files only (no FIFOs or devices: a FIFO would block startup); refuse symlinks in project folders */
+        struct stat st;
+        if ((allow_symlinks ? stat(path, &st) : lstat(path, &st)) != 0 || !S_ISREG(st.st_mode)) { free(names[i]); continue; }
         size_t len; char *text = read_whole_file(path, &len, 64 * 1024);
-        if (!text) continue;
+        if (!text) { free(names[i]); continue; }
         agent_t a; memset(&a, 0, sizeof a);
         parse_agent(text, &a);
         free(text);
-        if (!a.name) a.name = xstrndup(e->d_name, n - 3);
+        if (!a.name) a.name = xstrndup(names[i], n - 3);
+        free(names[i]);
         if (!valid_name(a.name) || have(a.name) || !a.description || !*a.description) { free(a.name); free(a.description); free(a.tools); free(a.model); free(a.skills); free(a.isolation); free(a.body); continue; }
-        /* the body goes into the sub-agent's system prompt, so it must be valid UTF-8 and cut on a character */
+        /* description and body go into prompts, so both must be valid UTF-8 and body cut on a character */
+        char *dfx = utf8_fix(a.description); free(a.description); a.description = dfx;
         char *fx = utf8_fix(a.body); free(a.body); a.body = fx;
         size_t bl = strlen(a.body);
         if (bl > AGENT_BODY_MAX) a.body[utf8_cut(a.body, bl, AGENT_BODY_MAX)] = 0;
         a.path = xstrdup(path);
         g_agent[g_nagent++] = a;
     }
-    closedir(d);
+    for (; i < nn; i++) free(names[i]);
+    free(names);
 }
 
 /* (Re)reads the agent files of this project and of the user. Returns how many there are. */
 int agents_load(void) {
     for (int i = 0; i < g_nagent; i++) { free(g_agent[i].name); free(g_agent[i].description); free(g_agent[i].tools); free(g_agent[i].model); free(g_agent[i].skills); free(g_agent[i].isolation); free(g_agent[i].body); free(g_agent[i].path); }
     g_nagent = 0;
-    char cwd[1024], p[1200];
+    char cwd[PATH_MAX], p[PATH_MAX + 64];
     if (getcwd(cwd, sizeof cwd)) {
-        snprintf(p, sizeof p, "%s/.corbienest/agents", cwd); read_dir(p);
-        snprintf(p, sizeof p, "%s/.agents/agents", cwd); read_dir(p);
-        snprintf(p, sizeof p, "%s/.claude/agents", cwd); read_dir(p);
+        if ((size_t)snprintf(p, sizeof p, "%s/.corbienest/agents", cwd) < sizeof p) read_dir(p, false);
+        if ((size_t)snprintf(p, sizeof p, "%s/.agents/agents", cwd) < sizeof p) read_dir(p, false);
+        if ((size_t)snprintf(p, sizeof p, "%s/.claude/agents", cwd) < sizeof p) read_dir(p, false);
     }
-    snprintf(p, sizeof p, "%s/agents", config_dir()); read_dir(p);
-    char *ag = expand_home("~/.agents/agents"); read_dir(ag); free(ag);
-    char *cc = expand_home("~/.claude/agents"); read_dir(cc); free(cc);   /* Claude Code's, as they are: last, so any file of ours of the same name wins */
+    if ((size_t)snprintf(p, sizeof p, "%s/agents", config_dir()) < sizeof p) read_dir(p, true);
+    char *ag = expand_home("~/.agents/agents"); read_dir(ag, true); free(ag);
+    char *cc = expand_home("~/.claude/agents"); read_dir(cc, true); free(cc);   /* Claude Code's, as they are: last, so any file of ours of the same name wins */
     return g_nagent;
 }
 int agents_count(void) { return g_nagent; }

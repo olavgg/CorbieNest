@@ -13,6 +13,7 @@
  * fake. */
 #define _GNU_SOURCE
 #include "common.h"
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -93,7 +94,13 @@ bool provider_name_ok(const char *name, char *err, size_t n) {
 
 bool provider_host_url_ok(const char *url, char *err, size_t n) {
     if (!url || !*url) { set_err(err, n, "the URL is empty"); return false; }
-    if (strchr(url, ' ') || strlen(url) >= 512) { set_err(err, n, "the URL has a space in it or is too long"); return false; }
+    if (strlen(url) >= 512) { set_err(err, n, "the URL is too long"); return false; }
+    for (const unsigned char *p = (const unsigned char *)url; *p; p++) {
+        if (*p <= 0x20 || *p == 0x7f || *p == '|') {
+            set_err(err, n, "the URL must not contain whitespace, control characters, or '|'");
+            return false;
+        }
+    }
     if (strncasecmp(url, "https://", 8) && strncasecmp(url, "http://", 7)) { set_err(err, n, "the URL starts with https:// (or http:// for this machine)"); return false; }
     char h[256] = "";
     if (!url_hostname(url, h, sizeof h) || !*h) { set_err(err, n, "the URL has no host in it"); return false; }
@@ -212,10 +219,8 @@ void provider_parse_model(const char *advisor, const char *json, model_info *mi)
     mi->tools = true;   /* a Messages model does the work with the same tools; the endpoint does not say so */
     cJSON *j = cJSON_Parse(json ? json : "");
     if (!j) return;
-    cJSON *v = cJSON_GetObjectItemCaseSensitive(j, "max_input_tokens");
-    cJSON *mo = cJSON_GetObjectItemCaseSensitive(j, "max_tokens");
-    if (cJSON_IsNumber(mo)) mi->max_output = (int)mo->valuedouble;
-    if (cJSON_IsNumber(v)) mi->context_length = (int)v->valuedouble;
+    mi->max_output = json_int(j, "max_tokens", mi->max_output);
+    mi->context_length = json_int(j, "max_input_tokens", mi->context_length);
     cJSON *caps = cJSON_GetObjectItemCaseSensitive(j, "capabilities");
     cJSON *th = caps ? cJSON_GetObjectItemCaseSensitive(caps, "thinking") : NULL;
     cJSON *types = th ? cJSON_GetObjectItemCaseSensitive(th, "types") : NULL;
@@ -306,7 +311,7 @@ char *provider_request_body(const char *advisor, const model_info *mi, const pro
     const char *model = ""; const provider_def *p = provider_find(advisor, &model);
     cJSON *req = cJSON_CreateObject();
     cJSON_AddStringToObject(req, "model", model);
-    const char *level = rq->effort ? effort_resolve(mi, rq->effort, NULL) : NULL;
+    const char *level = (rq->effort && mi) ? effort_resolve(mi, rq->effort, NULL) : NULL;
     if (!p || p->style == PROVIDER_CHAT_COMPLETIONS) {
         cJSON *msgs = cJSON_AddArrayToObject(req, "messages"), *m;
         m = cJSON_CreateObject(); cJSON_AddStringToObject(m, "role", "system"); cJSON_AddStringToObject(m, "content", rq->system ? rq->system : ""); cJSON_AddItemToArray(msgs, m);
@@ -322,11 +327,11 @@ char *provider_request_body(const char *advisor, const model_info *mi, const pro
         cJSON *msgs = cJSON_AddArrayToObject(req, "messages");
         cJSON *m = cJSON_CreateObject(); cJSON_AddStringToObject(m, "role", "user"); cJSON_AddStringToObject(m, "content", rq->user ? rq->user : ""); cJSON_AddItemToArray(msgs, m);
         bool named = level && strcmp(level, "off") && strcmp(level, "on");
-        if (mi->think_adaptive) {
+        if (mi && mi->think_adaptive) {
             /* the advisor is there to think: on the models where leaving it out means no thinking
              * (Opus 4.6-4.8) as well as on those where it is the default */
             cJSON *t = cJSON_AddObjectToObject(req, "thinking"); cJSON_AddStringToObject(t, "type", "adaptive");
-        } else if (mi->think_budget && level && !strcmp(level, "on") && rq->max_tokens > 2048) {
+        } else if (mi && mi->think_budget && level && !strcmp(level, "on") && rq->max_tokens > 2048) {
             cJSON *t = cJSON_AddObjectToObject(req, "thinking"); cJSON_AddStringToObject(t, "type", "enabled");
             cJSON_AddNumberToObject(t, "budget_tokens", rq->max_tokens / 2);   /* at least 1024, and below max_tokens */
         }
@@ -336,6 +341,64 @@ char *provider_request_body(const char *advisor, const model_info *mi, const pro
     char *body = cJSON_PrintUnformatted(req);
     cJSON_Delete(req);
     return body;
+}
+
+static void take_usage(cJSON *u, chat_stats *st, bool inputs);
+static void cc_usage_into(chat_stats *st, cJSON *u);
+
+static bool is_key_char(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '*';
+}
+
+/* Strip API keys echoed in provider error bodies (all occurrences, common vendor shapes). */
+static void redact_keys(char *out, size_t n) {
+    /* "…key provided: XXXX. You can…" → "…key provided. You can…" (also api_key:/api key:) */
+    static const char *const LABELS[] = { "key provided:", "api_key:", "api key:", NULL };
+    for (int li = 0; LABELS[li]; li++) {
+        size_t ll = strlen(LABELS[li]);
+        char *scan = out;
+        while ((scan = strcasestr(scan, LABELS[li])) != NULL) {
+            char *e = scan + ll - 1, *t = e + 1;
+            while (*t == ' ' || *t == '\t' || *t == '"' || *t == '\'') t++;
+            while (*t && *t != ' ' && *t != '\t' && *t != '"' && *t != '\'' && *t != ',' && *t != ')') t++;
+            if (t > e && t[-1] == '.') t--;
+            memmove(e, t, strlen(t) + 1);
+            scan = e;
+        }
+    }
+    /* "Bearer <token>" */
+    char *scan = out;
+    while ((scan = strcasestr(scan, "bearer ")) != NULL) {
+        char *tok = scan + 7;
+        while (*tok == ' ') tok++;
+        char *t = tok;
+        while (*t && is_key_char((unsigned char)*t)) t++;
+        if (t - tok >= 8) {
+            const char *rep = "[redacted]";
+            size_t rl = strlen(rep), tail = strlen(t);
+            size_t head = (size_t)(tok - out);
+            if (head + rl + tail < n) { memmove(tok + rl, t, tail + 1); memcpy(tok, rep, rl); scan = tok + rl; }
+            else { memmove(tok, t, tail + 1); scan = tok; }
+        } else scan = tok;
+    }
+    /* Vendor prefixes: sk-..., AIza... */
+    static const struct { const char *pfx; size_t min_len; } PFX[] = { { "sk-", 12 }, { "AIza", 16 }, { NULL, 0 } };
+    for (int pi = 0; PFX[pi].pfx; pi++) {
+        size_t pl = strlen(PFX[pi].pfx);
+        scan = out;
+        while ((scan = strstr(scan, PFX[pi].pfx)) != NULL) {
+            if (scan > out && is_key_char((unsigned char)scan[-1])) { scan += pl; continue; }
+            char *t = scan + pl;
+            while (*t && is_key_char((unsigned char)*t)) t++;
+            if ((size_t)(t - scan) >= PFX[pi].min_len) {
+                const char *rep = "[redacted]";
+                size_t rl = strlen(rep), tail = strlen(t);
+                size_t head = (size_t)(scan - out);
+                if (head + rl + tail < n) { memmove(scan + rl, t, tail + 1); memcpy(scan, rep, rl); scan += rl; }
+                else { memmove(scan, t, tail + 1); }
+            } else scan = t;
+        }
+    }
 }
 
 /* what a failed request says about itself, on one line */
@@ -350,15 +413,8 @@ static void error_detail(const char *json, char *out, size_t n) {
     else if (top && cJSON_IsString(m = cJSON_GetObjectItemCaseSensitive(top, "message"))) snprintf(out, n, "%s", m->valuestring);
     else snprintf(out, n, "%.200s", json && *json ? json : "no details");
     for (char *c = out; *c; c++) if (*c == '\n' || *c == '\r') *c = ' ';
-    /* "Incorrect API key provided: sk-proj-********abcd." — even masked, a piece of the key has no
-     * business in a tool result (which is saved with the session, and shown to the next advisor) */
-    char *k = strcasestr(out, "key provided:");
-    if (k) {   /* "…key provided: XXXX. You can…" → "…key provided. You can…" */
-        char *e = k + 12, *t = e + 1; while (*t == ' ') t++;
-        while (*t && *t != ' ') t++;
-        if (t > e && t[-1] == '.') t--;
-        memmove(e, t, strlen(t) + 1);
-    }
+    /* Even masked, a piece of the key has no business in a tool result or saved session */
+    redact_keys(out, n);
     cJSON_Delete(j);
 }
 
@@ -389,7 +445,7 @@ char *provider_parse_reply(const char *advisor, const char *json, int status, ch
     if (!j) { snprintf(err, n, "%s sent an answer that is not JSON: %.120s", p->label, json ? json : ""); return NULL; }
     sbuf text; sb_init(&text); sb_append(&text, "", 0);
     char *out = NULL;
-    cJSON *u = cJSON_GetObjectItemCaseSensitive(j, "usage"), *v;
+    cJSON *u = cJSON_GetObjectItemCaseSensitive(j, "usage");
     if (p->style == PROVIDER_MESSAGES) {
         cJSON *c = cJSON_GetObjectItemCaseSensitive(j, "content"), *b;
         cJSON_ArrayForEach(b, c) {   /* the text blocks: thinking blocks are the way there, not the advice */
@@ -398,15 +454,8 @@ char *provider_parse_reply(const char *advisor, const char *json, int status, ch
         }
         cJSON *sr = cJSON_GetObjectItemCaseSensitive(j, "stop_reason");
         const char *why = cJSON_IsString(sr) ? sr->valuestring : "";
-        if (!strcmp(why, "max_tokens")) snprintf(st->done_reason, sizeof st->done_reason, "length");
-        else snprintf(st->done_reason, sizeof st->done_reason, "stop");
-        if (u) {
-            const char *in_keys[] = { "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens" };
-            for (int i = 0; i < 3; i++) if (cJSON_IsNumber(v = cJSON_GetObjectItemCaseSensitive(u, in_keys[i]))) st->prompt_tokens += (int)v->valuedouble;
-            if (cJSON_IsNumber(v = cJSON_GetObjectItemCaseSensitive(u, "cache_creation_input_tokens"))) st->cache_write += (int)v->valuedouble;
-            if (cJSON_IsNumber(v = cJSON_GetObjectItemCaseSensitive(u, "cache_read_input_tokens"))) st->cache_read += (int)v->valuedouble;
-            if (cJSON_IsNumber(v = cJSON_GetObjectItemCaseSensitive(u, "output_tokens"))) st->eval_tokens = (int)v->valuedouble;
-        }
+        if (st) snprintf(st->done_reason, sizeof st->done_reason, "%s", !strcmp(why, "max_tokens") ? "length" : "stop");
+        take_usage(u, st, true);
         if (!strcmp(why, "refusal")) {
             cJSON *sd = cJSON_GetObjectItemCaseSensitive(j, "stop_details");
             cJSON *cat = sd ? cJSON_GetObjectItemCaseSensitive(sd, "category") : NULL;
@@ -420,14 +469,8 @@ char *provider_parse_reply(const char *advisor, const char *json, int status, ch
         if (cJSON_IsString(c)) sb_puts(&text, c->valuestring);
         cJSON *fr = ch ? cJSON_GetObjectItemCaseSensitive(ch, "finish_reason") : NULL;
         const char *why = cJSON_IsString(fr) ? fr->valuestring : "";
-        snprintf(st->done_reason, sizeof st->done_reason, "%s", !strcmp(why, "length") ? "length" : "stop");
-        if (u) {
-            if (cJSON_IsNumber(v = cJSON_GetObjectItemCaseSensitive(u, "prompt_tokens"))) st->prompt_tokens = (int)v->valuedouble;
-            if (cJSON_IsNumber(v = cJSON_GetObjectItemCaseSensitive(u, "completion_tokens"))) st->eval_tokens = (int)v->valuedouble;
-            /* the cached part of the prompt (OpenAI and xAI: prompt_tokens_details.cached_tokens, a part of prompt_tokens) */
-            cJSON *pd = cJSON_GetObjectItemCaseSensitive(u, "prompt_tokens_details");
-            if (cJSON_IsNumber(v = cJSON_GetObjectItemCaseSensitive(pd, "cached_tokens"))) st->cache_read = (int)v->valuedouble;
-        }
+        if (st) snprintf(st->done_reason, sizeof st->done_reason, "%s", !strcmp(why, "length") ? "length" : "stop");
+        cc_usage_into(st, u);
         cJSON *rf = msg ? cJSON_GetObjectItemCaseSensitive(msg, "refusal") : NULL;
         if ((cJSON_IsString(rf) && rf->valuestring[0]) || !strcmp(why, "content_filter")) {
             snprintf(err, n, "%s declined to answer%s%.200s", model, cJSON_IsString(rf) && rf->valuestring[0] ? ": " : " (content filter)", cJSON_IsString(rf) ? rf->valuestring : "");
@@ -533,7 +576,7 @@ static void user_flush(cJSON *out, cJSON **acc) {
 /* tool calls of one assistant message, in order, and whether each one may go out as a tool_use
  * (a name the request is not offering — the advisor, after it was turned off — would be a 400) */
 #define TURN_CALLS 64
-typedef struct { char id[40]; bool demote; } turn_call;
+typedef struct { char id[128]; bool demote; } turn_call;
 
 static bool blocks_sendable(cJSON *blocks, cJSON *tools) {
     cJSON *b;
@@ -756,14 +799,27 @@ static cJSON *assistant_from_blocks(cJSON *content, const char *stop, const char
     return msg;
 }
 
+static void cc_usage_into(chat_stats *st, cJSON *u) {
+    if (!cJSON_IsObject(u) || !st) return;
+    cJSON *pd = json_obj(u, "prompt_tokens_details");
+    st->prompt_tokens = json_int(u, "prompt_tokens", st->prompt_tokens);
+    st->eval_tokens = json_int(u, "completion_tokens", st->eval_tokens);
+    if (pd) {
+        st->cache_read = json_int(pd, "cached_tokens", st->cache_read);
+        st->cache_write = json_int(pd, "cache_write_tokens", st->cache_write);
+    }
+}
+
 static void take_usage(cJSON *u, chat_stats *st, bool inputs) {
     if (!cJSON_IsObject(u) || !st) return;
-    cJSON *v;
     const char *in_keys[] = { "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens" };
-    if (inputs) for (int i = 0; i < 3; i++) if (cJSON_IsNumber(v = cJSON_GetObjectItemCaseSensitive(u, in_keys[i]))) st->prompt_tokens += (int)v->valuedouble;
-    if (inputs && cJSON_IsNumber(v = cJSON_GetObjectItemCaseSensitive(u, "cache_creation_input_tokens"))) st->cache_write += (int)v->valuedouble;
-    if (inputs && cJSON_IsNumber(v = cJSON_GetObjectItemCaseSensitive(u, "cache_read_input_tokens"))) st->cache_read += (int)v->valuedouble;
-    if (cJSON_IsNumber(v = cJSON_GetObjectItemCaseSensitive(u, "output_tokens"))) st->eval_tokens = (int)v->valuedouble;
+    if (inputs) {
+        st->prompt_tokens = 0;
+        for (int i = 0; i < 3; i++) st->prompt_tokens += json_int(u, in_keys[i], 0);
+        st->cache_write = json_int(u, "cache_creation_input_tokens", st->cache_write);
+        st->cache_read = json_int(u, "cache_read_input_tokens", st->cache_read);
+    }
+    st->eval_tokens = json_int(u, "output_tokens", st->eval_tokens);
 }
 
 /* ---------- Chat Completions turns (the workers of /goal on xAI, OpenAI, DeepSeek, Kimi) ----------
@@ -811,13 +867,21 @@ static cJSON *cc_messages(const provider_def *p, cJSON *messages) {
             cJSON *id = cJSON_GetObjectItemCaseSensitive(m, "tool_call_id");
             const char *cid = cJSON_IsString(id) && id->valuestring[0] ? id->valuestring : NULL;
             if (!cid && next < cJSON_GetArraySize(pending)) cid = cJSON_GetArrayItem(pending, next++)->valuestring;
-            cJSON_AddStringToObject(o, "role", "tool");
-            if (cid) cJSON_AddStringToObject(o, "tool_call_id", cid);
-            if (google && cid) {   /* Gemini finds the function a result answers by its name: the id's call has it */
-                for (int k = 0; k < cJSON_GetArraySize(pending); k++)
-                    if (!strcmp(cJSON_GetArrayItem(pending, k)->valuestring, cid)) { cJSON_AddStringToObject(o, "name", cJSON_GetArrayItem(pending_names, k)->valuestring); break; }
+            if (!cid) {   /* orphaned tool result: demote to user text so Chat Completions accepts it */
+                const char *tn = json_str(m, "tool_name", "tool");
+                sbuf t; sb_init(&t); sb_printf(&t, "[%s result]\n%s", tn, text);
+                cJSON_AddStringToObject(o, "role", "user");
+                cJSON_AddStringToObject(o, "content", t.data);
+                sb_free(&t);
+            } else {
+                cJSON_AddStringToObject(o, "role", "tool");
+                cJSON_AddStringToObject(o, "tool_call_id", cid);
+                if (google) {   /* Gemini finds the function a result answers by its name: the id's call has it */
+                    for (int k = 0; k < cJSON_GetArraySize(pending); k++)
+                        if (!strcmp(cJSON_GetArrayItem(pending, k)->valuestring, cid)) { cJSON_AddStringToObject(o, "name", cJSON_GetArrayItem(pending_names, k)->valuestring); break; }
+                }
+                cJSON_AddStringToObject(o, "content", text);
             }
-            cJSON_AddStringToObject(o, "content", text);
         } else if (!strcmp(role->valuestring, "assistant")) {
             cJSON_AddStringToObject(o, "role", "assistant");
             cJSON_AddStringToObject(o, "content", text);
@@ -832,7 +896,7 @@ static cJSON *cc_messages(const provider_def *p, cJSON *messages) {
                     cJSON *nm = fn ? cJSON_GetObjectItemCaseSensitive(fn, "name") : NULL;
                     cJSON *args = fn ? cJSON_GetObjectItemCaseSensitive(fn, "arguments") : NULL;
                     cJSON *id = cJSON_GetObjectItemCaseSensitive(call, "id");
-                    char idbuf[48];
+                    char idbuf[128];
                     if (cJSON_IsString(id) && id->valuestring[0]) snprintf(idbuf, sizeof idbuf, "%s", id->valuestring);
                     else snprintf(idbuf, sizeof idbuf, "call_%d", ++seq);
                     cJSON *t = cJSON_CreateObject();
@@ -914,7 +978,7 @@ static cJSON *cc_turn_reply(const provider_def *p, const char *mid, const char *
             cJSON *nm = fn ? cJSON_GetObjectItemCaseSensitive(fn, "name") : NULL;
             cJSON *args = fn ? cJSON_GetObjectItemCaseSensitive(fn, "arguments") : NULL;
             cJSON *id = cJSON_GetObjectItemCaseSensitive(t, "id");
-            char idbuf[48];
+            char idbuf[128];
             if (cJSON_IsString(id) && id->valuestring[0]) snprintf(idbuf, sizeof idbuf, "%s", id->valuestring);
             else snprintf(idbuf, sizeof idbuf, "call_%d", ++k);
             cJSON *c = cJSON_CreateObject();
@@ -931,17 +995,7 @@ static cJSON *cc_turn_reply(const provider_def *p, const char *mid, const char *
     }
     if (st) {
         memset(st, 0, sizeof *st);
-        cJSON *u = cJSON_GetObjectItemCaseSensitive(j, "usage");
-        if (u) {
-            cJSON *pt = cJSON_GetObjectItemCaseSensitive(u, "prompt_tokens"), *ct = cJSON_GetObjectItemCaseSensitive(u, "completion_tokens");
-            cJSON *pd = cJSON_GetObjectItemCaseSensitive(u, "prompt_tokens_details");
-            cJSON *cached = pd ? cJSON_GetObjectItemCaseSensitive(pd, "cached_tokens") : NULL;
-            cJSON *cw = pd ? cJSON_GetObjectItemCaseSensitive(pd, "cache_write_tokens") : NULL;
-            if (cJSON_IsNumber(pt)) st->prompt_tokens = pt->valueint;
-            if (cJSON_IsNumber(ct)) st->eval_tokens = ct->valueint;
-            if (cJSON_IsNumber(cached)) st->cache_read = cached->valueint;
-            if (cJSON_IsNumber(cw)) st->cache_write = cw->valueint;
-        }
+        cc_usage_into(st, cJSON_GetObjectItemCaseSensitive(j, "usage"));
         cJSON *fr = c0 ? cJSON_GetObjectItemCaseSensitive(c0, "finish_reason") : NULL;
         if (cJSON_IsString(fr)) snprintf(st->done_reason, sizeof st->done_reason, "%s", !strcmp(fr->valuestring, "length") ? "length" : "stop");
     }
@@ -973,9 +1027,15 @@ cJSON *provider_turn_reply(const char *model, const char *json, int status, chat
     return msg;
 }
 
-/* the headers a request to p carries; the strings live in *keep (free with sb_free) */
-static void auth_headers(const provider_def *p, const char *advisor, const char *key, const char *hdrs[4], sbuf *keep) {
+/* the headers a request to p carries; the strings live in *keep (free with sb_free).
+ * Returns false if key contains CR/LF (header injection). */
+static bool auth_headers(const provider_def *p, const char *advisor, const char *key, const char *hdrs[4], sbuf *keep, char *err, size_t n) {
     sb_init(keep);
+    hdrs[0] = NULL;
+    if (!key || strchr(key, '\r') || strchr(key, '\n')) {
+        if (err && n) snprintf(err, n, "%s contains invalid CR/LF characters", p->key_env);
+        return false;
+    }
     int k = 0;
     if (p->style == PROVIDER_MESSAGES) {
         sb_printf(keep, "x-api-key: %s", key); sb_putc(keep, 0);
@@ -988,6 +1048,7 @@ static void auth_headers(const provider_def *p, const char *advisor, const char 
         hdrs[k++] = keep->data;
     }
     hdrs[k] = NULL;
+    return true;
 }
 
 static void idle_tick(void *ud) { (void)ud; term_busy_tick(); }
@@ -1011,18 +1072,16 @@ int provider_model_info(const char *advisor, model_info *mi, char *err, size_t n
     const char *key = getenv(p->key_env);
     if (!key || !*key) { snprintf(err, n, "%s is not set — export it before starting corbienest (a NAME=value line without `export` is not passed on)", p->key_env); return -1; }
     if (base_insecure(p, err, n)) return -1;
-    const char *hdrs[4]; sbuf keep; auth_headers(p, advisor, key, hdrs, &keep);
+    const char *hdrs[4]; sbuf keep;
+    if (!auth_headers(p, advisor, key, hdrs, &keep, err, n)) { sb_free(&keep); return -1; }
     char *id = url_encode(model);
     sbuf path; sb_init(&path); sb_printf(&path, "%s/models/%s", p->style == PROVIDER_MESSAGES ? "/v1" : "", id); free(id);
     sbuf out; sb_init(&out); http_result res;
-    http_headers = hdrs; http_idle = idle_tick; http_idle_ud = NULL;
-    int idle_was = http_idle_timeout_ms;   /* a model list answers at once, or not at all: 30 s, or less when the caller asks (the start-up check) */
-    http_idle_timeout_ms = idle_was < 30 * 1000 ? idle_was : 30 * 1000;
+    int idle_ms = http_idle_timeout_ms < 30 * 1000 ? http_idle_timeout_ms : 30 * 1000;
+    http_opts ho = { .interrupt_fd = -1, .idle_timeout_ms = idle_ms, .idle = idle_tick, .headers = hdrs };
     term_busy("checking the model");
-    int rc = http_request(provider_base_url(p), "GET", path.data, NULL, &out, NULL, NULL, &res);
+    int rc = http_request_opts(provider_base_url(p), "GET", path.data, NULL, &out, NULL, NULL, &ho, &res);
     term_busy(NULL);
-    http_idle_timeout_ms = idle_was;
-    http_headers = NULL; http_idle = NULL;
     int ret;
     if (rc != 0) { snprintf(err, n, "%s", res.err); ret = 1; }
     else if (res.status == 200) { provider_parse_model(advisor, out.data, mi); ret = 0; }
@@ -1075,13 +1134,11 @@ cJSON *provider_list_models(const provider_def *p, int wait_ms, char *err, size_
     const char *key = getenv(p->key_env);
     if (!key || !*key) { snprintf(err, n, "%s is not set — export it before starting corbienest", p->key_env); return NULL; }
     if (base_insecure(p, err, n)) return NULL;
-    const char *hdrs[4]; sbuf keep; auth_headers(p, "", key, hdrs, &keep);
+    const char *hdrs[4]; sbuf keep;
+    if (!auth_headers(p, "", key, hdrs, &keep, err, n)) { sb_free(&keep); return NULL; }
     sbuf out; sb_init(&out); http_result res;
-    int idle_was = http_idle_timeout_ms, fd_was = http_interrupt_fd;
-    const char *const *hdrs_was = http_headers;
-    http_headers = hdrs; http_idle_timeout_ms = wait_ms; http_interrupt_fd = -1;
-    int rc = http_request(provider_base_url(p), "GET", p->style == PROVIDER_MESSAGES ? "/v1/models?limit=1000" : "/models", NULL, &out, NULL, NULL, &res);
-    http_headers = hdrs_was; http_idle_timeout_ms = idle_was; http_interrupt_fd = fd_was;
+    http_opts ho = { .interrupt_fd = -1, .idle_timeout_ms = wait_ms, .headers = hdrs };
+    int rc = http_request_opts(provider_base_url(p), "GET", p->style == PROVIDER_MESSAGES ? "/v1/models?limit=1000" : "/models", NULL, &out, NULL, NULL, &ho, &res);
     cJSON *arr = rc == 0 && res.status == 200 ? provider_parse_models(out.data) : NULL;
     if (rc != 0) snprintf(err, n, "no model list: %s", res.err);
     else if (res.status == 404 || (res.status == 200 && !arr)) snprintf(err, n, "%s has no model list at %s", p->label, provider_base_url(p));
@@ -1144,10 +1201,9 @@ int provider_gzip_probe(const char *advisor, char *said, size_t n) {
     const char *path = provider_chat_path(p);
     sbuf plain_out, gz_out; sb_init(&plain_out); sb_init(&gz_out);
     http_result pr, gr; memset(&pr, 0, sizeof pr); memset(&gr, 0, sizeof gr);
-    http_headers = hdrs; http_interrupt_fd = -1; http_idle = NULL;
-    int rc1 = http_request_bytes(provider_base_url(p), "POST", path, body, blen, false, &plain_out, NULL, NULL, &pr);
-    int rc2 = rc1 == 0 ? http_request_bytes(provider_base_url(p), "POST", path, zbody, zlen, true, &gz_out, NULL, NULL, &gr) : -1;
-    http_headers = NULL;
+    http_opts ho = { .interrupt_fd = -1, .idle_timeout_ms = http_idle_timeout_ms, .headers = hdrs };
+    int rc1 = http_request_bytes_opts(provider_base_url(p), "POST", path, body, blen, false, &plain_out, NULL, NULL, &ho, &pr);
+    int rc2 = rc1 == 0 ? http_request_bytes_opts(provider_base_url(p), "POST", path, zbody, zlen, true, &gz_out, NULL, NULL, &ho, &gr) : -1;
     int v = -1;
     if (rc1 != 0) snprintf(said, n, "the plain call failed: %s", pr.err);
     else if (rc2 != 0) snprintf(said, n, "the gzipped call failed: %s", gr.err);
@@ -1171,21 +1227,86 @@ int provider_gzip_probe(const char *advisor, char *said, size_t n) {
 /* A Flex call that sits in a queue may be silent for minutes: google asks for a client timeout of ten minutes or more */
 #define FLEX_IDLE_MS (15 * 60 * 1000)
 
-/* the pause between two Flex calls: false when the user stopped it (Esc/Ctrl-C, through the interrupt the request watches);
+/* the pause between two Flex calls: false when the user stopped it (Esc/Ctrl-C, through ho's interrupt);
  * wakes up at once if the user switches Google's tier away from Flex mid-wait */
-static bool flex_wait(int secs, void (*tick)(void *), void *ud) {
+static bool flex_wait(int secs, const http_opts *ho) {
     bool ok = true;
     http_busy_hold(true);
     for (int i = 0; i < secs * 10; i++) {
-        if (http_interrupt_fd >= 0 && http_interrupt_check && http_interrupt_check()) { ok = false; break; }
+        if (ho && ho->interrupt_fd >= 0 && ho->interrupt_check && ho->interrupt_check()) { ok = false; break; }
         const char *t = service_tier_saved("google");
         if (t && strcmp(t, "flex")) break;
-        if (tick) tick(ud);
+        if (ho && ho->idle) ho->idle(ho->idle_ud);
         struct timespec ts = { 0, 100 * 1000 * 1000 };
         nanosleep(&ts, NULL);
     }
     http_busy_hold(false);
     return ok;
+}
+
+/* Shared retry/gzip/Flex transport for provider_chat() (buffered into *out) and provider_turn() (streamed via on_line). */
+typedef struct {
+    const provider_def *p;
+    const char *mid;
+    const char *path;
+    char **body;                 /* owned by caller; may be replaced if Flex is refused/changed */
+    sbuf *out;                   /* non-NULL for buffered calls (provider_chat) */
+    http_line_cb on_line;        /* non-NULL for streamed calls (provider_turn) */
+    void *ud;
+    const http_opts *ho;
+    bool (*nothing_shown)(void *ud);   /* NULL for buffered calls (always retryable) */
+    const char *(*err_text)(void *ud); /* non-NULL for streamed calls */
+    void (*before_retry)(void *ud, bool clear_spin);
+} provider_send_ctx;
+
+static int provider_send_with_retry(const provider_send_ctx *sc, http_result *res) {
+    int rc = 0;
+    bool dropped = false;
+    for (int calls = 1;; calls++) {
+        bool flex = provider_body_flex(*sc->body);
+        http_opts ho = *sc->ho;
+        if (flex && ho.idle_timeout_ms < FLEX_IDLE_MS) ho.idle_timeout_ms = FLEX_IDLE_MS;
+        char *zbody = NULL; size_t zlen = 0;
+        bool gz = wire_gzip(sc->p, *sc->body, false, &zbody, &zlen);
+        rc = http_request_bytes_opts(provider_base_url(sc->p), "POST", sc->path,
+                                     gz ? zbody : *sc->body, gz ? zlen : strlen(*sc->body), gz,
+                                     sc->out, sc->on_line, sc->ud, &ho, res);
+        bool nothing = sc->nothing_shown ? sc->nothing_shown(sc->ud) : true;
+        const char *said = sc->out ? sc->out->data : (sc->err_text ? sc->err_text(sc->ud) : "");
+        if (gz && rc == 0 && !res->aborted && gzip_refused(res->status, said) && nothing) {
+            if (sc->out) { sb_free(sc->out); sb_init(sc->out); }
+            else if (sc->before_retry) sc->before_retry(sc->ud, false);
+            rc = http_request_bytes_opts(provider_base_url(sc->p), "POST", sc->path,
+                                         *sc->body, strlen(*sc->body), false,
+                                         sc->out, sc->on_line, sc->ud, &ho, res);
+            if (rc == 0 && !res->aborted && res->status >= 200 && res->status <= 299) provider_gzip_refused(sc->p);
+            nothing = sc->nothing_shown ? sc->nothing_shown(sc->ud) : true;
+            said = sc->out ? sc->out->data : (sc->err_text ? sc->err_text(sc->ud) : "");
+        }
+        free(zbody);
+        if (rc != 0 || res->aborted || !flex || !nothing) break;
+        if (!dropped && flex_refused(res->status, said)) {
+            char *plain = provider_flex_refuse(sc->p, sc->mid, false) ? provider_without_tier(*sc->body) : NULL;
+            if (!plain) break;
+            if (sc->before_retry) sc->before_retry(sc->ud, true);
+            free(*sc->body); *sc->body = plain; dropped = true; calls--;
+            if (sc->out) { sb_free(sc->out); sb_init(sc->out); }
+            continue;
+        }
+        int wait = flex_retry_status(res->status) ? retry_delay_s(calls) : 0;
+        if (wait <= 0) break;
+        if (sc->before_retry) sc->before_retry(sc->ud, true);
+        printf(C_DIM "  Gemini Flex is busy (%d): trying again in %d s (call %d of %d)%s" C_RESET "\n",
+               res->status, wait, calls + 1, FLEX_TRIES, sc->on_line ? ", esc to stop" : "");
+        if (sc->out) { sb_free(sc->out); sb_init(sc->out); }
+        if (!flex_wait(wait, &ho)) { res->aborted = true; break; }
+        const char *want = provider_service_tier(sc->p, sc->mid);
+        if (!want || strcmp(want, "flex")) {
+            char *nb = provider_with_tier(*sc->body, want);
+            if (nb) { free(*sc->body); *sc->body = nb; }
+        }
+    }
+    return rc;
 }
 
 /* a worker's call, started on a thread: its body gzipped when the provider takes it and allow_gzip is set.
@@ -1207,55 +1328,26 @@ char *provider_chat(const char *advisor, const model_info *mi, const provider_re
     const char *key = getenv(p->key_env);
     if (!key || !*key) { snprintf(err, n, "%s is not set — export it before starting corbienest (a NAME=value line without `export` is not passed on)", p->key_env); return NULL; }
     if (base_insecure(p, err, n)) return NULL;
+    const char *hdrs[4]; sbuf keep;
+    if (!auth_headers(p, advisor, key, hdrs, &keep, err, n)) { sb_free(&keep); return NULL; }
     char *body = provider_request_body(advisor, mi, rq);
-    const char *hdrs[4]; sbuf keep; auth_headers(p, advisor, key, hdrs, &keep);
     struct timeval t0, t1; gettimeofday(&t0, NULL);
     term_raw(true);
-    http_interrupt_fd = g_cfg.interactive ? term_interrupt_fd() : -1;
-    http_interrupt_check = term_poll_interrupt;
-    http_idle = idle_tick; http_idle_ud = NULL;
-    http_headers = hdrs;
-    int idle_was = http_idle_timeout_ms;
-    if (rq->idle_ms > 0) http_idle_timeout_ms = rq->idle_ms;
+    http_opts ho = {
+        .interrupt_fd = g_cfg.interactive ? term_interrupt_fd() : -1,
+        .idle_timeout_ms = rq->idle_ms > 0 ? rq->idle_ms : http_idle_timeout_ms,
+        .interrupt_check = term_poll_interrupt,
+        .idle = idle_tick,
+        .headers = hdrs,
+    };
     term_busy(rq->busy ? rq->busy : "consulting");
     sbuf out; sb_init(&out); http_result res;
-    const char *path = p->style == PROVIDER_MESSAGES ? "/v1/messages" : "/chat/completions";
-    int rc = 0;
-    bool dropped = false;   /* the Flex tier taken out of the body after a refusal: once */
-    for (int calls = 1;; calls++) {
-        http_headers = hdrs;
-        bool flex = provider_body_flex(body);
-        if (flex && http_idle_timeout_ms < FLEX_IDLE_MS) http_idle_timeout_ms = FLEX_IDLE_MS;   /* a Flex call may sit in a queue */
-        char *zbody; size_t zlen; bool gz = wire_gzip(p, body, false, &zbody, &zlen);
-        rc = http_request_bytes(provider_base_url(p), "POST", path, gz ? zbody : body, gz ? zlen : strlen(body), gz, &out, NULL, NULL, &res);
-        if (gz && rc == 0 && !res.aborted && gzip_refused(res.status, out.data)) {   /* refused: the same call plain, once */
-            sb_free(&out); sb_init(&out);
-            rc = http_request_bytes(provider_base_url(p), "POST", path, body, strlen(body), false, &out, NULL, NULL, &res);
-            if (rc == 0 && !res.aborted && res.status >= 200 && res.status <= 299) provider_gzip_refused(p);
-        }
-        free(zbody);
-        if (rc != 0 || res.aborted || !flex) break;
-        if (!dropped && flex_refused(res.status, out.data)) {   /* a model without Flex: the same call at Standard */
-            char *plain = provider_flex_refuse(p, model, false) ? provider_without_tier(body) : NULL;
-            if (!plain) break;
-            free(body); body = plain; dropped = true; calls--;
-            sb_free(&out); sb_init(&out);
-            continue;
-        }
-        int wait = flex_retry_status(res.status) ? retry_delay_s(calls) : 0;
-        if (wait <= 0) break;
-        printf(C_DIM "  Gemini Flex is busy (%d): trying again in %d s (call %d of %d)" C_RESET "\n", res.status, wait, calls + 1, FLEX_TRIES);
-        if (!flex_wait(wait, idle_tick, NULL)) { res.aborted = true; break; }
-        const char *want = provider_service_tier(p, model);
-        if (!want || strcmp(want, "flex")) {
-            char *nb = provider_with_tier(body, want);
-            if (nb) { free(body); body = nb; }
-        }
-        sb_free(&out); sb_init(&out);
-    }
+    provider_send_ctx sc = {
+        .p = p, .mid = model, .path = provider_chat_path(p),
+        .body = &body, .out = &out, .ho = &ho,
+    };
+    int rc = provider_send_with_retry(&sc, &res);
     term_busy(NULL);
-    http_idle_timeout_ms = idle_was;
-    http_headers = NULL; http_idle = NULL; http_interrupt_fd = -1;
     gettimeofday(&t1, NULL);
     st->total_seconds = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_usec - t0.tv_usec) / 1e6;
     char *text = NULL;
@@ -1277,7 +1369,7 @@ bool provider_call_headers(const char *model, const char *hdrs[4], sbuf *keep, c
     const char *key = getenv(p->key_env);
     if (!key || !*key) { snprintf(err, n, "%s is not set — export it before starting corbienest (a NAME=value line without `export` is not passed on)", p->key_env); return false; }
     if (base_insecure(p, err, n)) return false;
-    auth_headers(p, model, key, hdrs, keep);
+    if (!auth_headers(p, model, key, hdrs, keep, err, n)) { sb_free(keep); return false; }
     return true;
 }
 
@@ -1315,19 +1407,22 @@ char *provider_turn_request(cJSON *messages, cJSON *tools) {
  * Anthropic's stream is Server-Sent Events: "event: …", "data: {…}", a blank line. Text is
  * printed as it arrives, the way Ollama's chunks are; a tool's arguments are accumulated and
  * not shown. At the end the blocks are the same assistant message provider_turn_reply() builds. */
-static const char *TURN_SPIN[] = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
-
 typedef struct {
     md_state md;
     chat_stats *stats;
     cJSON *blocks;
+    sbuf blk_text[TURN_CALLS];    /* O(1) amortized delta accumulators for Anthropic blocks */
+    sbuf blk_think[TURN_CALLS];
+    sbuf blk_sig[TURN_CALLS];
+    sbuf blk_part[TURN_CALLS];
     sbuf data;
     char event[40];
     char error[512];
     char stop_reason[32];
     char refusal[160];
     /* a Chat Completions stream */
-    cJSON *calls;                 /* the calls being put together: {id, name, args (text so far), extra} */
+    cJSON *calls;                 /* the calls being put together: {id, name, args (flushed at finish), extra} */
+    sbuf cc_args[TURN_CALLS];     /* O(1) amortized delta accumulators for CC tool arguments */
     int cc_map[TURN_CALLS];       /* a delta's "index" → its slot in calls, plus 1 (0 = none yet) */
     sbuf text, raw;               /* the reply's text; the lines of a body that is no event stream (an error) */
     char finish[32];
@@ -1337,10 +1432,6 @@ typedef struct {
     double think_secs;
 } turn_ctx;
 
-static double turn_elapsed(struct timeval *t0) {
-    struct timeval t; gettimeofday(&t, NULL);
-    return (double)(t.tv_sec - t0->tv_sec) + (double)(t.tv_usec - t0->tv_usec) / 1e6;
-}
 static const char *turn_busy(const char *def) { return ollama_call.busy ? ollama_call.busy : def; }
 static void turn_spin_clear(turn_ctx *c) {
     if (c->spinner_shown) { fputs("\r\x1b[2K", stdout); fflush(stdout); c->spinner_shown = false; }
@@ -1352,23 +1443,40 @@ static void turn_idle(void *ud) {
     if (c->thinking_header && g_cfg.show_thinking) return;
     c->spin_i = (c->spin_i + 1) % 10;
     if (c->think_tokens > 0)
-        printf("\r\x1b[2K" C_MAGENTA "%s" C_RESET C_DIM " thinking… (%d tokens, %.0fs)  " C_RESET "esc to interrupt", TURN_SPIN[c->spin_i], c->think_tokens, turn_elapsed(&c->t0));
+        printf("\r\x1b[2K" C_MAGENTA "%s" C_RESET C_DIM " thinking… (%d tokens, %.0fs)  " C_RESET "esc to interrupt", spin_glyph(c->spin_i), c->think_tokens, timeval_elapsed(&c->t0));
     else
-        printf("\r\x1b[2K" C_ORANGE "%s" C_RESET C_DIM " %s… (%.0fs)  " C_RESET "esc to interrupt", TURN_SPIN[c->spin_i],
-               turn_elapsed(&c->t0) > 8 ? "waiting" : "thinking", turn_elapsed(&c->t0));
+        printf("\r\x1b[2K" C_ORANGE "%s" C_RESET C_DIM " %s… (%.0fs)  " C_RESET "esc to interrupt", spin_glyph(c->spin_i),
+               timeval_elapsed(&c->t0) > 8 ? "waiting" : "thinking", timeval_elapsed(&c->t0));
     fflush(stdout);
     c->spinner_shown = true;
 }
-static void jstr_append(cJSON *obj, const char *key, const char *add) {
-    if (!obj || !add || !*add) return;
+static int json_slot_idx(cJSON *ix, int fallback) {
+    if (!cJSON_IsNumber(ix) || !isfinite(ix->valuedouble)) return fallback;
+    if (ix->valuedouble < 0 || ix->valuedouble >= TURN_CALLS) return -1;
+    return (int)ix->valuedouble;
+}
+static void sbuf_flush_to_json(cJSON *obj, const char *key, sbuf *b) {
+    if (!obj || !b || !b->len) return;
     cJSON *v = cJSON_GetObjectItemCaseSensitive(obj, key);
-    const char *cur = cJSON_IsString(v) ? v->valuestring : "";
-    size_t a = strlen(cur), b = strlen(add);
-    char *s = xmalloc(a + b + 1);
-    memcpy(s, cur, a); memcpy(s + a, add, b + 1);
-    if (v) cJSON_ReplaceItemInObject(obj, key, cJSON_CreateString(s));
-    else cJSON_AddStringToObject(obj, key, s);
-    free(s);
+    if (cJSON_IsString(v) && v->valuestring[0]) {
+        sbuf joined; sb_init(&joined);
+        sb_puts(&joined, v->valuestring);
+        sb_append(&joined, b->data, b->len);
+        cJSON_ReplaceItemInObject(obj, key, cJSON_CreateString(joined.data));
+        sb_free(&joined);
+    } else if (v) cJSON_ReplaceItemInObject(obj, key, cJSON_CreateString(b->data));
+    else cJSON_AddStringToObject(obj, key, b->data);
+}
+static void turn_flush_blocks(turn_ctx *c) {
+    int n = cJSON_GetArraySize(c->blocks);
+    if (n > TURN_CALLS) n = TURN_CALLS;
+    for (int i = 0; i < n; i++) {
+        cJSON *blk = cJSON_GetArrayItem(c->blocks, i);
+        sbuf_flush_to_json(blk, "text", &c->blk_text[i]);
+        sbuf_flush_to_json(blk, "thinking", &c->blk_think[i]);
+        sbuf_flush_to_json(blk, "signature", &c->blk_sig[i]);
+        sbuf_flush_to_json(blk, "_partial", &c->blk_part[i]);
+    }
 }
 static cJSON *turn_block(turn_ctx *c, int index) {
     if (index < 0 || index >= TURN_CALLS) return NULL;
@@ -1376,7 +1484,7 @@ static cJSON *turn_block(turn_ctx *c, int index) {
     return cJSON_GetArrayItem(c->blocks, index);
 }
 static void turn_close_thinking(turn_ctx *c) {
-    if (c->think_tokens && c->think_secs == 0) c->think_secs = turn_elapsed(&c->t_think);
+    if (c->think_tokens && c->think_secs == 0) c->think_secs = timeval_elapsed(&c->t_think);
     if (c->thinking_header && g_cfg.show_thinking && !ollama_quiet) { printf(C_RESET "\n\n"); c->thinking_header = false; }
 }
 static void turn_text(turn_ctx *c, const char *s) {
@@ -1428,13 +1536,14 @@ static void turn_event(turn_ctx *c, cJSON *j, const char *type) {
         return;
     }
     if (!strcmp(type, "content_block_start")) {
-        cJSON *ix = cJSON_GetObjectItemCaseSensitive(j, "index");
-        int index = cJSON_IsNumber(ix) ? (int)ix->valuedouble : c->index + 1;
+        int index = json_slot_idx(cJSON_GetObjectItemCaseSensitive(j, "index"), c->index + 1);
         cJSON *slot = turn_block(c, index);
         if (!slot) return;
         cJSON *src = cJSON_GetObjectItemCaseSensitive(j, "content_block");
         cJSON *copy = cJSON_IsObject(src) ? cJSON_Duplicate(src, 1) : cJSON_CreateObject();
         cJSON_ReplaceItemInArray(c->blocks, index, copy);
+        sb_clear(&c->blk_text[index]); sb_clear(&c->blk_think[index]);
+        sb_clear(&c->blk_sig[index]); sb_clear(&c->blk_part[index]);
         c->index = index;
         cJSON *ty = cJSON_GetObjectItemCaseSensitive(copy, "type");
         const char *bt = cJSON_IsString(ty) ? ty->valuestring : "";
@@ -1447,9 +1556,8 @@ static void turn_event(turn_ctx *c, cJSON *j, const char *type) {
         return;
     }
     if (!strcmp(type, "content_block_delta")) {
-        cJSON *ix = cJSON_GetObjectItemCaseSensitive(j, "index");
-        int index = cJSON_IsNumber(ix) ? (int)ix->valuedouble : c->index;
-        cJSON *blk = turn_block(c, index);
+        int index = json_slot_idx(cJSON_GetObjectItemCaseSensitive(j, "index"), c->index);
+        if (!turn_block(c, index)) return;
         cJSON *d = cJSON_GetObjectItemCaseSensitive(j, "delta");
         cJSON *dt = d ? cJSON_GetObjectItemCaseSensitive(d, "type") : NULL;
         const char *k = cJSON_IsString(dt) ? dt->valuestring : "";
@@ -1457,19 +1565,19 @@ static void turn_event(turn_ctx *c, cJSON *j, const char *type) {
             cJSON *tx = cJSON_GetObjectItemCaseSensitive(d, "text");
             if (!cJSON_IsString(tx) || !tx->valuestring[0]) return;
             term_status_live(++c->out_chunks); term_busy_tick();
-            jstr_append(blk, "text", tx->valuestring);
+            sb_puts(&c->blk_text[index], tx->valuestring);
             turn_text(c, tx->valuestring);
         } else if (!strcmp(k, "thinking_delta")) {
             cJSON *th = cJSON_GetObjectItemCaseSensitive(d, "thinking");
             if (!cJSON_IsString(th) || !th->valuestring[0]) return;
-            jstr_append(blk, "thinking", th->valuestring);
+            sb_puts(&c->blk_think[index], th->valuestring);
             turn_think(c, th->valuestring);
         } else if (!strcmp(k, "signature_delta")) {
             cJSON *sg = cJSON_GetObjectItemCaseSensitive(d, "signature");
-            if (cJSON_IsString(sg)) jstr_append(blk, "signature", sg->valuestring);
+            if (cJSON_IsString(sg)) sb_puts(&c->blk_sig[index], sg->valuestring);
         } else if (!strcmp(k, "input_json_delta")) {
             cJSON *pj = cJSON_GetObjectItemCaseSensitive(d, "partial_json");
-            if (cJSON_IsString(pj)) jstr_append(blk, "_partial", pj->valuestring);
+            if (cJSON_IsString(pj)) sb_puts(&c->blk_part[index], pj->valuestring);
         }
     }
 }
@@ -1501,7 +1609,8 @@ static int turn_line(const char *line, size_t len, void *ud) {
         sb_append(&c->data, v, vl);
         return 0;
     }
-    if (line[0] == '{') {   /* an error body is one JSON line, not an event */
+    sb_append(&c->raw, line, len); sb_putc(&c->raw, '\n');   /* non-SSE body: keep for error details and gzip fallback */
+    if (line[0] == '{') {   /* a single-line JSON error body */
         if (c->data.len) turn_dispatch(c);
         sb_append(&c->data, line, len);
         turn_dispatch(c);
@@ -1516,7 +1625,7 @@ static int turn_line(const char *line, size_t len, void *ud) {
  * otherwise — Gemini has been seen to give every call index 0, and a name arriving where the slot already has one
  * is a new call. With stream_options.include_usage the token counts come in a chunk of their own after the last
  * choice, with no choices in it. */
-static cJSON *cc_slot(turn_ctx *c, int index, const char *id, bool has_name) {
+static cJSON *cc_slot(turn_ctx *c, int index, const char *id, bool has_name, int *slot_idx) {
     bool have_id = id && *id, mapped = index >= 0 && index < TURN_CALLS && c->cc_map[index] > 0;
     int slot = -1, n = cJSON_GetArraySize(c->calls);
     if (have_id) for (int k = 0; k < n; k++) {
@@ -1533,22 +1642,16 @@ static cJSON *cc_slot(turn_ctx *c, int index, const char *id, bool has_name) {
     if (slot < 0) {
         if (n >= TURN_CALLS) return NULL;
         cJSON *it = cJSON_CreateObject();
-        cJSON_AddStringToObject(it, "id", ""); cJSON_AddStringToObject(it, "name", ""); cJSON_AddStringToObject(it, "args", "");
+        cJSON_AddStringToObject(it, "id", ""); cJSON_AddStringToObject(it, "name", "");
         cJSON_AddItemToArray(c->calls, it);
         slot = n;
     }
     if (index >= 0 && index < TURN_CALLS) c->cc_map[index] = slot + 1;
+    if (slot_idx) *slot_idx = slot;
     return cJSON_GetArrayItem(c->calls, slot);
 }
 
-static void cc_usage(turn_ctx *c, cJSON *u) {
-    if (!cJSON_IsObject(u) || !c->stats) return;
-    cJSON *v, *pd = cJSON_GetObjectItemCaseSensitive(u, "prompt_tokens_details");
-    if (cJSON_IsNumber(v = cJSON_GetObjectItemCaseSensitive(u, "prompt_tokens"))) c->stats->prompt_tokens = (int)v->valuedouble;
-    if (cJSON_IsNumber(v = cJSON_GetObjectItemCaseSensitive(u, "completion_tokens"))) c->stats->eval_tokens = (int)v->valuedouble;
-    if (pd && cJSON_IsNumber(v = cJSON_GetObjectItemCaseSensitive(pd, "cached_tokens"))) c->stats->cache_read = (int)v->valuedouble;   /* a part of prompt_tokens */
-    if (pd && cJSON_IsNumber(v = cJSON_GetObjectItemCaseSensitive(pd, "cache_write_tokens"))) c->stats->cache_write = (int)v->valuedouble;
-}
+static void cc_usage(turn_ctx *c, cJSON *u) { cc_usage_into(c->stats, u); }
 
 static void cc_event(turn_ctx *c, cJSON *j) {
     if (cJSON_IsArray(j)) j = cJSON_GetArrayItem(j, 0);   /* an error can come as [{"error": …}] */
@@ -1582,14 +1685,15 @@ static void cc_event(turn_ctx *c, cJSON *j) {
         cJSON *fn = cJSON_GetObjectItemCaseSensitive(t, "function");
         cJSON *nm = fn ? cJSON_GetObjectItemCaseSensitive(fn, "name") : NULL, *ar = fn ? cJSON_GetObjectItemCaseSensitive(fn, "arguments") : NULL;
         bool has_name = cJSON_IsString(nm) && nm->valuestring[0];
-        cJSON *slot = cc_slot(c, cJSON_IsNumber(ix) ? (int)ix->valuedouble : 0, cJSON_IsString(id) ? id->valuestring : NULL, has_name);
+        int slot_idx = -1;
+        cJSON *slot = cc_slot(c, json_slot_idx(ix, 0), cJSON_IsString(id) ? id->valuestring : NULL, has_name, &slot_idx);
         if (!slot) continue;
         turn_close_thinking(c);
         term_busy(turn_busy("calling tools"));
         cJSON *sid = cJSON_GetObjectItemCaseSensitive(slot, "id"), *snm = cJSON_GetObjectItemCaseSensitive(slot, "name");
         if (cJSON_IsString(id) && id->valuestring[0] && !sid->valuestring[0]) cJSON_ReplaceItemInObject(slot, "id", cJSON_CreateString(id->valuestring));
         if (has_name && !snm->valuestring[0]) cJSON_ReplaceItemInObject(slot, "name", cJSON_CreateString(nm->valuestring));
-        if (cJSON_IsString(ar)) jstr_append(slot, "args", ar->valuestring);
+        if (cJSON_IsString(ar) && slot_idx >= 0 && slot_idx < TURN_CALLS) sb_puts(&c->cc_args[slot_idx], ar->valuestring);
         cJSON *x = cJSON_GetObjectItemCaseSensitive(t, "extra_content");   /* Gemini's thought signature, on its call */
         if (cJSON_IsObject(x)) {
             if (cJSON_GetObjectItemCaseSensitive(slot, "extra")) cJSON_ReplaceItemInObject(slot, "extra", cJSON_Duplicate(x, 1));
@@ -1620,19 +1724,20 @@ static cJSON *cc_finish(turn_ctx *c, chat_stats *st) {
     cJSON_AddStringToObject(msg, "role", "assistant");
     cJSON_AddStringToObject(msg, "content", c->text.data ? c->text.data : "");
     cJSON *out = cJSON_CreateArray(), *it;
-    int seq = 0;
+    int seq = 0, idx = 0;
     cJSON_ArrayForEach(it, c->calls) {
-        cJSON *id = cJSON_GetObjectItemCaseSensitive(it, "id"), *nm = cJSON_GetObjectItemCaseSensitive(it, "name"), *ar = cJSON_GetObjectItemCaseSensitive(it, "args");
+        cJSON *id = cJSON_GetObjectItemCaseSensitive(it, "id"), *nm = cJSON_GetObjectItemCaseSensitive(it, "name");
+        const char *as = (idx < TURN_CALLS && c->cc_args[idx].len) ? c->cc_args[idx].data : "{}";
+        idx++;
         seq++;
         if (!cJSON_IsString(nm) || !nm->valuestring[0]) continue;   /* arguments with no function to call */
         cJSON *call = cJSON_CreateObject(), *fn = cJSON_AddObjectToObject(call, "function");
-        char idbuf[48];
+        char idbuf[128];
         if (cJSON_IsString(id) && id->valuestring[0]) snprintf(idbuf, sizeof idbuf, "%s", id->valuestring); else snprintf(idbuf, sizeof idbuf, "call_%d", seq);
         cJSON_AddStringToObject(call, "id", idbuf);
         cJSON *x = cJSON_GetObjectItemCaseSensitive(it, "extra");
         if (x) cJSON_AddItemToObject(call, "extra_content", cJSON_Duplicate(x, 1));
         cJSON_AddStringToObject(fn, "name", nm->valuestring);
-        const char *as = cJSON_IsString(ar) && ar->valuestring[0] ? ar->valuestring : "{}";
         cJSON *parsed = cJSON_Parse(as);
         if (parsed) cJSON_AddItemToObject(fn, "arguments", parsed); else cJSON_AddStringToObject(fn, "arguments", as);
         cJSON_AddItemToArray(out, call);
@@ -1644,10 +1749,20 @@ static cJSON *cc_finish(turn_ctx *c, chat_stats *st) {
 
 static void cc_ctx_init(turn_ctx *c) {
     md_init(&c->md); sb_init(&c->data); sb_init(&c->text); sb_init(&c->raw);
+    for (int i = 0; i < TURN_CALLS; i++) {
+        sb_init(&c->blk_text[i]); sb_init(&c->blk_think[i]);
+        sb_init(&c->blk_sig[i]); sb_init(&c->blk_part[i]);
+        sb_init(&c->cc_args[i]);
+    }
     c->blocks = cJSON_CreateArray(); c->calls = cJSON_CreateArray(); c->index = -1;
 }
 static void cc_ctx_free(turn_ctx *c) {
     cJSON_Delete(c->blocks); cJSON_Delete(c->calls); sb_free(&c->data); sb_free(&c->text); sb_free(&c->raw);
+    for (int i = 0; i < TURN_CALLS; i++) {
+        sb_free(&c->blk_text[i]); sb_free(&c->blk_think[i]);
+        sb_free(&c->blk_sig[i]); sb_free(&c->blk_part[i]);
+        sb_free(&c->cc_args[i]);
+    }
 }
 
 /* a whole stream of lines at once, nothing shown: the pure half, for the tests */
@@ -1681,6 +1796,20 @@ static void turn_restart(turn_ctx *c) {
     cc_ctx_init(c);
 }
 
+static bool turn_nothing_shown(void *ud) {
+    turn_ctx *c = ud;
+    return !c->got_content && !c->think_tokens && !c->out_chunks;
+}
+static const char *turn_err_text(void *ud) {
+    turn_ctx *c = ud;
+    return c->error[0] ? c->error : c->raw.data;
+}
+static void turn_before_retry(void *ud, bool clear_spin) {
+    turn_ctx *c = ud;
+    if (clear_spin) turn_spin_clear(c);
+    turn_restart(c);
+}
+
 cJSON *provider_turn(cJSON *messages, cJSON *tools, chat_stats *stats, bool *aborted) {
     *aborted = false;
     ollama_error[0] = 0;
@@ -1711,56 +1840,23 @@ cJSON *provider_turn(cJSON *messages, cJSON *tools, chat_stats *stats, bool *abo
     cc_ctx_init(&c); c.stats = stats;
     gettimeofday(&c.t0, NULL);
     term_raw(true);
-    http_interrupt_fd = g_cfg.interactive ? term_interrupt_fd() : -1;
-    http_interrupt_check = term_poll_interrupt;
-    http_idle = turn_idle; http_idle_ud = &c;
-    http_headers = hdrs;
+    http_opts ho = {
+        .interrupt_fd = g_cfg.interactive ? term_interrupt_fd() : -1,
+        .idle_timeout_ms = ollama_call.idle_ms > 0 ? ollama_call.idle_ms : http_idle_timeout_ms,
+        .interrupt_check = term_poll_interrupt,
+        .idle = turn_idle,
+        .idle_ud = &c,
+        .headers = hdrs,
+    };
     term_busy(turn_busy("waiting for model"));
     turn_idle(&c);
     http_result res;
-    int idle_was = http_idle_timeout_ms;
-    if (ollama_call.idle_ms > 0) http_idle_timeout_ms = ollama_call.idle_ms;
-    int rc = 0;
-    bool dropped = false;   /* the Flex tier taken out of the body after a refusal: once */
-    for (int calls = 1;; calls++) {
-        http_headers = hdrs;
-        bool flex = provider_body_flex(body);
-        if (flex && http_idle_timeout_ms < FLEX_IDLE_MS) http_idle_timeout_ms = FLEX_IDLE_MS;   /* a Flex call may sit in a queue */
-        char *zbody; size_t zlen; bool gz = wire_gzip(p, body, false, &zbody, &zlen);
-        rc = http_request_bytes(provider_base_url(p), "POST", path, gz ? zbody : body, gz ? zlen : strlen(body), gz, NULL, on_line, &c, &res);
-        bool nothing = !c.got_content && !c.think_tokens && !c.out_chunks;   /* nothing of the answer was shown: the call may be made again */
-        const char *said = c.error[0] ? c.error : c.raw.data;
-        if (gz && rc == 0 && !res.aborted && gzip_refused(res.status, said) && nothing) {
-            turn_restart(&c);   /* the same call plain, once */
-            rc = http_request_bytes(provider_base_url(p), "POST", path, body, strlen(body), false, NULL, on_line, &c, &res);
-            if (rc == 0 && !res.aborted && res.status >= 200 && res.status <= 299) provider_gzip_refused(p);
-            nothing = !c.got_content && !c.think_tokens && !c.out_chunks;
-            said = c.error[0] ? c.error : c.raw.data;
-        }
-        free(zbody);
-        if (rc != 0 || res.aborted || !flex || !nothing) break;
-        if (!dropped && flex_refused(res.status, said)) {   /* a model without Flex: the same call at Standard */
-            turn_spin_clear(&c);
-            char *plain = provider_flex_refuse(p, mid, false) ? provider_without_tier(body) : NULL;
-            if (!plain) break;
-            free(body); body = plain; dropped = true; calls--;
-            turn_restart(&c);
-            continue;
-        }
-        int wait = flex_retry_status(res.status) ? retry_delay_s(calls) : 0;
-        if (wait <= 0) break;
-        turn_spin_clear(&c);
-        printf(C_DIM "  Gemini Flex is busy (%d): trying again in %d s (call %d of %d), esc to stop" C_RESET "\n", res.status, wait, calls + 1, FLEX_TRIES);
-        turn_restart(&c);
-        if (!flex_wait(wait, turn_idle, &c)) { res.aborted = true; break; }
-        const char *want = provider_service_tier(p, mid);
-        if (!want || strcmp(want, "flex")) {
-            char *nb = provider_with_tier(body, want);
-            if (nb) { free(body); body = nb; }
-        }
-    }
-    http_idle_timeout_ms = idle_was;
-    http_headers = NULL; http_idle = NULL; http_interrupt_fd = -1;
+    provider_send_ctx sc = {
+        .p = p, .mid = mid, .path = path,
+        .body = &body, .on_line = on_line, .ud = &c, .ho = &ho,
+        .nothing_shown = turn_nothing_shown, .err_text = turn_err_text, .before_retry = turn_before_retry,
+    };
+    int rc = provider_send_with_retry(&sc, &res);
     term_busy(NULL);
     ratelimit_set(model, &res.rl);
     free(body); sb_free(&keep);
@@ -1772,7 +1868,7 @@ cJSON *provider_turn(cJSON *messages, cJSON *tools, chat_stats *stats, bool *abo
     struct timeval t1; gettimeofday(&t1, NULL);
     if (stats) {
         stats->total_seconds = (double)(t1.tv_sec - c.t0.tv_sec) + (double)(t1.tv_usec - c.t0.tv_usec) / 1e6;
-        if (c.think_tokens) { stats->think_chunks = c.think_tokens; stats->think_seconds = c.think_secs > 0 ? c.think_secs : turn_elapsed(&c.t_think); }
+        if (c.think_tokens) { stats->think_chunks = c.think_tokens; stats->think_seconds = c.think_secs > 0 ? c.think_secs : timeval_elapsed(&c.t_think); }
     }
     cJSON *msg = NULL;
     bool failed = false;
@@ -1792,6 +1888,7 @@ cJSON *provider_turn(cJSON *messages, cJSON *tools, chat_stats *stats, bool *abo
     }
     if (res.aborted || !failed) {
         if (c.got_content && !ollama_quiet) printf("\n");
+        if (!cc) turn_flush_blocks(&c);
         msg = cc ? cc_finish(&c, stats) : assistant_from_blocks(c.blocks, c.stop_reason, c.refusal, stats);
         if (res.aborted) {
             cJSON *ct = cJSON_GetObjectItemCaseSensitive(msg, "content");
@@ -1816,45 +1913,9 @@ int provider_embed_parse(const char *json, int expected, float **vecs_out, int *
         snprintf(err, err_n, "expected %d embeddings, got %d (%s)", expected, cJSON_IsArray(data) ? cJSON_GetArraySize(data) : 0, d);
         cJSON_Delete(j); return -1;
     }
-    cJSON *first = cJSON_GetArrayItem(data, 0);
-    cJSON *femb = first ? cJSON_GetObjectItemCaseSensitive(first, "embedding") : NULL;
-    int dim = cJSON_IsArray(femb) ? cJSON_GetArraySize(femb) : 0;
-    if (dim <= 0 || dim > 8192) {
-        snprintf(err, err_n, "invalid embedding dimension %d", dim);
-        cJSON_Delete(j); return -1;
-    }
-    float *buf = xmalloc(sizeof(float) * (size_t)expected * (size_t)dim);
-    bool *seen = xmalloc(sizeof(bool) * (size_t)expected);
-    memset(seen, 0, sizeof(bool) * (size_t)expected);
-    for (int i = 0; i < expected; i++) {
-        cJSON *item = cJSON_GetArrayItem(data, i);
-        cJSON *idxv = item ? cJSON_GetObjectItemCaseSensitive(item, "index") : NULL;
-        int slot = cJSON_IsNumber(idxv) ? (int)idxv->valuedouble : i;
-        cJSON *emb = item ? cJSON_GetObjectItemCaseSensitive(item, "embedding") : NULL;
-        if (slot < 0 || slot >= expected || seen[slot] || !cJSON_IsArray(emb) || cJSON_GetArraySize(emb) != dim) {
-            snprintf(err, err_n, "malformed embedding entry %d", i);
-            free(seen); free(buf); cJSON_Delete(j); return -1;
-        }
-        seen[slot] = true;
-        float *dst = buf + (size_t)slot * (size_t)dim;
-        double norm2 = 0.0;
-        int k = 0;
-        cJSON *v;
-        cJSON_ArrayForEach(v, emb) {
-            float fv = cJSON_IsNumber(v) && isfinite(v->valuedouble) ? (float)v->valuedouble : 0.0f;
-            dst[k++] = fv;
-            norm2 += (double)fv * (double)fv;
-        }
-        if (norm2 > 1e-12) {
-            float inv = (float)(1.0 / sqrt(norm2));
-            for (k = 0; k < dim; k++) dst[k] *= inv;
-        }
-    }
-    free(seen);
+    int rc = embed_normalize_rows(data, expected, true, vecs_out, dim_out, err, err_n);
     cJSON_Delete(j);
-    *vecs_out = buf;
-    *dim_out = dim;
-    return 0;
+    return rc;
 }
 
 int provider_embed(const char *model_spec, const char *const *inputs, int n, float **vecs_out, int *dim_out, char *err, size_t err_n) {
@@ -1870,21 +1931,11 @@ int provider_embed(const char *model_spec, const char *const *inputs, int n, flo
     const char *hdrs[4]; sbuf keep; sb_init(&keep);
     if (!provider_call_headers(model_spec, hdrs, &keep, err, err_n)) { sb_free(&keep); return -1; }
 
-    cJSON *req = cJSON_CreateObject();
-    cJSON_AddStringToObject(req, "model", mid);
-    cJSON *arr = cJSON_AddArrayToObject(req, "input");
-    for (int i = 0; i < n; i++) cJSON_AddItemToArray(arr, cJSON_CreateString(inputs[i] ? inputs[i] : ""));
-    char *body = cJSON_PrintUnformatted(req);
-    cJSON_Delete(req);
+    char *body = embed_build_request(mid, inputs, n);
 
     sbuf out; sb_init(&out); http_result res;
-    const char *const *prev_h = http_headers;
-    int idle_was = http_idle_timeout_ms;
-    http_headers = hdrs;
-    http_idle_timeout_ms = 60000;
-    int rc = http_request(provider_base_url(p), "POST", "/embeddings", body, &out, NULL, NULL, &res);
-    http_headers = prev_h;
-    http_idle_timeout_ms = idle_was;
+    http_opts ho = { .interrupt_fd = -1, .idle_timeout_ms = 60000, .headers = hdrs };
+    int rc = http_request_opts(provider_base_url(p), "POST", "/embeddings", body, &out, NULL, NULL, &ho, &res);
     free(body); sb_free(&keep);
 
     if (rc != 0) { snprintf(err, err_n, "%s", res.err[0] ? res.err : "request failed"); sb_free(&out); return -1; }

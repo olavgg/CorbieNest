@@ -17,8 +17,112 @@
 #include <sys/prctl.h>
 #endif
 #include <sys/wait.h>
+#include <sys/resource.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
+
+extern char **environ;
+
+/* ---------- shared low-level helpers (used by tools.c, mcp.c, worktree.c) ---------- */
+unsigned long long fnv1a_64(const char *s) {
+    unsigned long long h = 1469598103934665603ULL;
+    for (; s && *s; s++) { h ^= (unsigned char)*s; h *= 1099511628211ULL; }
+    return h;
+}
+
+bool cloexec_pipe(int p[2]) {
+#ifdef __linux__
+    return pipe2(p, O_CLOEXEC) == 0;
+#else
+    if (pipe(p) != 0) return false;
+    fcntl(p[0], F_SETFD, FD_CLOEXEC);
+    fcntl(p[1], F_SETFD, FD_CLOEXEC);
+    return true;
+#endif
+}
+
+int fd_close_limit(void) {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur > 0) {
+        if (rl.rlim_cur > 65536) return 65536;
+        return (int)rl.rlim_cur;
+    }
+    long m = sysconf(_SC_OPEN_MAX);
+    if (m > 0 && m <= 65536) return (int)m;
+    return 1024;
+}
+
+void close_fds_from(int min_fd, int max_fd) {
+    for (int f = min_fd; f < max_fd; f++) close(f);
+}
+
+long waitpid_retry(long pid, int *status, int flags) {
+    pid_t r;
+    while ((r = waitpid((pid_t)pid, status, flags)) < 0 && errno == EINTR) {}
+    return (long)r;
+}
+
+double mono_seconds(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+char *find_executable(const char *cmd) {
+    if (!cmd || !*cmd) return NULL;
+    if (strchr(cmd, '/')) {
+        if (access(cmd, X_OK) == 0 && !is_dir(cmd)) return xstrdup(cmd);
+        return NULL;
+    }
+    const char *path = getenv("PATH");
+    if (!path || !*path) path = "/usr/bin:/bin:/usr/local/bin";
+    for (const char *p = path; *p; ) {
+        const char *e = strchr(p, ':');
+        size_t n = e ? (size_t)(e - p) : strlen(p);
+        char full[PATH_MAX + 64];
+        int k = snprintf(full, sizeof full, "%.*s/%s", n ? (int)n : 1, n ? p : ".", cmd);
+        if (k > 0 && (size_t)k < sizeof full && access(full, X_OK) == 0 && !is_dir(full))
+            return xstrdup(full);
+        if (!e) break;
+        p = e + 1;
+    }
+    return NULL;
+}
+
+static bool write_all_eintr(int fd, const char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, buf + off, len - off);
+        if (w > 0) { off += (size_t)w; continue; }
+        if (w < 0 && errno == EINTR) continue;
+        return false;
+    }
+    return true;
+}
+
+static int write_file_checked(const char *path, const char *data, size_t len, bool nofollow) {
+    int flags = O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | (nofollow ? O_NOFOLLOW : 0);
+    int fd = open(path, flags, 0666);
+    if (fd < 0) return -1;
+    bool ok = !len || write_all_eintr(fd, data, len);
+    int saved = errno;
+    if (close(fd) != 0 && ok) { ok = false; saved = errno; }
+    if (!ok) { errno = saved; return -1; }
+    return 0;
+}
+
+static const char *const IGNORED_DIRS[] = {
+    ".git", "node_modules", "build", "target", "dist", ".gradle", ".idea",
+    ".venv", "venv", "__pycache__", ".next", ".cache", ".tox",
+    ".mypy_cache", ".pytest_cache", "coverage", ".corbienest", ".claude", ".worktrees", NULL
+};
+static const char *const GREP_EXCL_BASE[] = {
+    ".git", "node_modules", ".venv", "__pycache__", NULL
+};
+static const char *const GREP_EXCL_INDEX[] = {
+    "build", "target", "dist", ".gradle", ".idea", ".next", ".cache", ".claude", ".corbienest", ".worktrees", NULL
+};
 
 #define CONF_EDIT_K 0
 #define CONF_BASH_K 1
@@ -97,8 +201,7 @@ static void project_dir(char *buf, size_t n);
 static const char *perm_path(void) {
     static char path[1200];
     char cwd[PATH_MAX]; project_dir(cwd, sizeof cwd);
-    unsigned long long h = 1469598103934665603ULL;   /* FNV-1a, 64 bit */
-    for (const char *p = cwd; *p; p++) { h ^= (unsigned char)*p; h *= 1099511628211ULL; }
+    unsigned long long h = fnv1a_64(cwd);
     snprintf(path, sizeof path, "%s/permissions/%016llx.rules", config_dir(), h);
     return path;
 }
@@ -202,14 +305,21 @@ static bool fetch_rule_matches(const char *rule, const char *url) {
 /* glob_match() lives in util.c (shared with repo_index.c). */
 
 /* A bash deny/ask pattern against a command: the whole command, or any one of its parts. The parts are split at ; | &
- * and newlines (so "cd x && rm y" has an "rm y" in it), a leading NAME=value is dropped, and a path in front of the
- * program is cut to its name too (/bin/rm is rm). */
+ * { } newlines (and un-prefixed ( ) subshells, leaving $(...) to the caller's VERDICT_ASK check), a leading NAME=value is
+ * dropped, and a path in front of the program is cut to its name too (/bin/rm is rm). */
+static bool is_bash_sep(const char *start, const char *p) {
+    if (!*p) return true;
+    if (strchr(";|&\n{}", *p)) return true;
+    if (*p == '(' && (p == start || p[-1] != '$')) return true;
+    if (*p == ')' && (p == start || p[-1] != '$')) return true;
+    return false;
+}
 static bool bash_match(const char *pat, const char *cmd) {
     if (glob_match(pat, cmd)) return true;
     const char *p = cmd;
     for (;;) {
-        while (*p == ' ' || *p == '\t') p++;
-        const char *e = p; while (*e && !strchr(";|&\n", *e)) e++;
+        while (*p == ' ' || *p == '\t' || (*p && strchr("{()}", *p) && !(*p == '(' && p > cmd && p[-1] == '$'))) p++;
+        const char *e = p; while (*e && !is_bash_sep(cmd, e)) e++;
         const char *w = p;
         for (;;) {   /* leading NAME=value words */
             const char *we = w; while (we < e && *we != ' ' && *we != '\t') we++;
@@ -232,6 +342,20 @@ static bool bash_match(const char *pat, const char *cmd) {
     }
 }
 
+#ifdef __APPLE__
+static bool glob_match_ci(const char *p, const char *s) {
+    const char *star = NULL, *mark = NULL;
+    while (*s) {
+        if (*p == '*') { while (*p == '*') p++; star = p; mark = s; continue; }
+        if (*p && (*p == '?' || tolower((unsigned char)*p) == tolower((unsigned char)*s))) { p++; s++; continue; }
+        if (!star) return false;
+        p = star; s = ++mark;
+    }
+    while (*p == '*') p++;
+    return !*p;
+}
+#endif
+
 /* What one saved rule says about a target of `tool` ("bash", "edit" or "fetch"); the target is the command, the path
  * (as perm_path_norm() gives it) or the URL. */
 int perm_rule_verdict(const char *rule, const char *tool, const char *target) {
@@ -249,6 +373,12 @@ int perm_rule_verdict(const char *rule, const char *tool, const char *target) {
         } else if (!strcmp(tool, "fetch")) {
             if (strchr(pat, '/')) hit = glob_match(pat, target);
             else { char host[512]; hit = url_host(target, host, sizeof host) && glob_match(pat, host); }
+        } else if (!strcmp(tool, "edit")) {
+#ifdef __APPLE__
+            hit = glob_match_ci(pat, target);
+#else
+            hit = glob_match(pat, target);
+#endif
         } else hit = glob_match(pat, target);
         return hit ? (deny ? VERDICT_DENY : VERDICT_ASK) : VERDICT_NONE;
     }
@@ -260,8 +390,10 @@ int perm_rule_verdict(const char *rule, const char *tool, const char *target) {
 }
 
 /* The verdict of all the project's rules on a target: deny beats ask beats allow. *rule is the rule that decided it. */
+static int perm_verdict_edit(const char *path, const char **rule);
 static int perm_verdict(int kind, const char *target, const char **rule) {
-    const char *tool = kind == CONF_EDIT_K ? "edit" : kind == CONF_BASH_K ? "bash" : kind == CONF_MCP_K ? "mcp" : "fetch";
+    if (kind == CONF_EDIT_K) return perm_verdict_edit(target, rule);
+    const char *tool = kind == CONF_BASH_K ? "bash" : kind == CONF_MCP_K ? "mcp" : "fetch";
     int best = VERDICT_NONE;
     *rule = NULL;
     for (int i = 0; i < g_perm_n; i++) {
@@ -273,29 +405,148 @@ static int perm_verdict(int kind, const char *target, const char **rule) {
     return best;
 }
 
-/* The path a rule is matched against: ~ expanded, a .. resolved in the directory part (the file may not exist yet), the
- * working directory and any ./ taken off, so "src/../.env" is ".env" and "/home/x/proj/a" is "a". Malloc'd. */
-static char *perm_path_norm(const char *path) {
-    char *p = expand_home(path);
-    if (strstr(p, "..")) {
-        char *slash = strrchr(p, '/');
-        const char *base = slash ? slash + 1 : p;
-        char dirp[PATH_MAX], rp[PATH_MAX];
-        if (!slash) snprintf(dirp, sizeof dirp, ".");
-        else if (slash == p) snprintf(dirp, sizeof dirp, "/");
-        else snprintf(dirp, sizeof dirp, "%.*s", (int)(slash - p), p);
-        if (realpath(dirp, rp)) {
-            char *n = xmalloc(strlen(rp) + strlen(base) + 2);
-            sprintf(n, "%s/%s", !strcmp(rp, "/") ? "" : rp, base);
-            free(p); p = n;
+/* Lexically normalize an absolute base + relative remainder, collapsing "." and ".." segments. */
+static char *collapse_abs_path(const char *abs_base, const char *rest) {
+    char **segs = NULL; int ns = 0, cap = 0;
+    sbuf joined; sb_init(&joined);
+    sb_puts(&joined, abs_base && *abs_base ? abs_base : "/");
+    if (rest && *rest) {
+        if (joined.len && joined.data[joined.len - 1] != '/') sb_putc(&joined, '/');
+        sb_puts(&joined, rest);
+    }
+    const char *p = joined.data ? joined.data : "/";
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *e = p; while (*e && *e != '/') e++;
+        size_t l = (size_t)(e - p);
+        if (l == 1 && p[0] == '.') { /* skip */ }
+        else if (l == 2 && p[0] == '.' && p[1] == '.') { if (ns > 0) { free(segs[--ns]); } }
+        else {
+            if (ns == cap) { cap = cap ? cap * 2 : 16; segs = xrealloc(segs, sizeof *segs * (size_t)cap); }
+            segs[ns++] = xstrndup(p, l);
+        }
+        p = e;
+    }
+    sb_free(&joined);
+    sbuf out; sb_init(&out);
+    if (ns == 0) sb_putc(&out, '/');
+    else for (int i = 0; i < ns; i++) { sb_putc(&out, '/'); sb_puts(&out, segs[i]); free(segs[i]); }
+    free(segs);
+    return sb_detach(&out);
+}
+
+/* Best-effort realpath: resolves symlinks even without "..", follows dangling symlinks, and resolves the
+ * nearest existing ancestor while lexically collapsing ".." in the non-existent suffix. */
+static char *resolve_path_norm(const char *p, int depth) {
+    char rp[PATH_MAX];
+    if (realpath(p, rp)) return xstrdup(rp);
+    struct stat st;
+    if (depth < 8 && lstat(p, &st) == 0 && S_ISLNK(st.st_mode)) {
+        char link[PATH_MAX];
+        ssize_t ln = readlink(p, link, sizeof link - 1);
+        if (ln > 0) {
+            link[ln] = 0;
+            if (link[0] == '/') return resolve_path_norm(link, depth + 1);
+            char *d = xstrdup(p); char *sl = strrchr(d, '/');
+            sbuf next; sb_init(&next);
+            if (!sl) sb_puts(&next, link);
+            else if (sl == d) sb_printf(&next, "/%s", link);
+            else { *sl = 0; sb_printf(&next, "%s/%s", d, link); }
+            free(d);
+            char *res = resolve_path_norm(next.data, depth + 1);
+            sb_free(&next);
+            return res;
         }
     }
-    char cwd[PATH_MAX];
-    if (p[0] == '/' && getcwd(cwd, sizeof cwd) && !strncmp(p, cwd, strlen(cwd)) && p[strlen(cwd)] == '/') {
-        char *n = xstrdup(p + strlen(cwd) + 1); free(p); p = n;
+    /* Walk up to the nearest existing ancestor */
+    char *d = xstrdup(p);
+    const char *rest = "";
+    char base[PATH_MAX] = "";
+    bool found = false;
+    for (;;) {
+        char *sl = strrchr(d, '/');
+        if (!sl) { if (realpath(".", base)) { found = true; rest = p; } break; }
+        if (sl == d) { snprintf(base, sizeof base, "/"); found = true; rest = p + 1; break; }
+        *sl = 0;
+        if (realpath(d, base)) { found = true; rest = p + (sl - d) + 1; break; }
+    }
+    free(d);
+    if (!found) {
+        if (p[0] == '/') return collapse_abs_path("/", p + 1);
+        if (realpath(".", base)) return collapse_abs_path(base, p);
+        return xstrdup(p);
+    }
+    return collapse_abs_path(base, rest);
+}
+
+/* Strip working directory (and leading ./) from a normalized path in place (returns malloc'd). */
+static char *strip_cwd_prefix(char *p) {
+    char cwd[PATH_MAX], rcwd[PATH_MAX];
+    const char *cands[2] = { NULL, NULL };
+    int nc = 0;
+    if (getcwd(cwd, sizeof cwd)) {
+        if (realpath(cwd, rcwd)) cands[nc++] = rcwd;
+        if (!nc || strcmp(cands[0], cwd) != 0) cands[nc++] = cwd;
+    }
+    if (p[0] == '/') {
+        for (int i = 0; i < nc; i++) {
+            const char *cur = cands[i];
+            size_t cl = strlen(cur);
+            if (cl > 1 && !strncmp(p, cur, cl) && p[cl] == '/') {
+                char *n = xstrdup(p + cl + 1); free(p); p = n;
+                break;
+            } else if (cl == 1 && cur[0] == '/' && p[0] == '/' && p[1] != 0) {
+                char *n = xstrdup(p + 1); free(p); p = n;
+                break;
+            }
+        }
     }
     while (p[0] == '.' && p[1] == '/') { char *n = xstrdup(p + 2); free(p); p = n; }
     return p;
+}
+
+/* Lexical normalization without following symlinks: ~ expanded, . and .. collapsed, working directory stripped. */
+char *perm_path_lex(const char *path) {
+    char *exp = expand_home(path ? path : "");
+    char cwd[PATH_MAX], rcwd[PATH_MAX];
+    const char *base = (exp[0] == '/') ? "/" : (getcwd(cwd, sizeof cwd) ? (realpath(cwd, rcwd) ? rcwd : cwd) : "/");
+    char *p = collapse_abs_path(base, exp[0] == '/' ? exp + 1 : exp);
+    free(exp);
+    return strip_cwd_prefix(p);
+}
+
+/* The path a rule is matched against: ~ expanded, symlinks and .. resolved (even for non-existent parents), the
+ * working directory and any ./ taken off, so "src/../.env", symlink->"/.env", and "a/nope/../../.env" match ".env". Malloc'd. */
+char *perm_path_norm(const char *path) {
+    char *exp = expand_home(path ? path : "");
+    char *p = resolve_path_norm(exp, 0);
+    free(exp);
+    return strip_cwd_prefix(p);
+}
+
+/* Match edit rules: deny/ask check both the lexical path (so rules naming a symlink such as .env still match
+ * when the link points outside cwd or is dangling) and the resolved path (so symlinks pointing at a denied
+ * file are caught); allow rules check only the lexical path. */
+static int perm_verdict_edit(const char *path, const char **rule) {
+    char *lex = perm_path_lex(path ? path : "");
+    char *res = perm_path_norm(path ? path : "");
+    int best = VERDICT_NONE;
+    *rule = NULL;
+    /* Note: check lex first; for deny/ask also check res so symlinks cannot bypass a rule. */
+    for (int i = 0; i < g_perm_n; i++) {
+        const char *r = g_perm[i];
+        int v = perm_rule_verdict(r, "edit", lex);
+        if (v != VERDICT_DENY && (!strncmp(r, "deny ", 5) || !strncmp(r, "ask ", 4))) {
+            int vr = perm_rule_verdict(r, "edit", res);
+            if (vr == VERDICT_DENY || (vr == VERDICT_ASK && v == VERDICT_NONE)) v = vr;
+        }
+        if (v == VERDICT_DENY) { *rule = r; best = v; break; }
+        if (v == VERDICT_ASK && best != VERDICT_ASK) { best = v; *rule = r; }
+        else if (v == VERDICT_ALLOW && best == VERDICT_NONE) { best = v; *rule = r; }
+    }
+    free(lex); free(res);
+    return best;
 }
 
 /* ---------- checkpoints (for /rewind) ----------
@@ -322,7 +573,7 @@ static int g_tool_saved = -1;
 void (*tools_copy_wrote)(const char *path) = NULL;
 bool tools_enter(const char *root) {
     if (g_tool_saved >= 0 || !root) return false;
-    int fd = open(".", O_RDONLY | O_DIRECTORY);
+    int fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) return false;
     if (!getcwd(g_tool_home, sizeof g_tool_home)) g_tool_home[0] = 0;
     if (chdir(root) != 0) { close(fd); g_tool_home[0] = 0; return false; }
@@ -449,18 +700,24 @@ static int ckpt_diff1(const ckpt_t *c, sbuf *out) {
     char tmp[1100]; snprintf(tmp, sizeof tmp, "%s/corbienest_was_XXXXXX", tmpdir && *tmpdir ? tmpdir : "/tmp");
     int fd = mkstemp(tmp);
     if (fd < 0) return 0;
-    size_t off = 0;
-    while (c->existed && off < c->len) { ssize_t w = write(fd, c->content + off, c->len - off); if (w <= 0) break; off += (size_t)w; }
+    if (c->existed && c->len) (void)write_all_eintr(fd, c->content, c->len);
     close(fd);
-    char *qold = shell_escape(tmp), *qnew = shell_escape(is_file(c->path) ? c->path : "/dev/null"), *qname = shell_escape(c->path);
     sbuf cmd; sb_init(&cmd);
-    sb_printf(&cmd, "diff -u -L a/%s -L b/%s %s %s 2>&1", qname, qname, qold, qnew);
+    sb_puts(&cmd, "diff -u -L ");
+    { sbuf la; sb_init(&la); sb_printf(&la, "a/%s", c->path); sb_put_sh_quote(&cmd, la.data); sb_free(&la); }
+    sb_puts(&cmd, " -L ");
+    { sbuf lb; sb_init(&lb); sb_printf(&lb, "b/%s", c->path); sb_put_sh_quote(&cmd, lb.data); sb_free(&lb); }
+    sb_puts(&cmd, " -- ");
+    sb_put_sh_quote(&cmd, tmp);
+    sb_putc(&cmd, ' ');
+    sb_put_sh_quote(&cmd, is_file(c->path) ? c->path : "/dev/null");
+    sb_puts(&cmd, " 2>&1");
     FILE *p = popen(cmd.data, "r");
     size_t before = out->len;
     if (p) { char buf[4096]; size_t k; while ((k = fread(buf, 1, sizeof buf, p)) > 0) sb_append(out, buf, k); pclose(p); }
     int differ = 0;
     if (out->len > before) { differ = 1; if (out->data[out->len - 1] != '\n') sb_putc(out, '\n'); }
-    sb_free(&cmd); free(qold); free(qnew); free(qname);
+    sb_free(&cmd);
     unlink(tmp);
     return differ;
 }
@@ -497,8 +754,9 @@ int tools_checkpoint_restore(int turn) {
     for (int i = g_ckpt_n - 1; i >= 0; i--) {
         ckpt_t *c = &g_ckpt[i];
         if (c->turn < turn) continue;
-        if (c->existed) write_whole_file(c->path, c->content, c->len); else unlink(c->path);
-        n++;
+        int rc = c->existed ? write_whole_file(c->path, c->content, c->len) : unlink(c->path);
+        if (rc == 0 || (!c->existed && errno == ENOENT)) n++;
+        else printf("  " C_YELLOW "rewind failed for %s: %s" C_RESET "\n", c->path, strerror(errno));
     }
     /* drop the used records (they are ≥ turn; all such sit at the tail because turns only grow) */
     int keep = 0; for (int i = 0; i < g_ckpt_n; i++) { if (g_ckpt[i].turn >= turn) ckpt_free(&g_ckpt[i]); else g_ckpt[keep++] = g_ckpt[i]; }
@@ -659,12 +917,22 @@ cJSON *tools_definitions(void) {
 static const char *jstr(cJSON *o, const char *k, const char *dflt) {
     cJSON *v = cJSON_GetObjectItemCaseSensitive(o, k);
     if (cJSON_IsString(v) && v->valuestring) return v->valuestring;
-    if (cJSON_IsNumber(v)) { static char nb[64]; snprintf(nb, sizeof nb, "%g", v->valuedouble); return nb; }
+    if (cJSON_IsNumber(v)) {
+        static char nb[8][64];
+        static unsigned ni = 0;
+        char *b = nb[ni++ & 7];
+        snprintf(b, 64, "%g", v->valuedouble);
+        return b;
+    }
     return dflt;
 }
 static int jint(cJSON *o, const char *k, int dflt) {
     cJSON *v = cJSON_GetObjectItemCaseSensitive(o, k);
-    if (cJSON_IsNumber(v)) return (int)v->valuedouble;
+    if (cJSON_IsNumber(v)) {
+        double d = v->valuedouble;
+        if (!(d >= (double)INT_MIN && d <= (double)INT_MAX)) return dflt;
+        return (int)d;
+    }
     if (cJSON_IsString(v) && v->valuestring && isdigit((unsigned char)v->valuestring[0])) return atoi(v->valuestring);
     return dflt;
 }
@@ -700,12 +968,17 @@ static void preview_lines(const char *text, int max_lines, const char *color, co
     while (*p && lines < max_lines) {
         const char *e = strchr(p, '\n');
         size_t n = e ? (size_t)(e - p) : strlen(p);
-        if (lang && n <= w) {
+        sbuf pl; sb_init(&pl);
+        sb_put_clean(&pl, p, n, SAN_CTRL_SPACE | SAN_SHOW_CTRL);
+        const char *ps = pl.data ? pl.data : "";
+        size_t pn = pl.len;
+        if (lang && pn <= w) {
             sbuf h; sb_init(&h);
-            highlight_line(lang, p, &h, color);   /* the line as it is, with the code's colours */
+            highlight_line(lang, ps, &h, color);   /* the line as it is, with the code's colours */
             printf("  %s%s" C_RESET "\n", color, h.data ? h.data : "");
             sb_free(&h);
-        } else printf("  %s%.*s%s" C_RESET "\n", color, (int)(n > w ? w : n), p, n > w ? "…" : "");
+        } else printf("  %s%.*s%s" C_RESET "\n", color, (int)(pn > w ? w : pn), ps, pn > w ? "…" : "");
+        sb_free(&pl);
         lines++;
         if (!e) break;
         p = e + 1;
@@ -721,8 +994,10 @@ static void preview_folded(const char *text, const char *lang) {
     if (text && *text && text[strlen(text) - 1] != '\n') total++;   /* a last line with no newline is a line too */
     if (total <= 1) { preview_lines(text, 12, C_GREEN, lang); return; }
     size_t first = strcspn(text, "\n");
-    char head[256]; snprintf(head, sizeof head, "%.*s", (int)(first > 200 ? 200 : first), text);   /* at most 200 bytes of it */
-    char line[512]; snprintf(line, sizeof line, "  " C_DIM TERM_FOLD_CLOSED " %s" C_RESET C_DIM "  (+%d lines)" C_RESET, head, total - 1);
+    sbuf hp; sb_init(&hp);
+    sb_put_clean(&hp, text, first > 200 ? 200 : first, SAN_CTRL_SPACE);
+    char line[512]; snprintf(line, sizeof line, "  " C_DIM TERM_FOLD_CLOSED " %s" C_RESET C_DIM "  (+%d lines)" C_RESET, hp.data ? hp.data : "", total - 1);
+    sb_free(&hp);
     if (term_fold_begin(line)) { preview_lines(text, total, C_GREEN, lang); term_fold_end(); }
     else preview_lines(text, 12, C_GREEN, lang);
 }
@@ -739,9 +1014,7 @@ static bool confirm_will_ask(int kind, bool *always_flag, const char *cmd) {
     if (tools_no_confirm) return false;
     always_flag = always_here(always_flag);
     const char *rule;
-    char *np = kind == CONF_EDIT && cmd ? perm_path_norm(cmd) : NULL;   /* as confirm() matches it */
-    int v = perm_verdict(kind, np ? np : cmd, &rule);
-    free(np);
+    int v = perm_verdict(kind, cmd, &rule);
     if (v == VERDICT_DENY) return false;
     if (v == VERDICT_ASK) return g_cfg.interactive;
     if (always_flag && *always_flag) return false;
@@ -813,11 +1086,10 @@ static int confirm_body(const char *what, int kind, bool *always_flag, const cha
     return r > 0;
 }
 static int confirm(const char *what, int kind, bool *always_flag, const char *cmd, char **reason) {
-    char *np = kind == CONF_EDIT && cmd ? perm_path_norm(cmd) : NULL;
     sbuf w; sb_init(&w);
     if (g_tool_who) sb_printf(&w, "[%s] %s", g_tool_who, what);   /* a sub-agent asks: the question says which */
-    int r = confirm_body(g_tool_who ? w.data : what, kind, always_here(always_flag), np ? np : cmd, reason);
-    sb_free(&w); free(np);
+    int r = confirm_body(g_tool_who ? w.data : what, kind, always_here(always_flag), cmd, reason);
+    sb_free(&w);
     return r;
 }
 
@@ -895,8 +1167,8 @@ static tool_status t_read_file(cJSON *args, sbuf *out) {
     size_t len = 0;
     char *d = read_whole_file(p, &len, READ_FILE_MAX);
     if (!d) { sb_printf(out, "error: cannot read %s: %s", path, strerror(errno)); free(p); return TOOL_ERROR; }
-    /* binary check */
-    for (size_t i = 0; i < len && i < 4096; i++) if (d[i] == 0) { sb_printf(out, "error: %s appears to be a binary file", path); free(d); free(p); return TOOL_ERROR; }
+    /* binary check (scan whole buffer, matching edit_file) */
+    if (memchr(d, 0, len)) { sb_printf(out, "error: %s appears to be a binary file", path); free(d); free(p); return TOOL_ERROR; }
 
     int total_lines = 0;
     if (g_cfg.index) {
@@ -1015,6 +1287,8 @@ static tool_status t_write_file(cJSON *args, sbuf *out) {
     if (!show_prev) {}
     else if (!asked) preview_folded(content, lang);
     else preview_lines(content, 12, C_GREEN, lang);
+    struct stat pst;
+    bool was_symlink = (lstat(p, &pst) == 0 && S_ISLNK(pst.st_mode));
     char *reason = NULL;
     if (!confirm(exists ? "Overwrite this file?" : "Create this file?", CONF_EDIT, &g_always_write, p, &reason)) {
         sb_printf(out, "User denied writing %s.%s%s", path, reason ? " Reason: " : "", reason ? reason : "");
@@ -1025,7 +1299,11 @@ static tool_status t_write_file(cJSON *args, sbuf *out) {
     if (sl && sl != dir) { *sl = 0; mkdir_p(dir); }
     free(dir);
     ckpt_save(p);
-    if (write_whole_file(p, content, strlen(content)) != 0) { sb_printf(out, "error: cannot write %s: %s", path, strerror(errno)); free(p); return TOOL_ERROR; }
+    /* Inside an isolated copy (g_tool_root), always refuse following symlinks so writes cannot escape the copy. */
+    if (write_file_checked(p, content, strlen(content), g_tool_root != NULL || !was_symlink) != 0) {
+        sb_printf(out, "error: cannot write %s: %s", path, (g_tool_root && errno == ELOOP) ? "refusing to write through a symlink inside an isolated copy" : strerror(errno));
+        free(p); return TOOL_ERROR;
+    }
     tools_read_cache_clear();
     if (g_tools_idx && !g_tool_root) repo_index_mark_dirty(g_tools_idx, p);
     int lines = 0; for (const char *c = content; *c; c++) if (*c == '\n') lines++;
@@ -1075,13 +1353,19 @@ static tool_status t_edit_file(cJSON *args, sbuf *out) {
     /* diff-ish preview */
     if (show_diff) { sbuf t; sb_init(&t); const char *q = olds; while (*q) { const char *e = strchr(q, '\n'); size_t n = e ? (size_t)(e-q) : strlen(q); sb_printf(&t, "- %.*s\n", (int)n, q); if (!e) break; q = e + 1; } preview_lines(t.data, 10, C_RED, NULL); sb_free(&t); }
     if (show_diff) { sbuf t; sb_init(&t); const char *q = news; if (!*q) sb_puts(&t, "+ (deleted)\n"); while (*q) { const char *e = strchr(q, '\n'); size_t n = e ? (size_t)(e-q) : strlen(q); sb_printf(&t, "+ %.*s\n", (int)n, q); if (!e) break; q = e + 1; } preview_lines(t.data, 10, C_GREEN, NULL); sb_free(&t); }
+    struct stat pst;
+    bool was_symlink = (lstat(p, &pst) == 0 && S_ISLNK(pst.st_mode));
     char *reason = NULL;
     if (!confirm("Apply this edit?", CONF_EDIT, &g_always_edit, p, &reason)) {
         sb_printf(out, "User denied editing %s.%s%s", path, reason ? " Reason: " : "", reason ? reason : "");
         free(reason); sb_free(&nb); free(d); free(p); return TOOL_DENIED;
     }
     ckpt_save(p);
-    if (write_whole_file(p, nb.data ? nb.data : "", nb.len) != 0) { sb_printf(out, "error: cannot write %s: %s", path, strerror(errno)); sb_free(&nb); free(d); free(p); return TOOL_ERROR; }
+    /* Inside an isolated copy (g_tool_root), always refuse following symlinks so edits cannot escape the copy. */
+    if (write_file_checked(p, nb.data ? nb.data : "", nb.len, g_tool_root != NULL || !was_symlink) != 0) {
+        sb_printf(out, "error: cannot write %s: %s", path, (g_tool_root && errno == ELOOP) ? "refusing to write through a symlink inside an isolated copy" : strerror(errno));
+        sb_free(&nb); free(d); free(p); return TOOL_ERROR;
+    }
     tools_read_cache_clear();
     if (g_tools_idx && !g_tool_root) repo_index_mark_dirty(g_tools_idx, p);
     sb_printf(out, "Edited %s: %d replacement%s made.", path, occ, occ == 1 ? "" : "s");
@@ -1097,12 +1381,7 @@ static int cmp_str(const void *a, const void *b) { return strcmp(*(char* const*)
  * (e.g. src/main/java/com/acme/), count files & tests while skipping build/VCS noise, inline
  * small subdirectories (<=6 files), and highlight key manifests/Dockerfiles/workflows/static dirs. */
 static bool ld_is_ignored_dir(const char *name) {
-    static const char *const IGN[] = {
-        ".git", "node_modules", "build", "target", "dist", ".gradle", ".idea",
-        ".venv", "venv", "__pycache__", ".next", ".cache", ".tox",
-        ".mypy_cache", ".pytest_cache", "coverage", ".corbienest", ".claude", ".worktrees", NULL
-    };
-    for (int i = 0; IGN[i]; i++) if (!strcmp(name, IGN[i])) return true;
+    for (int i = 0; IGNORED_DIRS[i]; i++) if (!strcmp(name, IGNORED_DIRS[i])) return true;
     return false;
 }
 
@@ -1223,12 +1502,8 @@ static void ld_walk(const char *abs_dir, const char *rel_prefix, int depth, ld_s
     free(ents);
 }
 
-/* Follow single-child non-ignored directory chains (up to 8 levels) so e.g. `src/` becomes `src/main/java/com/acme/`. */
-static void ld_collapse_chain(const char *parent_abs, const char *first_name,
-                              char *out_rel, size_t out_rel_sz,
-                              char *out_abs, size_t out_abs_sz) {
-    snprintf(out_rel, out_rel_sz, "%s", first_name);
-    snprintf(out_abs, out_abs_sz, "%s/%s", parent_abs, first_name);
+/* Follow single-child non-ignored directory chains (up to 8 levels) starting at `out_abs`/`out_rel`. */
+static void ld_descend_chain(char *out_rel, size_t out_rel_sz, char *out_abs, size_t out_abs_sz) {
     for (int hop = 0; hop < 8; hop++) {
         DIR *d = opendir(out_abs);
         if (!d) break;
@@ -1253,10 +1528,23 @@ static void ld_collapse_chain(const char *parent_abs, const char *first_name,
         memcpy(next_abs + al + 1, only, ol + 1);
         struct stat sb;
         if (lstat(next_abs, &sb) != 0 || !S_ISDIR(sb.st_mode) || S_ISLNK(sb.st_mode)) break;
-        out_rel[rl] = '/';
-        memcpy(out_rel + rl + 1, only, ol + 1);
+        if (rl > 0 && out_rel[rl - 1] == '/') {
+            memcpy(out_rel + rl, only, ol + 1);
+        } else {
+            out_rel[rl] = '/';
+            memcpy(out_rel + rl + 1, only, ol + 1);
+        }
         memcpy(out_abs, next_abs, al + 1 + ol + 1);
     }
+}
+
+/* Follow single-child non-ignored directory chains (up to 8 levels) so e.g. `src/` becomes `src/main/java/com/acme/`. */
+static void ld_collapse_chain(const char *parent_abs, const char *first_name,
+                              char *out_rel, size_t out_rel_sz,
+                              char *out_abs, size_t out_abs_sz) {
+    snprintf(out_rel, out_rel_sz, "%s", first_name);
+    snprintf(out_abs, out_abs_sz, "%s/%s", parent_abs, first_name);
+    ld_descend_chain(out_rel, out_rel_sz, out_abs, out_abs_sz);
 }
 
 static tool_status t_list_dir(cJSON *args, sbuf *out) {
@@ -1271,37 +1559,7 @@ static tool_status t_list_dir(cJSON *args, sbuf *out) {
     if (g_cfg.index) {
         char cur_abs[4096];
         snprintf(cur_abs, sizeof cur_abs, "%.4095s", p);
-        for (int hop = 0; hop < 8; hop++) {
-            DIR *td = opendir(cur_abs);
-            if (!td) break;
-            char only[256] = "";
-            int count = 0;
-            struct dirent *de;
-            while ((de = readdir(td))) {
-                if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-                if (ld_is_ignored_dir(de->d_name)) continue;
-                count++;
-                if (count == 1) snprintf(only, sizeof only, "%s", de->d_name);
-                else break;
-            }
-            closedir(td);
-            if (count != 1 || !only[0]) break;
-            size_t al = strlen(cur_abs), ol = strlen(only), dl = strlen(disp_path);
-            if (al + 1 + ol + 1 >= sizeof cur_abs || dl + 1 + ol + 1 >= sizeof disp_path) break;
-            char next_abs[4096];
-            memcpy(next_abs, cur_abs, al);
-            next_abs[al] = '/';
-            memcpy(next_abs + al + 1, only, ol + 1);
-            struct stat sb;
-            if (lstat(next_abs, &sb) != 0 || !S_ISDIR(sb.st_mode) || S_ISLNK(sb.st_mode)) break;
-            memcpy(cur_abs, next_abs, al + 1 + ol + 1);
-            if (dl > 0 && disp_path[dl - 1] == '/') {
-                memcpy(disp_path + dl, only, ol + 1);
-            } else {
-                disp_path[dl] = '/';
-                memcpy(disp_path + dl + 1, only, ol + 1);
-            }
-        }
+        ld_descend_chain(disp_path, sizeof disp_path, cur_abs, sizeof cur_abs);
         if (strcmp(cur_abs, p) != 0) {
             free(p);
             p = xstrdup(cur_abs);
@@ -1402,27 +1660,55 @@ static volatile pid_t g_fg_pgid = 0;
  * `busy`/`verb` label the status bar and the inline spinner while it runs. */
 static bool g_shell_hold = false;   /* tools_shell_hold(): commands run to their end, Esc stays for whoever reads next */
 void tools_shell_hold(bool on) { g_shell_hold = on; }
+/* Build child envp before fork() (async-signal-safe: no setenv() after fork in a multithreaded process). */
+static char **build_shell_env(void) {
+    static const char *const OVR[] = { "GIT_TERMINAL_PROMPT=0", "PAGER=cat", "GIT_PAGER=cat", NULL };
+    int count = 0;
+    if (environ) for (char **e = environ; *e; e++) count++;
+    char **envp = xmalloc(sizeof(char *) * (size_t)(count + 4));
+    int ne = 0;
+    if (environ) for (char **e = environ; *e; e++) {
+        bool skip = false;
+        for (int k = 0; OVR[k]; k++) {
+            size_t kl = strcspn(OVR[k], "=");
+            if (!strncmp(*e, OVR[k], kl) && (*e)[kl] == '=') { skip = true; break; }
+        }
+        if (!skip) envp[ne++] = *e;
+    }
+    for (int k = 0; OVR[k]; k++) envp[ne++] = (char *)OVR[k];
+    envp[ne] = NULL;
+    return envp;
+}
+
 static int run_shell(const char *cmd, int timeout_s, sbuf *out, bool *interrupted,
                      size_t cap, const char *busy, const char *verb) {
     *interrupted = false;
     int pfd[2];
-    if (pipe(pfd) != 0) return -1;
+    if (!cloexec_pipe(pfd)) return -1;
+    char **envp = build_shell_env();
+    int max_fd = fd_close_limit();
     pid_t pid = fork();
-    if (pid < 0) { close(pfd[0]); close(pfd[1]); return -1; }
+    if (pid < 0) { free(envp); close(pfd[0]); close(pfd[1]); return -1; }
     if (pid == 0) {
         setpgid(0, 0);
         int devnull = open("/dev/null", O_RDONLY);
-        if (devnull >= 0) { dup2(devnull, STDIN_FILENO); close(devnull); }
-        dup2(pfd[1], STDOUT_FILENO); dup2(pfd[1], STDERR_FILENO);
-        close(pfd[0]); close(pfd[1]);
+        if (devnull >= 0) {
+            if (devnull != STDIN_FILENO) { dup2(devnull, STDIN_FILENO); close(devnull); }
+        }
+        if (pfd[1] == STDOUT_FILENO) fcntl(pfd[1], F_SETFD, 0);
+        else dup2(pfd[1], STDOUT_FILENO);
+        if (pfd[1] == STDERR_FILENO) fcntl(pfd[1], F_SETFD, 0);
+        else dup2(pfd[1], STDERR_FILENO);
+        if (pfd[0] > 2) close(pfd[0]);
+        if (pfd[1] > 2) close(pfd[1]);
+        close_fds_from(3, max_fd);
         /* restore default signals */
-        signal(SIGINT, SIG_DFL); signal(SIGPIPE, SIG_DFL);
-        setenv("GIT_TERMINAL_PROMPT", "0", 1);
-        setenv("PAGER", "cat", 1);
-        setenv("GIT_PAGER", "cat", 1);
-        execl("/bin/sh", "sh", "-c", cmd, (char*)NULL);
+        signal(SIGINT, SIG_DFL); signal(SIGPIPE, SIG_DFL); signal(SIGTERM, SIG_DFL); signal(SIGHUP, SIG_DFL);
+        char *argv[] = { (char *)"sh", (char *)"-c", (char *)cmd, NULL };
+        execve("/bin/sh", argv, envp);
         _exit(127);
     }
+    free(envp);
     close(pfd[1]);
     setpgid(pid, pid);
     g_fg_pgid = pid;
@@ -1431,22 +1717,20 @@ static int run_shell(const char *cmd, int timeout_s, sbuf *out, bool *interrupte
     int status = 0, eof_idle = 0;
     term_raw(true);
     term_busy(busy);
-    struct timeval t0; gettimeofday(&t0, NULL);
+    double t0 = mono_seconds();
     int spin = 0; bool spin_shown = false;
     for (;;) {
         int r = poll(fds, 2, eof ? 10 : 100);
         if (r < 0) { if (errno == EINTR) continue; break; }
         term_busy_tick();
-        /* the clock, not a count of quiet polls: output every few ms must not push the timeout back */
-        { struct timeval t; gettimeofday(&t, NULL);
-          if ((long)(t.tv_sec - t0.tv_sec) * 1000 + (long)((t.tv_usec - t0.tv_usec) / 1000) >= (long)timeout_s * 1000) { timed_out = true; break; } }
+        /* monotonic clock, not wall clock or a count of quiet polls */
+        if (mono_seconds() - t0 >= (double)timeout_s) { timed_out = true; break; }
         /* the pipe is closed but the command may still run (it redirected its own output): wait for it here, where Esc and the timeout are seen */
-        if (eof && waitpid(pid, &status, WNOHANG) == pid) { reaped = true; break; }
+        if (eof && waitpid_retry(pid, &status, WNOHANG) == pid) { reaped = true; break; }
         if (r == 0) {
             if (eof && ++eof_idle % 10) continue;
             if (g_cfg.interactive) {   /* inline spinner: nothing else moves while the command runs */
-                struct timeval t; gettimeofday(&t, NULL);
-                double el = (double)(t.tv_sec - t0.tv_sec) + (double)(t.tv_usec - t0.tv_usec) / 1e6;
+                double el = mono_seconds() - t0;
                 static const char *SP[] = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
                 spin = (spin + 1) % 10;
                 printf("\r\x1b[2K  " C_ORANGE "%s" C_RESET C_DIM " %s… (%.0fs)  " C_RESET "%s", SP[spin], verb, el, g_shell_hold ? "" : "ctrl-c to interrupt");
@@ -1460,7 +1744,8 @@ static int run_shell(const char *cmd, int timeout_s, sbuf *out, bool *interrupte
         if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
             char buf[8192]; ssize_t n = read(pfd[0], buf, sizeof buf);
             if (n > 0) { sb_append(out, buf, (size_t)n); if (out->len > cap * 2) cap_output(out, cap); }
-            else { eof = true; fds[0].fd = -1; }   /* EOF */
+            else if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+            else { eof = true; fds[0].fd = -1; }   /* EOF or fatal read error */
         }
     }
     if (spin_shown) { fputs("\r\x1b[2K", stdout); fflush(stdout); }
@@ -1468,7 +1753,7 @@ static int run_shell(const char *cmd, int timeout_s, sbuf *out, bool *interrupte
     if (timed_out || *interrupted) { kill(-pid, SIGTERM); usleep(200 * 1000); kill(-pid, SIGKILL); }
     /* drain */
     close(pfd[0]);
-    if (!reaped) waitpid(pid, &status, 0);
+    if (!reaped) waitpid_retry(pid, &status, 0);
     g_fg_pgid = 0;
     if (timed_out) return 124;
     if (*interrupted) return 130;
@@ -1489,7 +1774,15 @@ int tools_shell_in(const char *dir, const char *cmd, int timeout_s, sbuf *out, b
     return rc;
 }
 
-static bool cmd_in_question(const char *cmd) { return !strchr(cmd, '\n') && strlen(cmd) <= 160; }
+static bool cmd_in_question(const char *cmd) {
+    size_t len = strlen(cmd);
+    if (len > 160) return false;
+    sbuf c; sb_init(&c);
+    sb_put_clean(&c, cmd, len, SAN_CTRL_SPACE | SAN_SHOW_CTRL);
+    bool same = c.len == len && c.data && !memcmp(c.data, cmd, len);
+    sb_free(&c);
+    return same;
+}
 static void print_command(const char *cmd, bool will_ask) {
     char first[320];
     int w = term_width() - 6 - 16; if (w < 12) w = 12;   /* "  ▸ $ " and "  (+NNNN lines)" */
@@ -1512,7 +1805,10 @@ static void print_command(const char *cmd, bool will_ask) {
             return;
         }
     }
-    printf("  " C_DIM "$ " C_RESET C_BOLD "%s" C_RESET "\n", cmd);
+    sbuf clean; sb_init(&clean);
+    sb_put_clean(&clean, cmd, strlen(cmd), SAN_CTRL_SPACE | SAN_SHOW_CTRL | SAN_KEEP_NL);
+    printf("  " C_DIM "$ " C_RESET C_BOLD "%s" C_RESET "\n", clean.data ? clean.data : "");
+    sb_free(&clean);
 }
 
 /* ---------- background jobs ----------
@@ -1531,8 +1827,8 @@ static int g_bg_next = 1;
 static void bg_reap(bg_job *j) {
     if (!j->cmd || j->done || j->pid <= 0) return;
     int st = 0;
-    pid_t r = waitpid(j->pid, &st, WNOHANG);
-    if (r == 0) return;
+    long r = waitpid_retry(j->pid, &st, WNOHANG);
+    if (r == 0 || (r < 0 && errno != ECHILD)) return;
     j->done = true;
     j->rc = r < 0 ? -1 : WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);   /* -1: gone, the code unknown */
     for (int i = 0; i < BG_MAX; i++) if (&g_bg[i] == j) g_bg_pgid[i] = 0;
@@ -1593,6 +1889,7 @@ static tool_status bg_start(const char *cmd, sbuf *out) {
     char tmp[1100]; snprintf(tmp, sizeof tmp, "%s/corbienest_bg_XXXXXX", tmpdir && *tmpdir ? tmpdir : "/tmp");
     int fd = mkstemp(tmp);
     if (fd < 0) { sb_printf(out, "error: cannot make the job's output file: %s", strerror(errno)); return TOOL_ERROR; }
+    int max_fd = fd_close_limit();
 #ifdef __linux__   /* read only by the PDEATHSIG check below, which is Linux's */
     pid_t parent = getpid();
 #endif
@@ -1607,8 +1904,10 @@ static tool_status bg_start(const char *cmd, sbuf *out) {
 #endif
         int dn = open("/dev/null", O_RDONLY);
         if (dn >= 0) { dup2(dn, STDIN_FILENO); if (dn != STDIN_FILENO) close(dn); }
-        dup2(fd, STDOUT_FILENO); dup2(fd, STDERR_FILENO);
-        for (int f = 3; f < 1024; f++) close(f);   /* the job inherits none of the session's descriptors */
+        if (fd != STDOUT_FILENO) dup2(fd, STDOUT_FILENO);
+        if (fd != STDERR_FILENO) dup2(fd, STDERR_FILENO);
+        if (fd > 2) close(fd);
+        close_fds_from(3, max_fd);   /* the job inherits none of the session's descriptors */
         execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
         _exit(127);
     }
@@ -1623,7 +1922,7 @@ static tool_status bg_start(const char *cmd, sbuf *out) {
 }
 /* One read of a job's output: what it printed since the last read (at most BG_READ_MAX of it), then its state. */
 static void bg_read(bg_job *j, sbuf *out) {
-    int fd = open(j->file, O_RDONLY);
+    int fd = open(j->file, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) { sb_printf(out, "(no output file: %s)\n", strerror(errno)); return; }
     struct stat st;
     off_t size = fstat(fd, &st) == 0 ? st.st_size : j->off;
@@ -1631,7 +1930,8 @@ static void bg_read(bg_job *j, sbuf *out) {
     size_t want = (size_t)(size - j->off);
     if (want) {
         char *buf = xmalloc(want + 1);
-        ssize_t r = pread(fd, buf, want, j->off);
+        ssize_t r;
+        while ((r = pread(fd, buf, want, j->off)) < 0 && errno == EINTR) {}
         if (r > 0) { sb_append(out, buf, (size_t)r); j->off += r; }
         free(buf);
     }
@@ -1682,44 +1982,39 @@ static tool_status t_mcp(const char *name, cJSON *args, sbuf *out) {
 /* ---------- sandbox (sandbox=bwrap) ----------
  * The model's shell commands run in bubblewrap when the config says so: the whole filesystem read-only, the project
  * directory writable, a private /tmp, and the network as it is. The user's own !lines, the hooks and the MCP servers
- * are not in it. A sandbox that cannot start here is said so, and the commands run without it. */
-static void put_word(sbuf *b, const char *s) {   /* a string as one shell word, appended to b */
-    sb_putc(b, '\'');
-    for (; *s; s++) { if (*s == '\'') sb_puts(b, "'\\''"); else sb_putc(b, *s); }
-    sb_putc(b, '\'');
-}
+ * are not in it. */
 char *sandbox_command(const char *cwd, const char *cmd) {
     sbuf b; sb_init(&b);
     sb_puts(&b, "bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --die-with-parent --new-session --bind ");
-    put_word(&b, cwd); sb_putc(&b, ' '); put_word(&b, cwd);
-    sb_puts(&b, " --chdir "); put_word(&b, cwd);
-    sb_puts(&b, " -- /bin/sh -c "); put_word(&b, cmd);
+    sb_put_sh_quote(&b, cwd); sb_putc(&b, ' '); sb_put_sh_quote(&b, cwd);
+    sb_puts(&b, " --chdir "); sb_put_sh_quote(&b, cwd);
+    sb_puts(&b, " -- /bin/sh -c "); sb_put_sh_quote(&b, cmd);
     return sb_detach(&b);
 }
 static int g_sandbox_state = 0;      /* 0 not asked, 1 usable, -1 not usable */
 static char g_sandbox_why[600];
 bool sandbox_available(void) {
     if (g_sandbox_state) return g_sandbox_state > 0;
-    char path[1200];
-    bool found = false;
-    const char *pe = getenv("PATH"); if (!pe) pe = "/usr/bin:/bin";
-    for (const char *p = pe; *p && !found; ) {
-        const char *e = strchr(p, ':'); size_t n = e ? (size_t)(e - p) : strlen(p);
-        snprintf(path, sizeof path, "%.*s/bwrap", (int)n, *p ? p : ".");
-        if (!access(path, X_OK)) found = true;
-        p = e ? e + 1 : p + n;
+    char *bw = find_executable("bwrap");
+    if (!bw) { snprintf(g_sandbox_why, sizeof g_sandbox_why, "bwrap is not installed (apt install bubblewrap)"); g_sandbox_state = -1; return false; }
+    free(bw);
+    sbuf o; sb_init(&o);
+    bool intr = false;
+    bool prev_hold = g_shell_hold;
+    g_shell_hold = true;
+    int rc = run_shell("bwrap --ro-bind / / --dev /dev --proc /proc --die-with-parent --new-session true", 15, &o, &intr, 2048, "checking sandbox", "sandbox");
+    g_shell_hold = prev_hold;
+    if (rc == 0) {
+        sb_free(&o);
+        snprintf(g_sandbox_why, sizeof g_sandbox_why, "bwrap: the project directory writable, the rest read-only, a private /tmp, network allowed");
+        g_sandbox_state = 1;
+        return true;
     }
-    if (!found) { snprintf(g_sandbox_why, sizeof g_sandbox_why, "bwrap is not installed (apt install bubblewrap)"); g_sandbox_state = -1; return false; }
-    char trial[1400], err[1400] = "";
-    char tmpl[] = "/tmp/corbienest_sbx_XXXXXX";
-    int fd = mkstemp(tmpl);
-    if (fd >= 0) close(fd);
-    snprintf(trial, sizeof trial, "bwrap --ro-bind / / --dev /dev --proc /proc --die-with-parent --new-session true >%s 2>&1", fd >= 0 ? tmpl : "/dev/null");
-    int rc = system(trial);
-    if (fd >= 0) { FILE *f = fopen(tmpl, "r"); if (f) { size_t n = fread(err, 1, sizeof err - 1, f); err[n] = 0; fclose(f); } unlink(tmpl); }
-    if (rc == 0) { snprintf(g_sandbox_why, sizeof g_sandbox_why, "bwrap: the project directory writable, the rest read-only, a private /tmp, network allowed"); g_sandbox_state = 1; return true; }
-    char *nl = strchr(err, '\n'); if (nl) *nl = 0;
-    snprintf(g_sandbox_why, sizeof g_sandbox_why, "bwrap cannot start here (%s; user namespaces may be disabled)", err[0] ? err : "exit status not 0");
+    sbuf err; sb_init(&err);
+    if (o.len) sb_put_clean(&err, o.data, o.len > 400 ? 400 : o.len, SAN_CTRL_SPACE);
+    sb_free(&o);
+    snprintf(g_sandbox_why, sizeof g_sandbox_why, "bwrap cannot start here (%s; user namespaces may be disabled)", err.len ? err.data : "exit status not 0");
+    sb_free(&err);
     g_sandbox_state = -1;
     return false;
 }
@@ -1736,8 +2031,12 @@ static tool_status t_bash(cJSON *args, sbuf *out) {
     bool asked = confirm_will_ask(CONF_BASH, &g_always_bash, cmd);
     print_command(cmd, asked);
     char q[256];   /* the question carries a short command in full: the approval is of what is shown */
-    if (asked && cmd_in_question(cmd)) snprintf(q, sizeof q, bg ? "Run this command in the background?  %s" : "Run this command?  %s", cmd);
-    else snprintf(q, sizeof q, bg ? "Run this command in the background?" : "Run this command?");
+    if (asked && cmd_in_question(cmd)) {
+        sbuf qc; sb_init(&qc);
+        sb_put_clean(&qc, cmd, strlen(cmd), SAN_CTRL_SPACE | SAN_SHOW_CTRL);
+        snprintf(q, sizeof q, bg ? "Run this command in the background?  %s" : "Run this command?  %s", qc.data ? qc.data : "");
+        sb_free(&qc);
+    } else snprintf(q, sizeof q, bg ? "Run this command in the background?" : "Run this command?");
     char *reason = NULL;
     if (!confirm(q, CONF_BASH, &g_always_bash, cmd, &reason)) {
         sb_printf(out, "User denied running the command.%s%s", reason ? " Reason: " : "", reason ? reason : "");
@@ -1747,7 +2046,11 @@ static tool_status t_bash(cJSON *args, sbuf *out) {
     char *sbx = NULL; const char *run = cmd;
     if (g_cfg.sandbox && !tools_no_confirm) {
         char cwd[PATH_MAX];
-        if (!sandbox_available()) {   /* said once, then the commands run without it */
+        if (!sandbox_available()) {
+            if (YOLO() || !g_cfg.interactive) {
+                sb_printf(out, "error: sandbox=bwrap is enabled, but %s. Refusing to run unsandboxed; install bubblewrap or turn off sandbox (/sandbox off).", g_sandbox_why);
+                return TOOL_ERROR;
+            }
             static bool said = false;
             if (!said) { said = true; printf("  " C_YELLOW "sandbox off" C_RESET C_DIM " — %s" C_RESET "\n", g_sandbox_why); }
         } else if (getcwd(cwd, sizeof cwd)) { sbx = sandbox_command(cwd, cmd); run = sbx; }
@@ -1769,10 +2072,11 @@ static tool_status t_bash(cJSON *args, sbuf *out) {
 }
 
 /* ---------- grep ---------- */
-static void sh_quote(sbuf *b, const char *s) {
-    sb_putc(b, '\'');
-    for (; *s; s++) { if (*s == '\'') sb_puts(b, "'\\''"); else sb_putc(b, *s); }
-    sb_putc(b, '\'');
+#define sh_quote sb_put_sh_quote
+static void grep_append_excludes(sbuf *cmd, bool with_index) {
+    for (int i = 0; GREP_EXCL_BASE[i]; i++) sb_printf(cmd, "--exclude-dir=%s ", GREP_EXCL_BASE[i]);
+    if (with_index)
+        for (int i = 0; GREP_EXCL_INDEX[i]; i++) sb_printf(cmd, "--exclude-dir=%s ", GREP_EXCL_INDEX[i]);
 }
 /* Find nearest enclosing .git directory or file (submodule/worktree) up to 16 parent levels. */
 static bool grep_find_git_root(const char *start_dir, char *out, size_t out_sz) {
@@ -1847,22 +2151,24 @@ static tool_status t_grep(cJSON *args, sbuf *out) {
             sb_printf(&cmd, " ':(exclude)%s'", GG_EXCL[i]);
         }
         /* Safety net: if git grep errors (exit >= 2, e.g. unsupported glob), fall back to GNU grep. */
-        sb_puts(&cmd, " 2>/dev/null; if [ $? -ge 2 ]; then grep -rnIE --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=.venv --exclude-dir=__pycache__ --exclude-dir=build --exclude-dir=target --exclude-dir=dist --exclude-dir=.gradle --exclude-dir=.idea --exclude-dir=.next --exclude-dir=.cache --exclude-dir=.claude --exclude-dir=.corbienest --exclude-dir=.worktrees ");
+        sb_puts(&cmd, " 2>/dev/null; if [ $? -ge 2 ]; then grep -rnIE ");
+        grep_append_excludes(&cmd, true);
         if (inc && *inc) { sb_puts(&cmd, "--include="); sh_quote(&cmd, inc); sb_putc(&cmd, ' '); }
         sb_puts(&cmd, "-e "); sh_quote(&cmd, pat); sb_puts(&cmd, " -- ");
         sh_quote(&cmd, p);
         sb_puts(&cmd, " 2>/dev/null; fi; } | head -n 300");
     } else {
-        sb_puts(&cmd, "grep -rnIE --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=.venv --exclude-dir=__pycache__ ");
-        if (g_cfg.index)
-            sb_puts(&cmd, "--exclude-dir=build --exclude-dir=target --exclude-dir=dist --exclude-dir=.gradle --exclude-dir=.idea --exclude-dir=.next --exclude-dir=.cache --exclude-dir=.claude --exclude-dir=.corbienest --exclude-dir=.worktrees ");
+        sb_puts(&cmd, "grep -rnIE ");
+        grep_append_excludes(&cmd, g_cfg.index);
         if (inc && *inc) { sb_puts(&cmd, "--include="); sh_quote(&cmd, inc); sb_putc(&cmd, ' '); }
         sb_puts(&cmd, "-e "); sh_quote(&cmd, pat); sb_puts(&cmd, " -- ");
         sh_quote(&cmd, p);
         sb_puts(&cmd, " 2>/dev/null | head -n 300");
     }
-    sbuf o; sb_init(&o); bool intr;
-    run_shell(cmd.data, 60, &o, &intr, g_cfg.index ? OUT_CAP * 4 : OUT_CAP * 2, "running command", "running");
+    sbuf o; sb_init(&o); bool intr = false;
+    int rc = run_shell(cmd.data, 60, &o, &intr, g_cfg.index ? OUT_CAP * 4 : OUT_CAP * 2, "running command", "running");
+    if (intr) { sb_puts(out, "(grep interrupted by user with Ctrl-C)"); free(p); sb_free(&o); sb_free(&cmd); return TOOL_ERROR; }
+    if (rc == 124) { sb_printf(out, "error: grep timed out after 60s searching %s", path); free(p); sb_free(&o); sb_free(&cmd); return TOOL_ERROR; }
     if (!o.len) sb_printf(out, "No matches for /%s/ in %s", pat, path);
     else if (g_cfg.index) {
         /* Format BEFORE cap_output so one huge minified JS/JSON line gets line-capped to 220 chars
@@ -1887,21 +2193,12 @@ static tool_status t_grep(cJSON *args, sbuf *out) {
  * soup is not. */
 #define WEB_MARK "<<<corbie-fetch:"
 
-static bool have_bin(const char *name) {
-    const char *path = getenv("PATH");
-    if (!path || !*path) path = "/usr/bin:/bin:/usr/local/bin";
-    for (const char *p = path; *p; ) {
-        const char *e = strchr(p, ':');
-        size_t n = e ? (size_t)(e - p) : strlen(p);
-        if (n) {
-            char full[4096];
-            snprintf(full, sizeof full, "%.*s/%s", (int)n, p, name);
-            if (access(full, X_OK) == 0) return true;
-        }
-        if (!e) break;
-        p = e + 1;
-    }
-    return false;
+static char *find_last_bytes(const char *hay, size_t hay_len, const char *needle, size_t needle_len) {
+    if (!hay || !needle || !needle_len || hay_len < needle_len) return NULL;
+    for (size_t i = hay_len - needle_len + 1; i > 0; i--)
+        if (memcmp(hay + i - 1, needle, needle_len) == 0)
+            return (char *)(hay + i - 1);
+    return NULL;
 }
 
 /* wget tells us nothing about the content type, so sniff the start of the body. */
@@ -1919,36 +2216,54 @@ static bool looks_like_html(const char *d, size_t len) {
 static bool web_get(const char *url, int timeout, const char *busy, const char *verb,
                     sbuf *body, int *status, char *ctype, size_t ctype_n, char *loc, size_t loc_n, sbuf *err) {
     sb_init(body); *status = 0; if (ctype_n) ctype[0] = 0; if (loc_n) loc[0] = 0;
-    bool curl = have_bin("curl");
-    if (!curl && !have_bin("wget")) {
+    char *curl_bin = find_executable("curl");
+    char *wget_bin = curl_bin ? NULL : find_executable("wget");
+    bool curl = curl_bin != NULL;
+    if (!curl && !wget_bin) {
         sb_puts(err, "error: neither curl nor wget is installed, so corbienest cannot reach the network. Tell the user; do not guess what the page says.");
         return false;
     }
+    free(curl_bin); free(wget_bin);
     sbuf cmd; sb_init(&cmd);
     if (curl) {
-        /* no -L: a redirect is not followed here, the new address is reported and fetched as a call of its own */
-        sb_printf(&cmd, "curl -sS --proto =http,https --max-time %d --max-filesize %u --compressed -A 'corbienest/%s' "
+        /* -q MUST be first (disables ~/.curlrc); -g/--globoff disables {a,b}/[1-9] URL globbing (SSRF/rule bypass);
+         * no -L: a redirect is not followed here, the new address is reported and fetched as a call of its own */
+        sb_printf(&cmd, "curl -q -g -sS --proto =http,https --max-time %d --max-filesize %u --compressed -A 'corbienest/%s' "
                         "-H 'Accept: text/html,text/plain,text/markdown,application/json;q=0.9,*/*;q=0.8' "
                         "-w '\n" WEB_MARK "%%{http_code} %%{content_type}\n%%{redirect_url}>>>' -- ", timeout, WEB_MAX, CORBIE_VERSION);
+        sh_quote(&cmd, url);
     } else {
-        sb_printf(&cmd, "wget -q -O - --max-redirect=0 --timeout=%d --tries=2 -U 'corbienest/%s' -- ", timeout, CORBIE_VERSION);
+        /* --no-config disables ~/.wgetrc; pipe through head -c to enforce WEB_MAX without downloading unbounded bodies,
+         * and preserve wget's exit status through a tiny status file since POSIX sh has no pipefail. */
+        sb_puts(&cmd, "T=$(mktemp \"${TMPDIR:-/tmp}/corbienest_wg.XXXXXX\") || exit 1; { ");
+        sb_printf(&cmd, "wget --no-config -q -O - --max-redirect=0 --timeout=%d --tries=2 -U 'corbienest/%s' -- ", timeout, CORBIE_VERSION);
+        sh_quote(&cmd, url);
+        sb_printf(&cmd, "; echo $? >\"$T\"; } | head -c %u; rc=$(cat \"$T\" 2>/dev/null); rm -f \"$T\"; exit \"${rc:-1}\"", WEB_MAX + 1);
     }
-    sh_quote(&cmd, url);
 
     bool intr = false;
     int rc = run_shell(cmd.data, timeout + 5, body, &intr, WEB_MAX, busy, verb);
     sb_free(&cmd);
 
-    /* curl's -w marker is appended after the body: status and content type, then off it goes */
-    if (body->len) {
-        char *mark = NULL;
-        for (char *q = strstr(body->data, WEB_MARK); q; q = strstr(q + 1, WEB_MARK)) mark = q;
+    /* curl's -w marker is appended after the body: binary-safe scan from end so embedded NULs cannot spoof/hide it */
+    if (curl && body->len) {
+        char *mark = find_last_bytes(body->data, body->len, WEB_MARK, strlen(WEB_MARK));
         if (mark) {
             /* "CODE CONTENT-TYPE\nREDIRECT>>>": the type and the address are each on their own line */
-            const char *q = mark + strlen(WEB_MARK), *nl = strchr(q, '\n'), *end = strstr(q, ">>>");
-            sscanf(q, "%d", status);
-            const char *sp = strchr(q, ' ');
-            if (ctype_n && sp && nl && sp < nl) snprintf(ctype, ctype_n, "%.*s", (int)(nl - sp - 1), sp + 1);
+            size_t tail_len = body->len - (size_t)(mark - body->data);
+            size_t mlen = strlen(WEB_MARK);
+            const char *q = mark + mlen;
+            size_t qlen = tail_len > mlen ? tail_len - mlen : 0;
+            const char *nl = memchr(q, '\n', qlen);
+            const char *end = nl ? find_last_bytes(nl + 1, qlen - (size_t)(nl + 1 - q), ">>>", 3) : NULL;
+            *status = atoi(q);
+            const char *sp = memchr(q, ' ', nl ? (size_t)(nl - q) : qlen);
+            if (ctype_n && sp && nl && sp < nl) {
+                sbuf cc; sb_init(&cc);
+                sb_put_clean(&cc, sp + 1, (size_t)(nl - sp - 1), SAN_CTRL_SPACE);
+                snprintf(ctype, ctype_n, "%s", cc.data ? cc.data : "");
+                sb_free(&cc);
+            }
             if (loc_n && nl && end && nl < end) {
                 bool clean = true;   /* a server's address goes to the model and the screen: printable, no spaces */
                 for (const char *c = nl + 1; c < end; c++) if ((unsigned char)*c <= 0x20 || (unsigned char)*c >= 0x7f) clean = false;
@@ -1971,7 +2286,8 @@ static bool web_get(const char *url, int timeout, const char *busy, const char *
     else if (*status && (*status < 200 || *status >= 300))
         { sb_printf(err, "error: %s returned HTTP %d.%s", url, *status,
                     *status == 404 ? " The page does not exist — check the URL or the documentation version." : ""); ok = false; }
-    else if ((curl && !*status) || (!curl && rc != 0)) {
+    /* When wget is piped to `head -c WEB_MAX+1`, hitting the cap closes the pipe and wget exits 141 (SIGPIPE) or 3 (write error). */
+    else if ((curl && !*status) || (!curl && rc != 0 && !((rc == 141 || rc == 3) && body->len >= WEB_MAX))) {
         /* no HTTP response at all: DNS, TLS, connection refused. What curl said is on stderr,
          * which run_shell captured with the body — hand it to the model, it explains itself. */
         char msg[320] = "";
@@ -1999,7 +2315,7 @@ static tool_status t_web_fetch(cJSON *args, sbuf *out) {
     int offset = jint(args, "offset", 1);
     if (offset < 1) offset = 1;
 
-    printf("  " C_DIM "⇣ " C_RESET C_BOLD "%s" C_RESET "\n", url);
+    { sbuf su; sb_init(&su); sb_put_clean(&su, url, strlen(url), SAN_CTRL_SPACE); printf("  " C_DIM "⇣ " C_RESET C_BOLD "%s" C_RESET "\n", su.data ? su.data : ""); sb_free(&su); }
     char *reason = NULL;
     if (!confirm("Fetch this page?", CONF_FETCH, &g_always_fetch, url, &reason)) {
         sb_printf(out, "User denied fetching the page.%s%s", reason ? " Reason: " : "", reason ? reason : "");
@@ -2013,23 +2329,26 @@ static tool_status t_web_fetch(cJSON *args, sbuf *out) {
                          : looks_like_html(o.data, o.len);
     char base[600] = "";   /* scheme://host, so rooted links come back fetchable */
     { const char *sl = strchr(url + 8, '/'); snprintf(base, sizeof base, "%.*s", sl ? (int)(sl - url) : (int)strlen(url), url); }
-    char *text = html ? html_to_text(o.data, o.len, base) : xstrndup(o.data, o.len);
+    size_t tlen = 0;
+    char *text = NULL;
+    if (html) { text = html_to_text(o.data, o.len, base); tlen = strlen(text); }
+    else { text = xstrndup(o.data, o.len); tlen = o.len; }
     sb_free(&o);
-    size_t tlen = strlen(text);
 
     char size[32];
     if (tlen < 2048) snprintf(size, sizeof size, "%zu bytes", tlen);
     else snprintf(size, sizeof size, "%zu KB", (tlen + 512) / 1024);
     sb_printf(out, "%s%s%s (%s of text)\n\n", url, ctype[0] ? " — " : "", ctype[0] ? ctype : "", size);
     int total = 0;
-    for (const char *q = text; *q; q++) if (*q == '\n') total++;
+    for (size_t i = 0; i < tlen; i++) if (text[i] == '\n') total++;
     if (tlen && text[tlen-1] != '\n') total++;
 
     int lineno = 0, emitted = 0; bool capped = false;
     size_t start = out->len;
-    for (const char *q = text; *q; ) {
-        const char *e = strchr(q, '\n');
-        size_t n = e ? (size_t)(e - q) : strlen(q);
+    const char *end = text + tlen;
+    for (const char *q = text; q < end; ) {
+        const char *e = memchr(q, '\n', (size_t)(end - q));
+        size_t n = e ? (size_t)(e - q) : (size_t)(end - q);
         lineno++;
         if (lineno >= offset) {
             if (emitted > 0 && out->len - start + n > WEB_CAP) { capped = true; break; }
@@ -2071,7 +2390,7 @@ static tool_status t_web_search(cJSON *args, sbuf *out) {
     if (!url_ok(url)) { sb_printf(out, "error: the search engine URL '%s' is not usable (see /web engine)", url); free(url); return TOOL_ERROR; }
     char ehost[512] = ""; url_host(url, ehost, sizeof ehost);
 
-    printf("  " C_DIM "⌕ " C_RESET C_BOLD "%s" C_RESET C_DIM " · %s" C_RESET "\n", q, ehost);
+    { sbuf sq; sb_init(&sq); sb_put_clean(&sq, q, strlen(q), SAN_CTRL_SPACE); printf("  " C_DIM "⌕ " C_RESET C_BOLD "%s" C_RESET C_DIM " · %s" C_RESET "\n", sq.data ? sq.data : "", ehost); sb_free(&sq); }
     char *reason = NULL;
     if (!confirm("Search the web?", CONF_FETCH, &g_always_fetch, url, &reason)) {
         sb_printf(out, "User denied the search.%s%s", reason ? " Reason: " : "", reason ? reason : "");
@@ -2263,8 +2582,7 @@ static char *g_hook[HOOK_MAX]; static int g_hook_n = 0;
 static const char *hook_path(void) {
     static char path[1200];
     char cwd[PATH_MAX]; project_dir(cwd, sizeof cwd);
-    unsigned long long h = 1469598103934665603ULL;   /* FNV-1a, the same name as the project's permission rules */
-    for (const char *p = cwd; *p; p++) { h ^= (unsigned char)*p; h *= 1099511628211ULL; }
+    unsigned long long h = fnv1a_64(cwd);
     snprintf(path, sizeof path, "%s/hooks/%016llx.hooks", config_dir(), h);
     return path;
 }
@@ -2335,18 +2653,19 @@ bool hook_match(const char *line, const char *event, const char *tool, const cha
  * 130 interrupted, -1 could not run); what it printed goes to out. */
 static int hook_run(const char *cmd, cJSON *ev, sbuf *out, bool *interrupted) {
     char *txt = cJSON_PrintUnformatted(ev);
+    if (!txt) { *interrupted = false; return -1; }
     const char *tmpdir = getenv("TMPDIR");
     char tmp[1100]; snprintf(tmp, sizeof tmp, "%s/corbienest_hook_XXXXXX", tmpdir && *tmpdir ? tmpdir : "/tmp");
     int fd = mkstemp(tmp);
     if (fd < 0) { free(txt); *interrupted = false; return -1; }
-    size_t off = 0, len = strlen(txt);
-    while (off < len) { ssize_t w = write(fd, txt + off, len - off); if (w <= 0) break; off += (size_t)w; }
+    bool wok = write_all_eintr(fd, txt, strlen(txt));
     close(fd); free(txt);
-    char *q = shell_escape(tmp);
+    if (!wok) { unlink(tmp); *interrupted = false; return -1; }
     sbuf full; sb_init(&full);
-    sb_printf(&full, "( %s\n) < %s", cmd, q);   /* the newline keeps a comment at the end of cmd from eating the ) */
+    sb_printf(&full, "( %s\n) < ", cmd);   /* the newline keeps a comment at the end of cmd from eating the ) */
+    sb_put_sh_quote(&full, tmp);
     int rc = run_shell(full.data, HOOK_TIMEOUT, out, interrupted, OUT_CAP * 2, "running a hook", "hook");
-    sb_free(&full); free(q);
+    sb_free(&full);
     unlink(tmp);
     return rc;
 }
@@ -2363,7 +2682,11 @@ static cJSON *hook_event(const char *event, const char *tool, cJSON *input, cons
 static void hook_say(const char *text, const char *color) {
     if (!text || !*text) return;
     const char *nl = strchr(text, '\n');
-    printf("  %s%.*s" C_RESET "\n", color, (int)(nl ? (size_t)(nl - text) : strlen(text)), text);
+    size_t len = nl ? (size_t)(nl - text) : strlen(text);
+    sbuf clean; sb_init(&clean);
+    sb_put_clean(&clean, text, len, SAN_CTRL_SPACE);
+    printf("  %s%s" C_RESET "\n", color, clean.data ? clean.data : "");
+    sb_free(&clean);
 }
 /* Before a tool call: true if a hook stops it, and why goes to `why`. */
 static bool hook_pre(const char *tool, cJSON *input, sbuf *why) {
@@ -2454,7 +2777,16 @@ tool_status tools_execute(const char *name, cJSON *args, sbuf *out) {
     if (hooked) hook_post(name, hargs, out);
     if (hargs != args) cJSON_Delete(hargs);
     if (tmp) cJSON_Delete(tmp);
-    /* what a tool returned goes to the terminal and into the request: a binary file's bytes are not UTF-8 */
+    /* what a tool returned goes to the terminal and into the request: replace embedded NULs and invalid UTF-8 without truncating */
+    if (out->data && memchr(out->data, 0, out->len)) {
+        sbuf clean; sb_init(&clean);
+        for (size_t i = 0; i < out->len; i++) {
+            if (out->data[i] == 0) sb_append(&clean, "\xef\xbf\xbd", 3);
+            else sb_putc(&clean, out->data[i]);
+        }
+        sb_free(out);
+        *out = clean;
+    }
     if (out->data && !utf8_ok(out->data, out->len)) { char *fx = utf8_fix(out->data); sb_clear(out); sb_puts(out, fx); free(fx); }
     return st;
 }

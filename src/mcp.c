@@ -31,6 +31,7 @@ extern char **environ;
 #define MCP_CONNECT_TIMEOUT 5      /* s for a server to answer initialize and tools/list */
 #define MCP_CALL_TIMEOUT 120       /* s for one tools/call */
 #define MCP_LINE_MAX (16 * 1024 * 1024)
+#define MCP_OUT_CAP (64 * 1024)    /* max bytes one MCP tool call returns to context */
 #define MCP_PROTOCOL "2024-11-05"
 
 typedef struct {
@@ -60,19 +61,23 @@ static volatile pid_t g_mcp_pgid[MCP_MAX_SERVERS];   /* the groups still running
 static bool g_mcp_atexit = false;
 
 /* ---------- names ---------- */
-static unsigned long long fnv(const char *s) {
-    unsigned long long h = 1469598103934665603ULL;
-    for (; *s; s++) { h ^= (unsigned char)*s; h *= 1099511628211ULL; }
-    return h;
-}
 /* The name a tool is offered under. The providers take [a-zA-Z0-9_-]{1,64}: any other character becomes _, and a name
  * longer than 64 is cut and given a short hash of the whole, so two long names do not meet. Malloc'd. */
 char *mcp_tool_name(const char *server, const char *tool) {
-    char full[600]; snprintf(full, sizeof full, "mcp__%s__%s", server, tool);
+    sbuf full; sb_init(&full);
+    sb_printf(&full, "mcp__%s__%s", server ? server : "", tool ? tool : "");
     char out[80]; size_t n = 0;
-    for (const char *p = full; *p && n < sizeof out - 1; p++) out[n++] = (isalnum((unsigned char)*p) || *p == '_' || *p == '-') ? *p : '_';
+    for (const char *p = full.data ? full.data : ""; *p && n < sizeof out - 1; p++)
+        out[n++] = (isalnum((unsigned char)*p) || *p == '_' || *p == '-') ? *p : '_';
     out[n] = 0;
-    if (n > 64) { char tag[12]; snprintf(tag, sizeof tag, "_%08llx", fnv(full) & 0xffffffffULL); size_t keep = 64 - strlen(tag); out[keep] = 0; strcat(out, tag); }
+    if (n > 64) {
+        char tag[12];
+        snprintf(tag, sizeof tag, "_%08llx", fnv1a_64(full.data ? full.data : "") & 0xffffffffULL);
+        size_t keep = 64 - strlen(tag);
+        out[keep] = 0;
+        strcat(out, tag);
+    }
+    sb_free(&full);
     return xstrdup(out);
 }
 bool mcp_is_tool(const char *name) { return name && !strncmp(name, "mcp__", 5); }
@@ -100,7 +105,7 @@ char *mcp_content_text(cJSON *result) {
 static const char *mcp_dir(void) { static char d[1200]; snprintf(d, sizeof d, "%s/mcp", config_dir()); return d; }
 static char *mcp_project_path(void) {
     char cwd[1024]; if (!getcwd(cwd, sizeof cwd)) snprintf(cwd, sizeof cwd, "?");
-    char *p = xmalloc(1400); snprintf(p, 1400, "%s/%016llx.json", mcp_dir(), fnv(cwd));
+    char *p = xmalloc(1400); snprintf(p, 1400, "%s/%016llx.json", mcp_dir(), fnv1a_64(cwd));
     return p;
 }
 static char *mcp_global_path(void) { char *p = xmalloc(1400); snprintf(p, 1400, "%s/global.json", mcp_dir()); return p; }
@@ -124,12 +129,14 @@ static void load_file(const char *path, const char *origin) {
         m->wfd = m->rfd = -1;
         m->name = xstrdup(s->string); m->command = xstrdup(cmd->valuestring); m->origin = xstrdup(origin);
         cJSON *args = cJSON_GetObjectItemCaseSensitive(s, "args"), *a;
-        cJSON_ArrayForEach(a, args) if (cJSON_IsString(a)) { m->args = xrealloc(m->args, sizeof(char*) * (size_t)(m->nargs + 1)); m->args[m->nargs++] = xstrdup(a->valuestring); }
+        if (cJSON_IsArray(args))
+            cJSON_ArrayForEach(a, args) if (cJSON_IsString(a)) { m->args = xrealloc(m->args, sizeof(char*) * (size_t)(m->nargs + 1)); m->args[m->nargs++] = xstrdup(a->valuestring); }
         cJSON *env = cJSON_GetObjectItemCaseSensitive(s, "env"), *e;
-        cJSON_ArrayForEach(e, env) if (cJSON_IsString(e)) {
-            sbuf kv; sb_init(&kv); sb_printf(&kv, "%s=%s", e->string, e->valuestring);
-            m->env = xrealloc(m->env, sizeof(char*) * (size_t)(m->nenv + 1)); m->env[m->nenv++] = sb_detach(&kv);
-        }
+        if (cJSON_IsObject(env))
+            cJSON_ArrayForEach(e, env) if (cJSON_IsString(e) && e->string && e->string[0] && !strchr(e->string, '=')) {
+                sbuf kv; sb_init(&kv); sb_printf(&kv, "%s=%s", e->string, e->valuestring);
+                m->env = xrealloc(m->env, sizeof(char*) * (size_t)(m->nenv + 1)); m->env[m->nenv++] = sb_detach(&kv);
+            }
         m->status = xstrdup("not started");
     }
     cJSON_Delete(o);
@@ -165,7 +172,7 @@ bool mcp_config_add(const char *name, const char *command, char **args, int narg
     for (int i = 0; i < nargs; i++) cJSON_AddItemToArray(as, cJSON_CreateString(args[i]));
     char *txt = cJSON_Print(o);
     mkdir_p(mcp_dir());
-    bool ok = txt && write_whole_file_atomic(path, txt, strlen(txt));
+    bool ok = txt && write_whole_file_atomic(path, txt, strlen(txt)) == 0;
     free(txt); cJSON_Delete(o); free(path);
     return ok;
 }
@@ -179,7 +186,7 @@ bool mcp_config_remove(const char *name, bool global) {
     if (cJSON_IsObject(srv) && cJSON_GetObjectItemCaseSensitive(srv, name)) {
         cJSON_DeleteItemFromObjectCaseSensitive(srv, name);
         char *txt = cJSON_Print(o);
-        ok = txt && write_whole_file_atomic(path, txt, strlen(txt));
+        ok = txt && write_whole_file_atomic(path, txt, strlen(txt)) == 0;
         free(txt);
     }
     cJSON_Delete(o); free(path);
@@ -190,59 +197,77 @@ bool mcp_config_remove(const char *name, bool global) {
 static void kill_group(pid_t pgid, int sig) { if (pgid > 0) kill(-pgid, sig); }
 static void reap(mcp_server *m) {
     if (!m->running) return;
-    int st; pid_t r = waitpid(m->pid, &st, WNOHANG);   /* this server's pid only: never -1, the jobs' exits are not ours */
-    if (r == 0) return;
+    int st; long r = waitpid_retry(m->pid, &st, WNOHANG);   /* this server's pid only: never -1, the jobs' exits are not ours */
+    if (r == 0 || (r < 0 && errno != ECHILD)) return;
     m->running = false; m->dead = true;
     if (m->wfd >= 0) { close(m->wfd); m->wfd = -1; }
     if (m->rfd >= 0) { close(m->rfd); m->rfd = -1; }
     for (int i = 0; i < g_nsrv; i++) if (&g_srv[i] == m) g_mcp_pgid[i] = 0;
 }
-/* A pipe whose ends do not survive an exec (so no other child of corbienest holds a server's stdin open). */
-static bool cloexec_pipe(int p[2]) {
-#ifdef __linux__
-    return pipe2(p, O_CLOEXEC) == 0;
-#else
-    if (pipe(p) != 0) return false;
-    fcntl(p[0], F_SETFD, FD_CLOEXEC); fcntl(p[1], F_SETFD, FD_CLOEXEC);
-    return true;
-#endif
-}
-/* The program to run: the command as written when it has a /, else the first PATH entry where it is executable. */
-static char *resolve_command(const char *cmd) {
-    if (strchr(cmd, '/')) return xstrdup(cmd);
-    const char *path = getenv("PATH"); if (!path) path = "/usr/bin:/bin";
-    char *pc = xstrdup(path);
-    for (char *dir = strtok(pc, ":"); dir; dir = strtok(NULL, ":")) {
-        char p[PATH_MAX + 64]; snprintf(p, sizeof p, "%s/%s", *dir ? dir : ".", cmd);
-        if (!access(p, X_OK)) { free(pc); return xstrdup(p); }
+/* Stop one server's process group cleanly and reap it (used on handshake timeout/failure). */
+static void stop_one(mcp_server *m) {
+    if (!m->running) return;
+    kill_group(m->pid, SIGTERM);
+    for (int k = 0; k < 5 && m->running; k++) { reap(m); if (m->running) usleep(20000); }
+    if (m->running) {
+        kill_group(m->pid, SIGKILL);
+        int st;
+        waitpid_retry(m->pid, &st, 0);
+        m->running = false;
+        m->dead = true;
     }
-    free(pc);
-    return NULL;
+    if (m->wfd >= 0) { close(m->wfd); m->wfd = -1; }
+    if (m->rfd >= 0) { close(m->rfd); m->rfd = -1; }
+    for (int i = 0; i < g_nsrv; i++) if (&g_srv[i] == m) g_mcp_pgid[i] = 0;
+}
+/* Known LLM provider credentials not inherited by MCP child processes (explicit per-server env still overrides). */
+static bool is_sensitive_env(const char *entry) {
+    static const char *const SENS[] = {
+        "ANTHROPIC_API_KEY=", "OPENAI_API_KEY=", "XAI_API_KEY=",
+        "GEMINI_API_KEY=", "GOOGLE_API_KEY=", "DEEPSEEK_API_KEY=",
+        "KIMI_API_KEY=", "MOONSHOT_API_KEY=", "CORBIE_API_KEY=", NULL
+    };
+    for (int i = 0; SENS[i]; i++) if (!strncmp(entry, SENS[i], strlen(SENS[i]))) return true;
+    return false;
 }
 static bool spawn(mcp_server *m) {
-    char *prog = resolve_command(m->command);
+    char *prog = find_executable(m->command);
     if (!prog) { free(m->status); m->status = xstrdup("command not found on PATH"); m->dead = true; return false; }
     /* everything the child needs is built here: after fork only async-signal-safe calls are made (notcurses has a thread) */
     char **argv = xmalloc(sizeof(char*) * (size_t)(m->nargs + 2));
     argv[0] = m->command;
     for (int i = 0; i < m->nargs; i++) argv[i + 1] = m->args[i];
     argv[m->nargs + 1] = NULL;
-    int keep = 0; for (char **e = environ; *e; e++) keep++;
+    int keep = 0;
+    if (environ) for (char **e = environ; *e; e++) keep++;
     char **envp = xmalloc(sizeof(char*) * (size_t)(keep + m->nenv + 1)); int ne = 0;
-    for (char **e = environ; *e; e++) {   /* the environment, except the keys the server sets itself */
+    if (environ) for (char **e = environ; *e; e++) {   /* the environment, minus provider keys and overridden keys */
+        if (is_sensitive_env(*e)) continue;
         bool over = false;
         for (int k = 0; k < m->nenv; k++) { size_t kl = strcspn(m->env[k], "="); if (!strncmp(*e, m->env[k], kl) && (*e)[kl] == '=') over = true; }
         if (!over) envp[ne++] = *e;
     }
     for (int k = 0; k < m->nenv; k++) envp[ne++] = m->env[k];
     envp[ne] = NULL;
-    int in[2], out[2];
-    if (!cloexec_pipe(in) || !cloexec_pipe(out)) { free(prog); free(argv); free(envp); m->status = xstrdup("cannot make pipes"); m->dead = true; return false; }
+    int in[2] = { -1, -1 }, out[2] = { -1, -1 };
+    if (!cloexec_pipe(in) || !cloexec_pipe(out)) {
+        if (in[0] >= 0) { close(in[0]); close(in[1]); }
+        if (out[0] >= 0) { close(out[0]); close(out[1]); }
+        free(prog); free(argv); free(envp);
+        free(m->status); m->status = xstrdup("cannot make pipes"); m->dead = true;
+        return false;
+    }
+    int max_fd = fd_close_limit();
 #ifdef __linux__   /* read only by the PDEATHSIG check below, which is Linux's */
     pid_t parent = getpid();
 #endif
     pid_t pid = fork();
-    if (pid < 0) { free(prog); free(argv); free(envp); close(in[0]); close(in[1]); close(out[0]); close(out[1]); m->status = xstrdup("fork failed"); m->dead = true; return false; }
+    if (pid < 0) {
+        free(prog); free(argv); free(envp);
+        close(in[0]); close(in[1]); close(out[0]); close(out[1]);
+        free(m->status); m->status = xstrdup("fork failed"); m->dead = true;
+        return false;
+    }
     if (pid == 0) {
         setpgid(0, 0);
         signal(SIGINT, SIG_DFL); signal(SIGPIPE, SIG_DFL); signal(SIGTERM, SIG_DFL); signal(SIGHUP, SIG_DFL);
@@ -250,8 +275,13 @@ static bool spawn(mcp_server *m) {
         prctl(PR_SET_PDEATHSIG, SIGKILL);
         if (getppid() != parent) _exit(1);
 #endif
-        dup2(in[0], STDIN_FILENO); dup2(out[1], STDOUT_FILENO);
-        int err = open("/dev/null", O_WRONLY); if (err >= 0) dup2(err, STDERR_FILENO);
+        if (in[0] == STDIN_FILENO) fcntl(in[0], F_SETFD, 0);
+        else dup2(in[0], STDIN_FILENO);
+        if (out[1] == STDOUT_FILENO) fcntl(out[1], F_SETFD, 0);
+        else dup2(out[1], STDOUT_FILENO);
+        int err = open("/dev/null", O_WRONLY);
+        if (err >= 0) { dup2(err, STDERR_FILENO); if (err != STDERR_FILENO) close(err); }
+        close_fds_from(3, max_fd);
         execve(prog, argv, envp);
         _exit(127);
     }
@@ -267,28 +297,27 @@ static bool spawn(mcp_server *m) {
 }
 
 /* ---------- JSON-RPC over the pipes ---------- */
-static double mono(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9; }
 /* One line to the server. False if it is gone (the server is marked dead), or if it would not take the line in time
- * (then it is marked dead too: half a line on its input would corrupt every later message). */
+ * (then it is marked dead too: a wedged server or half a line on its input cannot continue). */
 static bool send_line(mcp_server *m, const char *json, int timeout_s) {
     size_t n = strlen(json);
     char *buf = xmalloc(n + 2);
     memcpy(buf, json, n); buf[n] = '\n'; buf[n + 1] = 0;
     size_t len = n + 1, off = 0;
-    double until = mono() + timeout_s;
+    double until = mono_seconds() + timeout_s;
     bool ok = false;
     while (off < len) {
         ssize_t w = write(m->wfd, buf + off, len - off);
         if (w > 0) { off += (size_t)w; continue; }
         if (w < 0 && errno == EINTR) continue;
         if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            if (mono() > until) { if (off) m->dead = true; break; }
+            if (mono_seconds() > until) { stop_one(m); m->dead = true; break; }
             struct pollfd pf = { .fd = m->wfd, .events = POLLOUT };
             poll(&pf, 1, 100);
-            if (pf.revents & (POLLERR | POLLHUP)) { m->dead = true; break; }
+            if (pf.revents & (POLLERR | POLLHUP)) { stop_one(m); m->dead = true; break; }
             continue;
         }
-        m->dead = true; break;   /* EPIPE and the rest: the server has gone */
+        stop_one(m); m->dead = true; break;   /* EPIPE and the rest: the server has gone */
     }
     ok = off == len;
     free(buf);
@@ -299,7 +328,7 @@ static bool send_line(mcp_server *m, const char *json, int timeout_s) {
  * are ignored. A cancel is sent when the user interrupts. */
 static cJSON *await(mcp_server *m, int id, int timeout_s, bool *interrupted) {
     *interrupted = false;
-    double until = mono() + timeout_s;
+    double until = mono_seconds() + timeout_s;
     while (!m->dead) {
         /* a complete line already read? */
         char *nl;
@@ -328,7 +357,7 @@ static cJSON *await(mcp_server *m, int id, int timeout_s, bool *interrupted) {
             cJSON_Delete(o);   /* a notification, or a late answer to a call that was cancelled */
         }
         if (m->rbuf.len > MCP_LINE_MAX) { m->dead = true; break; }   /* a line this long is not a server speaking the protocol */
-        double left = until - mono();
+        double left = until - mono_seconds();
         if (left <= 0) break;
         if (term_poll_interrupt()) {
             *interrupted = true;
@@ -380,7 +409,7 @@ static void connect_one(mcp_server *m) {
         cJSON_Delete(ans);
         free(m->status);
         m->status = xstrdup(m->dead ? "exited before it answered" : intr ? "stopped" : "did not answer initialize");
-        reap(m);
+        stop_one(m);
         return;
     }
     cJSON_Delete(ans);
@@ -392,7 +421,19 @@ static void connect_one(mcp_server *m) {
         cJSON *p = cJSON_CreateObject();
         if (cursor) cJSON_AddStringToObject(p, "cursor", cursor);
         ans = request(m, "tools/list", p, MCP_CONNECT_TIMEOUT, &intr);
-        if (!ans) { free(m->status); m->status = xstrdup(m->dead ? "exited while listing its tools" : "did not list its tools"); failed = true; reap(m); break; }
+        if (!ans) { free(m->status); m->status = xstrdup(m->dead ? "exited while listing its tools" : "did not list its tools"); failed = true; stop_one(m); break; }
+        cJSON *err = cJSON_GetObjectItemCaseSensitive(ans, "error");
+        if (err) {
+            cJSON *msg = cJSON_GetObjectItemCaseSensitive(err, "message");
+            free(m->status);
+            sbuf es; sb_init(&es);
+            sb_printf(&es, "error listing tools: %s", cJSON_IsString(msg) ? msg->valuestring : "refused");
+            m->status = sb_detach(&es);
+            cJSON_Delete(ans);
+            failed = true;
+            stop_one(m);
+            break;
+        }
         cJSON *res = cJSON_GetObjectItemCaseSensitive(ans, "result");
         cJSON *tools = res ? cJSON_GetObjectItemCaseSensitive(res, "tools") : NULL, *t;
         cJSON_ArrayForEach(t, tools) {
@@ -432,7 +473,7 @@ static void mcp_start_all(void) {
 static void mcp_stop_all(void) {
     for (int i = 0; i < g_nsrv; i++) if (g_srv[i].running) kill_group(g_srv[i].pid, SIGTERM);
     usleep(100000);
-    for (int i = 0; i < g_nsrv; i++) if (g_srv[i].running) { kill_group(g_srv[i].pid, SIGKILL); int st; waitpid(g_srv[i].pid, &st, 0); g_srv[i].running = false; }
+    for (int i = 0; i < g_nsrv; i++) if (g_srv[i].running) { kill_group(g_srv[i].pid, SIGKILL); int st; waitpid_retry(g_srv[i].pid, &st, 0); g_srv[i].running = false; }
     for (int i = 0; i < g_nsrv; i++) { mcp_server *m = &g_srv[i]; if (m->wfd >= 0) close(m->wfd); if (m->rfd >= 0) close(m->rfd); m->wfd = m->rfd = -1; g_mcp_pgid[i] = 0; }
     mcp_forget_tools();
 }
@@ -442,8 +483,10 @@ static void mcp_stop_all(void) {
 void mcp_load(void) {
     mcp_stop_all();
     mcp_forget_servers();
-    load_file(mcp_project_path(), "project");
-    load_file(mcp_global_path(), "global");
+    char *pp = mcp_project_path(), *gp = mcp_global_path();
+    load_file(pp, "project");
+    load_file(gp, "global");
+    free(pp); free(gp);
     mcp_start_all();
 }
 /* Stops every server's process group: at exit, and before a re-exec. Also run from the signal handler (see below). */
@@ -494,7 +537,7 @@ tool_status mcp_call(const char *exposed, cJSON *args, sbuf *out) {
     }
     cJSON *res = cJSON_GetObjectItemCaseSensitive(ans, "result");
     char *text = mcp_content_text(res);
-    sb_puts(out, text ? text : "");
+    if (text) sb_put_cut(out, text, MCP_OUT_CAP);
     bool failed = res && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(res, "isError"));
     free(text);
     cJSON_Delete(ans);
@@ -508,9 +551,10 @@ void mcp_list(void) {
         mcp_server *m = &g_srv[i];
         reap(m);
         const char *st = m->running ? (m->status ? m->status : "running") : (m->status ? m->status : "not running");
-        printf("  %d. " C_BOLD "%s" C_RESET " %s  " C_DIM "%s · %s" C_RESET "\n", i + 1, m->name, m->command, m->origin, st);
+        sbuf clean; sb_init(&clean);
+        sb_put_clean(&clean, st, strlen(st), SAN_CTRL_SPACE);
+        printf("  %d. " C_BOLD "%s" C_RESET " %s  " C_DIM "%s · %s" C_RESET "\n", i + 1, m->name, m->command, m->origin, clean.data ? clean.data : "");
+        sb_free(&clean);
     }
     printf(C_DIM "  /mcp remove NAME · /mcp reconnect NAME" C_RESET "\n");
 }
-int mcp_count(void) { return g_nsrv; }
-const char *mcp_server_name(int i) { return i >= 0 && i < g_nsrv ? g_srv[i].name : NULL; }
