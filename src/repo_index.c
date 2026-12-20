@@ -56,6 +56,10 @@ int repo_index_refresh(repo_index *idx, bool force) {
     return idx ? codeindex_refresh(idx->ci, force) : -1;
 }
 
+int repo_index_refresh_file(repo_index *idx, const char *rel) {
+    return idx ? codeindex_refresh_file(idx->ci, rel) : -1;
+}
+
 void repo_index_mark_dirty(repo_index *idx, const char *path) {
     if (idx) codeindex_mark_dirty(idx->ci, path);
 }
@@ -91,6 +95,36 @@ void repo_index_symbol_ex(repo_index *idx, const char *name, const char *file_hi
 
 void repo_index_symbol(repo_index *idx, const char *name, const char *file_hint, bool include_body, bool include_refs, sbuf *out) {
     repo_index_symbol_ex(idx, name, file_hint, include_body, include_refs, 0, out);
+}
+
+void repo_index_deps(repo_index *idx, const char *path, const char *dir, sbuf *out) {
+    if (!idx) { sb_puts(out, "error: repository index is not initialized"); return; }
+    char *s = codeindex_deps(idx->ci, path, dir);
+    if (s) { sb_puts(out, s); free(s); }
+}
+
+void repo_index_trace(repo_index *idx, const char *from, const char *to, int max_depth, int max_nodes, bool include_tests, sbuf *out) {
+    if (!idx) { sb_puts(out, "error: repository index is not initialized"); return; }
+    char *s = codeindex_trace(idx->ci, from, to, max_depth, max_nodes, include_tests);
+    if (s) { sb_puts(out, s); free(s); }
+}
+
+void repo_index_impact(repo_index *idx, const char *name, int max_depth, int max_nodes, bool include_tests, sbuf *out) {
+    if (!idx) { sb_puts(out, "error: repository index is not initialized"); return; }
+    char *s = codeindex_impact(idx->ci, name, max_depth, max_nodes, include_tests);
+    if (s) { sb_puts(out, s); free(s); }
+}
+
+void repo_index_enclosing(repo_index *idx, const char *path, int line, sbuf *out) {
+    if (!idx) return;
+    char *s = codeindex_enclosing(idx->ci, path, line);
+    if (s) { sb_puts(out, s); free(s); }
+}
+
+void repo_index_symbol_at(repo_index *idx, const char *path, int line, sbuf *out) {
+    if (!idx) return;
+    char *s = codeindex_symbol_at(idx->ci, path, line);
+    if (s) { sb_puts(out, s); free(s); }
 }
 
 void repo_index_stats(const repo_index *idx, idx_stats *st) {
@@ -135,6 +169,10 @@ int idx_scan_summary(const char *rel_path, const char *src, size_t len, sbuf *ou
 
 char *idx_file_outline(const char *rel_path, const char *src, size_t len, int max_syms, int *sym_count_out) {
     return ci_file_outline(rel_path, src, len, max_syms, sym_count_out);
+}
+
+char *idx_read_symbols(const char *rel_path, const char *src, size_t len, const char *symbols_csv, int ctx_lines, size_t max_bytes) {
+    return ci_read_symbols(rel_path, src, len, symbols_csv, ctx_lines, max_bytes);
 }
 
 char *idx_annotate_grep(const char *grep_out, size_t len, const char *single_file_path, size_t max_bytes) {

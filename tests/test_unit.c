@@ -4659,6 +4659,374 @@ static void test_codeindex_lib(void) {
     rmdir(d3);
 }
 
+static void test_codeindex_paths(void) {
+    char tpl[] = "/tmp/cipaths_XXXXXX";
+    char *dir = mkdtemp(tpl);
+    CHECK(dir != NULL);
+    if (!dir) return;
+    char cdir[512], p[768];
+    snprintf(cdir, sizeof cdir, "%s/.cache", dir);
+    mkdir_p(cdir);
+
+    /* Create subdirectories */
+    char sub[512];
+    const char *dirs[] = {
+        "src/a", "src/b", "src/prod", "other/b", "pypkg/sub", "gosrc/pkg/wal", "gosrc/cmd", "rust/sub", "jvm", "tests", "common", "many"
+    };
+    for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) {
+        snprintf(sub, sizeof sub, "%s/%s", dir, dirs[i]);
+        mkdir_p(sub);
+    }
+
+    /* 1. Long function call-graph recall (200+ non-call identifiers before a call near the bottom) */
+    sbuf longc; sb_init(&longc);
+    sb_puts(&longc, "int target_bottom_fn(int x) { return x + 1; }\n");
+    sb_puts(&longc, "int huge_caller_fn(void) {\n    int acc = 0;\n");
+    for (int i = 0; i < 160; i++) sb_printf(&longc, "    int local_var_idx_%d = %d; acc += local_var_idx_%d;\n", i, i, i);
+    sb_puts(&longc, "    acc += target_bottom_fn(acc);\n");
+    sb_puts(&longc, "    acc += target_bottom_fn(acc + 2);\n");
+    sb_puts(&longc, "    return acc;\n}\n");
+    sb_puts(&longc, "int mid_caller(void) { return huge_caller_fn(); }\n");
+    sb_puts(&longc, "int entry_fn(void) { return mid_caller(); }\n");
+    /* Cycle test */
+    sb_puts(&longc, "int cyc_a(int n) { return n > 0 ? cyc_b(n - 1) : 0; }\n");
+    sb_puts(&longc, "int cyc_b(int n) { return cyc_a(n - 1); }\n");
+    /* Non-callable ref test: a variable holding function pointer shouldn't be in callers */
+    sb_puts(&longc, "static int (*fn_holder)(int) = target_bottom_fn;\n");
+    /* Callback ref inside a function: must appear in other refs and impact */
+    sb_puts(&longc, "int invoke_cb(int (*fn)(int)) { return fn(1); }\n");
+    sb_puts(&longc, "int register_cb(void) { return invoke_cb(target_bottom_fn); }\n");
+    snprintf(p, sizeof p, "%s/src/a/flow.c", dir);
+    CHECK(write_whole_file(p, longc.data, longc.len) == 0);
+    sb_free(&longc);
+
+    /* Sibling header + consumer file for C/C++ affected-files test */
+    const char *flow_h = "int target_bottom_fn(int x);\n";
+    snprintf(p, sizeof p, "%s/src/a/flow.h", dir);
+    CHECK(write_whole_file(p, flow_h, strlen(flow_h)) == 0);
+    const char *prod_c = "#include \"../a/flow.h\"\nint use_via_hdr(void) { return 0; }\n";
+    snprintf(p, sizeof p, "%s/src/prod/consumer.c", dir);
+    CHECK(write_whole_file(p, prod_c, strlen(prod_c)) == 0);
+
+    /* Test file calling entry_fn and target_bottom_fn */
+    const char *test_c =
+        "#include \"../src/a/flow.c\"\n"
+        "void test_flow_suite(void) { target_bottom_fn(5); entry_fn(); }\n";
+    snprintf(p, sizeof p, "%s/tests/test_flow.c", dir);
+    CHECK(write_whole_file(p, test_c, strlen(test_c)) == 0);
+
+    /* 2. Relative imports (../b/util vs other/b/util) + comment-stripped JS imports + TS extends/implements */
+    const char *js_base =
+        "export interface Runnable { run(): void; }\n"
+        "export class BaseWorker { start(): void {} }\n"
+        "export function helperUtil(): number { return 42; }\n";
+    snprintf(p, sizeof p, "%s/src/b/util.ts", dir);
+    CHECK(write_whole_file(p, js_base, strlen(js_base)) == 0);
+
+    const char *js_wrong =
+        "export function helperUtil(): number { return -1; }\n";
+    snprintf(p, sizeof p, "%s/other/b/util.ts", dir);
+    CHECK(write_whole_file(p, js_wrong, strlen(js_wrong)) == 0);
+
+    const char *js_main =
+        "// import { fake } from \"../../other/b/util\";\n"
+        "/* from \"../../other/b/util\" */\n"
+        "import { BaseWorker, Runnable, helperUtil } from \"../b/util\";\n"
+        "export class RealWorker extends BaseWorker implements Runnable {\n"
+        "    run(): void { helperUtil(); }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/a/main.ts", dir);
+    CHECK(write_whole_file(p, js_main, strlen(js_main)) == 0);
+
+    /* Pure re-export file (n_uses == 0) must still record deps/rdeps! */
+    const char *js_barrel = "export * from \"./util\";\n";
+    snprintf(p, sizeof p, "%s/src/b/index.ts", dir);
+    CHECK(write_whole_file(p, js_barrel, strlen(js_barrel)) == 0);
+
+    /* 3. Python: from x import a, b + inheritance + relative import */
+    const char *py_base =
+        "class PyBase:\n"
+        "    def run(self):\n"
+        "        return 1\n";
+    snprintf(p, sizeof p, "%s/pypkg/base.py", dir);
+    CHECK(write_whole_file(p, py_base, strlen(py_base)) == 0);
+    const char *py_helper =
+        "def py_calc(x):\n"
+        "    return x * 2\n";
+    snprintf(p, sizeof p, "%s/pypkg/sub/helper.py", dir);
+    CHECK(write_whole_file(p, py_helper, strlen(py_helper)) == 0);
+    const char *py_child =
+        "from ..base import PyBase\n"
+        "from . import helper\n"
+        "class PyChild(PyBase):\n"
+        "    def run(self):\n"
+        "        return helper.py_calc(3)\n";
+    snprintf(p, sizeof p, "%s/pypkg/sub/child.py", dir);
+    CHECK(write_whole_file(p, py_child, strlen(py_child)) == 0);
+
+    /* 4. Go: grouped import ( ... ) + comment-stripped import */
+    const char *go_wal =
+        "package wal\n"
+        "func AppendEntry(x int) int { return x }\n";
+    snprintf(p, sizeof p, "%s/gosrc/pkg/wal/wal.go", dir);
+    CHECK(write_whole_file(p, go_wal, strlen(go_wal)) == 0);
+    const char *go_main =
+        "package main\n"
+        "// import \"github.com/org/repo/other/bad\"\n"
+        "import (\n"
+        "    \"fmt\"\n"
+        "    \"github.com/org/repo/gosrc/pkg/wal\"\n"
+        ")\n"
+        "func main() { fmt.Println(wal.AppendEntry(1)) }\n";
+    snprintf(p, sizeof p, "%s/gosrc/cmd/main.go", dir);
+    CHECK(write_whole_file(p, go_main, strlen(go_main)) == 0);
+
+    /* 5. Rust: impl Trait for Type + qualified Alpha::exec() vs Beta::exec() */
+    const char *rs_src =
+        "trait Greeter { fn greet(&self); }\n"
+        "struct Alpha;\n"
+        "struct Beta;\n"
+        "impl Greeter for Alpha { fn greet(&self) {} }\n"
+        "impl Alpha { fn exec() {} }\n"
+        "impl Beta { fn exec() {} }\n"
+        "fn call_alpha() { Alpha::exec(); }\n";
+    snprintf(p, sizeof p, "%s/rust/lib.rs", dir);
+    CHECK(write_whole_file(p, rs_src, strlen(rs_src)) == 0);
+    const char *rs_top = "pub fn top_fn() {}\n";
+    snprintf(p, sizeof p, "%s/rust/top.rs", dir);
+    CHECK(write_whole_file(p, rs_top, strlen(rs_top)) == 0);
+    const char *rs_wrong_sib = "pub fn sib_fn() {}\n";
+    snprintf(p, sizeof p, "%s/rust/sibling.rs", dir);
+    CHECK(write_whole_file(p, rs_wrong_sib, strlen(rs_wrong_sib)) == 0);
+    const char *rs_sib = "pub fn sib_fn() {}\n";
+    snprintf(p, sizeof p, "%s/rust/sub/sibling.rs", dir);
+    CHECK(write_whole_file(p, rs_sib, strlen(rs_sib)) == 0);
+    const char *rs_mod = "use super::top::top_fn;\npub fn call_top() { top_fn(); }\n";
+    snprintf(p, sizeof p, "%s/rust/sub/mod.rs", dir);
+    CHECK(write_whole_file(p, rs_mod, strlen(rs_mod)) == 0);
+    const char *rs_item = "use super::sibling::sib_fn;\npub fn call_sib() { sib_fn(); }\n";
+    snprintf(p, sizeof p, "%s/rust/sub/item.rs", dir);
+    CHECK(write_whole_file(p, rs_item, strlen(rs_item)) == 0);
+
+    /* 5b. Kotlin/C#/Java inheritance false-positive guards */
+    const char *kt_src =
+        "open class KtBase {}\n"
+        "interface KtMap {}\n"
+        "class KtChild(val m: KtMap) : KtBase {}\n";
+    snprintf(p, sizeof p, "%s/jvm/child.kt", dir);
+    CHECK(write_whole_file(p, kt_src, strlen(kt_src)) == 0);
+    const char *cs_src =
+        "interface CsConstraint {}\n"
+        "class CsBox<T> where T : CsConstraint {}\n";
+    snprintf(p, sizeof p, "%s/jvm/box.cs", dir);
+    CHECK(write_whole_file(p, cs_src, strlen(cs_src)) == 0);
+    const char *java_src =
+        "class JBound {}\n"
+        "class JBase {}\n"
+        "class JGen<T extends JBound> extends JBase {}\n";
+    snprintf(p, sizeof p, "%s/jvm/JGen.java", dir);
+    CHECK(write_whole_file(p, java_src, strlen(java_src)) == 0);
+
+    /* 6. >24 definitions of a common symbol name (common_op) to verify 24-def cap is removed */
+    for (int i = 0; i < 30; i++) {
+        char op_src[128];
+        snprintf(op_src, sizeof op_src, "export function common_op(): number { return %d; }\n", i);
+        snprintf(p, sizeof p, "%s/common/m%02d.ts", dir, i);
+        CHECK(write_whole_file(p, op_src, strlen(op_src)) == 0);
+    }
+    const char *op_caller =
+        "import { common_op } from \"./m29\";\n"
+        "export function call_m29(): number { return common_op(); }\n";
+    snprintf(p, sizeof p, "%s/common/use29.ts", dir);
+    CHECK(write_whole_file(p, op_caller, strlen(op_caller)) == 0);
+
+    /* 6b. >128 definitions of a ubiquitous name (many_get) with qualified calls */
+    for (int i = 0; i < 140; i++) {
+        char mg_src[160];
+        snprintf(mg_src, sizeof mg_src, "export class G%03d { many_get(): number { return %d; } }\n", i, i);
+        snprintf(p, sizeof p, "%s/many/g%03d.ts", dir, i);
+        CHECK(write_whole_file(p, mg_src, strlen(mg_src)) == 0);
+    }
+    const char *mg_use =
+        "import { G139 } from \"./g139\";\n"
+        "export function use_g139(g: G139): number { return g.many_get(); }\n";
+    snprintf(p, sizeof p, "%s/many/use139.ts", dir);
+    CHECK(write_whole_file(p, mg_use, strlen(mg_use)) == 0);
+
+    ci_options opts = { .cache_dir = cdir };
+    codeindex *ci = codeindex_open(dir, &opts);
+    CHECK(ci != NULL);
+
+    /* Verify long-function call recall + deduped multi-line call sites + callback visibility */
+    char *sym_tb = codeindex_symbol(ci, "target_bottom_fn", NULL, false, true);
+    CHECK(sym_tb && strstr(sym_tb, "huge_caller_fn (src/a/flow.c:L") && strstr(sym_tb, ",L") &&
+          !strstr(sym_tb, "fn_holder") && strstr(sym_tb, "other refs") &&
+          strstr(sym_tb, "register_cb (src/a/flow.c:") && strstr(sym_tb, "(1 in tests)"));
+    free(sym_tb);
+
+    /* Verify qualified call on >128-def ubiquitous name resolves imported file */
+    char *sym_mg = codeindex_symbol(ci, "G139.many_get", "many/g139.ts", false, true);
+    CHECK(sym_mg && strstr(sym_mg, "use_g139 (many/use139.ts:2)"));
+    free(sym_mg);
+
+    /* Verify Rust super:: resolution: non-mod file stays in same dir; mod.rs pops one dir */
+    char *dp_rs_item = codeindex_deps(ci, "rust/sub/item.rs", "deps");
+    CHECK(dp_rs_item && strstr(dp_rs_item, "rust/sub/sibling.rs") && !strstr(dp_rs_item, "-> rust/sibling.rs"));
+    free(dp_rs_item);
+    char *dp_rs_mod = codeindex_deps(ci, "rust/sub/mod.rs", "deps");
+    CHECK(dp_rs_mod && strstr(dp_rs_mod, "rust/top.rs"));
+    free(dp_rs_mod);
+
+    /* Verify Kotlin/C#/Java inheritance false-positive guards */
+    char *ktb = codeindex_symbol(ci, "KtBase", NULL, false, true);
+    char *ktm = codeindex_symbol(ci, "KtMap", NULL, false, true);
+    char *csc = codeindex_symbol(ci, "CsConstraint", NULL, false, true);
+    char *jb  = codeindex_symbol(ci, "JBase", NULL, false, true);
+    char *jbd = codeindex_symbol(ci, "JBound", NULL, false, true);
+    CHECK(ktb && strstr(ktb, "subtypes/impls") && strstr(ktb, "KtChild"));
+    CHECK(ktm && !strstr(ktm, "subtypes/impls"));
+    CHECK(csc && !strstr(csc, "subtypes/impls"));
+    CHECK(jb  && strstr(jb, "subtypes/impls") && strstr(jb, "JGen"));
+    CHECK(jbd && !strstr(jbd, "subtypes/impls"));
+    free(ktb); free(ktm); free(csc); free(jb); free(jbd);
+
+    /* Verify 30th definition (m29.ts) is NOT dropped by old 24-def bmap cap */
+    char *sym_m29 = codeindex_symbol(ci, "common_op", "common/m29.ts", false, true);
+    CHECK(sym_m29 && strstr(sym_m29, "call_m29 (common/use29.ts:2)"));
+    free(sym_m29);
+
+    /* Verify qualified call disambiguation: Alpha::exec() hits Alpha.exec, NOT Beta.exec */
+    char *qa = codeindex_symbol(ci, "Alpha.exec", NULL, false, true);
+    char *qb = codeindex_symbol(ci, "Beta.exec", NULL, false, true);
+    CHECK(qa && strstr(qa, "call_alpha"));
+    CHECK(qb && !strstr(qb, "call_alpha"));
+    free(qa); free(qb);
+
+    /* Verify inheritance/trait edges */
+    char *bw = codeindex_symbol(ci, "BaseWorker", NULL, false, true);
+    CHECK(bw && strstr(bw, "subtypes/impls") && strstr(bw, "RealWorker"));
+    free(bw);
+    char *rn = codeindex_symbol(ci, "Runnable", NULL, false, true);
+    CHECK(rn && strstr(rn, "subtypes/impls") && strstr(rn, "RealWorker"));
+    free(rn);
+    char *pyb = codeindex_symbol(ci, "PyBase", NULL, false, true);
+    CHECK(pyb && strstr(pyb, "subtypes/impls") && strstr(pyb, "PyChild"));
+    free(pyb);
+    char *rsg = codeindex_symbol(ci, "Greeter", NULL, false, true);
+    CHECK(rsg && strstr(rsg, "subtypes/impls") && strstr(rsg, "Alpha"));
+    free(rsg);
+
+    /* Verify relative import resolution & comment-stripped JS/Go imports + deps API */
+    char *dp_js = codeindex_deps(ci, "src/a/main.ts", "both");
+    CHECK(dp_js && strstr(dp_js, "-> src/b/util.ts") && !strstr(dp_js, "other/b/util.ts"));
+    free(dp_js);
+    char *dp_barrel = codeindex_deps(ci, "src/b/index.ts", "deps");
+    CHECK(dp_barrel && strstr(dp_barrel, "-> src/b/util.ts"));
+    free(dp_barrel);
+    char *dp_util = codeindex_deps(ci, "src/b/util.ts", "rdeps");
+    CHECK(dp_util && strstr(dp_util, "<- src/a/main.ts") && strstr(dp_util, "<- src/b/index.ts"));
+    free(dp_util);
+    char *dp_py = codeindex_deps(ci, "pypkg/sub/child.py", "deps");
+    CHECK(dp_py && strstr(dp_py, "pypkg/base.py") && strstr(dp_py, "pypkg/sub/helper.py"));
+    free(dp_py);
+    char *dp_go = codeindex_deps(ci, "gosrc/cmd/main.go", "deps");
+    CHECK(dp_go && strstr(dp_go, "gosrc/pkg/wal/wal.go") && !strstr(dp_go, "other/bad"));
+    free(dp_go);
+
+    /* Verify codeindex_trace: from -> to shortest path + call tree + cycle safety + no path */
+    char *tr = codeindex_trace(ci, "entry_fn", "target_bottom_fn", 5, 60, false);
+    CHECK(tr && strstr(tr, "Found 1 path(s)") && strstr(tr, "3 hops") &&
+          strstr(tr, "entry_fn") && strstr(tr, "mid_caller") && strstr(tr, "huge_caller_fn") && strstr(tr, "target_bottom_fn"));
+    free(tr);
+    char *tr_tree = codeindex_trace(ci, "entry_fn", NULL, 4, 60, false);
+    CHECK(tr_tree && strstr(tr_tree, "Call trace from entry_fn") && strstr(tr_tree, "-> mid_caller") &&
+          strstr(tr_tree, "-> target_bottom_fn"));
+    free(tr_tree);
+    char *tr_cyc = codeindex_trace(ci, "cyc_a", NULL, 5, 60, false);
+    CHECK(tr_cyc && strstr(tr_cyc, "cyc_a") && strstr(tr_cyc, "cyc_b"));
+    free(tr_cyc);
+    char *tr_none = codeindex_trace(ci, "entry_fn", "cyc_a", 4, 60, false);
+    CHECK(tr_none && strstr(tr_none, "No call path found"));
+    free(tr_none);
+
+    /* Verify codeindex_impact: transitive callers + callback + C header affected files + include_tests toggle */
+    char *imp = codeindex_impact(ci, "target_bottom_fn", 5, 60, false);
+    CHECK(imp && strstr(imp, "depth 1") && strstr(imp, "huge_caller_fn") &&
+          strstr(imp, "register_cb") && strstr(imp, "src/prod/consumer.c") &&
+          strstr(imp, "depth 2") && strstr(imp, "mid_caller") &&
+          strstr(imp, "depth 3") && strstr(imp, "entry_fn") &&
+          strstr(imp, "direct test caller omitted") && strstr(imp, "tests/test_flow.c"));
+    free(imp);
+    char *imp_t = codeindex_impact(ci, "target_bottom_fn", 5, 60, true);
+    CHECK(imp_t && strstr(imp_t, "test_flow_suite") && !strstr(imp_t, "omitted"));
+    free(imp_t);
+
+    /* Verify codeindex_enclosing & codeindex_symbol_at (binary search over sorted syms[]) */
+    char *enc = codeindex_enclosing(ci, "src/a/main.ts", 5);
+    CHECK(enc && strstr(enc, "[method RealWorker.run L5-5]"));
+    free(enc);
+    char *sat = codeindex_symbol_at(ci, "src/a/main.ts", 5);
+    CHECK(sat && strstr(sat, "RealWorker.run [method]") && strstr(sat, "callees: helperUtil"));
+    free(sat);
+
+    /* Verify ci_read_symbols: comma-separated, Parent.name, ctx_lines, missing symbol suggestions */
+    char *rs_out = ci_read_symbols("src/a/main.ts", js_main, strlen(js_main), "RealWorker.run,NonExistent", 0, 8192);
+    CHECK(rs_out && strstr(rs_out, "[method RealWorker.run L5-5]") && strstr(rs_out, "helperUtil();") &&
+          strstr(rs_out, "not found") && strstr(rs_out, "Closest:") && strstr(rs_out, "RealWorker"));
+    free(rs_out);
+
+    /* Verify ci_annotate_grep: >60 and <=150 lines still annotated + basename:line: on >=4-match multi-file group */
+    sbuf gr; sb_init(&gr);
+    for (int k = 0; k < 4; k++) sb_printf(&gr, "%s/src/a/main.ts:5:    run(): void { helperUtil(); }\n", dir);
+    for (int k = 0; k < 70; k++) sb_printf(&gr, "pad_%d.ts:1:    noop();\n", k);
+    char *ga = ci_annotate_grep(gr.data, gr.len, NULL, 32768);
+    CHECK(ga && strstr(ga, "[RealWorker.run L5-5]") && strstr(ga, "main.ts:5: run(): void { helperUtil(); }"));
+    free(ga);
+    sb_free(&gr);
+
+    /* Verify codeindex_refresh_file: 0 when unchanged, 1 when modified (even within same second), -1 on missing or outside root */
+    CHECK(codeindex_refresh_file(ci, "does/not/exist.c") == -1);
+    CHECK(codeindex_refresh_file(ci, "../outside.c") == -1);
+    CHECK(codeindex_refresh_file(ci, "src/../src/b/util.ts") == 0);
+    char *dp_bad = codeindex_deps(ci, "src/a/main.ts", "bogus");
+    CHECK(dp_bad && strstr(dp_bad, "error: unknown dir") && dp_bad[strlen(dp_bad) - 1] == '\n');
+    free(dp_bad);
+    CHECK(codeindex_refresh_file(ci, "src/b/util.ts") == 0);
+    const char *js_base2 =
+        "export interface Runnable { run(): void; }\n"
+        "export class BaseWorker { start(): void {} }\n"
+        "export function helperUtil(x: number): number { return x + 43; }\n"
+        "export function extraAdded(): number { return 9; }\n";
+    snprintf(p, sizeof p, "%s/src/b/util.ts", dir);
+    CHECK(write_whole_file(p, js_base2, strlen(js_base2)) == 0);
+    CHECK(codeindex_refresh_file(ci, "src/b/util.ts") == 1);
+    char *sym_ex = codeindex_symbol(ci, "extraAdded", "src/b/util.ts", false, false);
+    CHECK(sym_ex && strstr(sym_ex, "extraAdded [func] src/b/util.ts:4-4"));
+    free(sym_ex);
+
+    /* Verify CNIX v6 cache round-trip & old v5 cache header rejection/rebuild */
+    ci_stats st; codeindex_stats(ci, &st);
+    codeindex_free(ci);
+    ci = codeindex_open(dir, &opts);
+    CHECK(ci != NULL);
+    char *dp_re = codeindex_deps(ci, "src/a/main.ts", "deps");
+    CHECK(dp_re && strstr(dp_re, "-> src/b/util.ts"));
+    free(dp_re);
+    /* Write fake v5 header to cache path and confirm clean rebuild */
+    unsigned char old_hdr[12] = { 'C', 'N', 'I', 'X', 5, 0, 0, 0, 0, 0, 0, 0 };
+    CHECK(write_whole_file(st.cache_path, (const char *)old_hdr, sizeof old_hdr) == 0);
+    codeindex_free(ci);
+    ci = codeindex_open(dir, &opts);
+    CHECK(ci != NULL);
+    ci_stats st2; codeindex_stats(ci, &st2);
+    CHECK(st2.files >= 38 && st2.symbols >= 40);
+
+    codeindex_free(ci);
+    codeindex_clear_cache(dir, cdir);
+    char cmd[600]; snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
+    CHECK(system(cmd) == 0);
+}
+
 static void test_fm_cb(const char *k, const char *v, void *ud) {
     sbuf *b = ud;
     sb_printf(b, "%s=%s\n", k, v);
@@ -5062,7 +5430,7 @@ int main(void) {
         { "text_tool_calls", test_text_tool_calls }, { "tools", test_tools }, { "write preview", test_write_preview }, { "fold head", test_fold_head }, { "scrollback spill", test_sb_spill }, { "modes", test_modes },
         { "close button", test_close_x }, { "queue", test_queue }, { "skills", test_skills }, { "files", test_files }, { "http", test_http },
         { "web", test_web }, { "model_info", test_model_info }, { "transcript", test_transcript },
-        { "config merge", test_config_merge }, { "effort", test_effort }, { "suggest", test_suggest }, { "advisor", test_advisor }, { "provider", test_provider }, { "cc stream", test_cc_stream }, { "hosts", test_hosts }, { "base64", test_base64 }, { "gzip round trip", test_gzip_round_trip }, { "gzip verdicts", test_gzip_judge }, { "gzip setting", test_gzip_setting }, { "service tier", test_service_tier }, { "orchestrate", test_orchestrate }, { "workflow", test_workflow }, { "goal", test_goal }, { "agent log", test_agent_log }, { "strip", test_strip }, { "paste", test_paste }, { "paste more", test_paste_more }, { "wellformed", test_wellformed }, { "copy key", test_copy_key }, { "notcurses pure", test_nc_pure }, { "ui security", test_ui_security_fixes }, { "word wrap", test_wrap }, { "menu rows", test_menu_rows }, { "themes", test_theme }, { "title", test_title }, { "worktree", test_worktree }, { "repo index", test_repo_index }, { "codeindex lib", test_codeindex_lib }, { "tools hardening", test_tools_hardening }, { "net util fixes", test_net_util_fixes }, { "core fixes", test_core_fixes },
+        { "config merge", test_config_merge }, { "effort", test_effort }, { "suggest", test_suggest }, { "advisor", test_advisor }, { "provider", test_provider }, { "cc stream", test_cc_stream }, { "hosts", test_hosts }, { "base64", test_base64 }, { "gzip round trip", test_gzip_round_trip }, { "gzip verdicts", test_gzip_judge }, { "gzip setting", test_gzip_setting }, { "service tier", test_service_tier }, { "orchestrate", test_orchestrate }, { "workflow", test_workflow }, { "goal", test_goal }, { "agent log", test_agent_log }, { "strip", test_strip }, { "paste", test_paste }, { "paste more", test_paste_more }, { "wellformed", test_wellformed }, { "copy key", test_copy_key }, { "notcurses pure", test_nc_pure }, { "ui security", test_ui_security_fixes }, { "word wrap", test_wrap }, { "menu rows", test_menu_rows }, { "themes", test_theme }, { "title", test_title }, { "worktree", test_worktree }, { "repo index", test_repo_index }, { "codeindex lib", test_codeindex_lib }, { "codeindex paths", test_codeindex_paths }, { "tools hardening", test_tools_hardening }, { "net util fixes", test_net_util_fixes }, { "core fixes", test_core_fixes },
     };
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
         int before = g_fail;
