@@ -160,10 +160,46 @@ typedef struct {
 enum { RF_CACHE_MAX = 32 };
 static rf_cache_ent g_rf_cache[RF_CACHE_MAX];
 static int g_rf_cache_next = 0;
+static int g_rf_cache_last = -1;
+static bool g_rf_cache_enabled = true;
+
+bool tools_read_cache_enable(bool on) {
+    bool prev = g_rf_cache_enabled;
+    g_rf_cache_enabled = on;
+    g_rf_cache_last = -1;
+    return prev;
+}
+
+void tools_read_cache_drop_last(void) {
+    if (g_rf_cache_last >= 0 && g_rf_cache_last < RF_CACHE_MAX)
+        g_rf_cache[g_rf_cache_last].used = false;
+    g_rf_cache_last = -1;
+}
+
+static void rf_norm_path(const char *p, char out[PATH_MAX]) {
+    if (!p || !*p) { out[0] = '\0'; return; }
+    if (!realpath(p, out)) {
+        size_t n = strlen(p);
+        if (n >= PATH_MAX) n = PATH_MAX - 1;
+        memcpy(out, p, n);
+        out[n] = '\0';
+    }
+}
 
 void tools_read_cache_clear(void) {
     memset(g_rf_cache, 0, sizeof g_rf_cache);
     g_rf_cache_next = 0;
+    g_rf_cache_last = -1;
+}
+
+void tools_read_cache_evict(const char *path) {
+    char realp[PATH_MAX];
+    rf_norm_path(path, realp);
+    if (!realp[0]) return;
+    for (int i = 0; i < RF_CACHE_MAX; i++) {
+        if (g_rf_cache[i].used && strcmp(g_rf_cache[i].path, realp) == 0)
+            g_rf_cache[i].used = false;
+    }
 }
 
 void tools_reset_permissions(void) {
@@ -793,8 +829,9 @@ cJSON *tools_definitions(void) {
     prop(p, "path", "string", "Path to the file (relative to the working directory or absolute).");
     prop(p, "offset", "integer", "Optional 1-based line number to start reading from.");
     prop(p, "limit", "integer", "Optional maximum number of lines to return.");
+    prop(p, "symbol", "string", "Optional comma-separated symbol name(s) (or Parent.name) to read directly instead of scanning line offsets.");
     cJSON_AddItemToArray(arr, mk_tool("read_file",
-        "Read a text file. Returns the content with line numbers; by default the first 2000 lines (at most 64 KB). Use offset/limit to page through larger files, and read only what you need.",
+        "Read a text file. Returns content with line numbers (by default up to 2000 lines / 64 KB; when index is on, code files over 800 lines return lines 1-80 plus a symbol outline, and non-code files over 800 lines return the first 160 lines / 12 KB). Pass symbol (comma-separated names or Parent.name; takes precedence over offset/limit) to read specific symbol bodies directly, or use offset/limit. Outlines are for navigation only — read the symbol body before asserting behavior.",
         p, (const char*[]){"path", NULL}));
 
     p = cJSON_CreateObject();
@@ -823,8 +860,16 @@ cJSON *tools_definitions(void) {
     prop(p, "pattern", "string", "Regular expression (grep -E syntax) to search for.");
     prop(p, "path", "string", "File or directory to search recursively. Defaults to the current working directory.");
     prop(p, "include", "string", "Optional glob to restrict files, e.g. \"*.c\" or \"*.py\".");
+    {
+        cJSON *gm = prop(p, "mode", "string", "Output mode: \"matches\" (default, path:line:text), \"files\" (matching file paths only), or \"count\" (path:count sorted by count descending).");
+        cJSON *gme = cJSON_AddArrayToObject(gm, "enum");
+        cJSON_AddItemToArray(gme, cJSON_CreateString("matches"));
+        cJSON_AddItemToArray(gme, cJSON_CreateString("files"));
+        cJSON_AddItemToArray(gme, cJSON_CreateString("count"));
+    }
+    prop(p, "context", "integer", "Optional lines of surrounding context (0-3) around each match when mode is \"matches\". Default 0.");
     cJSON_AddItemToArray(arr, mk_tool("grep",
-        "Search file contents recursively with a regular expression. Returns matching lines as path:line:text (at most 300 lines / 32 KB, so narrow the pattern, path or include glob rather than grepping broadly).",
+        "Search file contents recursively with a regular expression. Use mode=\"files\" for matching paths only, mode=\"count\" for per-file match counts, or mode=\"matches\" (default, path:line:text with symbol annotations at context=0, or plain context lines with context=1..3). Output is capped at 300 lines / 32 KB, so narrow the pattern, path or include glob rather than grepping broadly.",
         p, (const char*[]){"pattern", NULL}));
 
     p = cJSON_CreateObject();
@@ -1109,51 +1154,112 @@ static const rf_cache_ent *rf_cache_find(const char *realp, int offset, int limi
     return NULL;
 }
 
+static const rf_cache_ent *rf_cache_find_contained(const char *realp, int req_from, int req_to,
+                                                   time_t mtime, off_t size) {
+    if (req_from < 1 || req_to < req_from) return NULL;
+    long long req_lines = (long long)req_to - (long long)req_from + 1;
+    for (int i = 0; i < RF_CACHE_MAX; i++) {
+        const rf_cache_ent *e = &g_rf_cache[i];
+        if (!e->used || e->is_outline || e->out_bytes < 1024) continue;
+        if (e->mtime == mtime && e->size == size &&
+            e->line_from <= req_from && req_to <= e->line_to &&
+            strcmp(e->path, realp) == 0) {
+            long long sup_lines = (long long)e->line_to - (long long)e->line_from + 1;
+            /* Avoid replacing a tiny 2-3 line peek with a ~200-byte "already read" stub */
+            if (req_lines < 12 && req_lines * 2 < sup_lines) continue;
+            return e;
+        }
+    }
+    return NULL;
+}
+
 static void rf_cache_put(const char *realp, int offset, int limit,
                          bool has_offset, bool has_limit,
                          time_t mtime, off_t size,
                          int line_from, int line_to, size_t out_bytes, bool is_outline) {
-    if (out_bytes < 2048) return;   /* tiny reads are cheap; only dedup >=2 KB responses */
-    rf_cache_ent *e = &g_rf_cache[g_rf_cache_next % RF_CACHE_MAX];
-    g_rf_cache_next = (g_rf_cache_next + 1) % RF_CACHE_MAX;
-    memset(e, 0, sizeof *e);
-    snprintf(e->path, sizeof e->path, "%s", realp);
-    e->offset = offset;
-    e->limit = limit;
-    e->has_offset = has_offset;
-    e->has_limit = has_limit;
-    e->mtime = mtime;
-    e->size = size;
-    e->line_from = line_from;
-    e->line_to = line_to;
-    e->out_bytes = out_bytes;
-    e->is_outline = is_outline;
-    e->used = true;
+    if (out_bytes < 1024) return;   /* tiny reads are cheap; dedup >=1 KB responses */
+    rf_cache_ent *e = NULL;
+    for (int i = 0; i < RF_CACHE_MAX; i++) {
+        if (g_rf_cache[i].used &&
+            g_rf_cache[i].offset == offset && g_rf_cache[i].limit == limit &&
+            g_rf_cache[i].has_offset == has_offset && g_rf_cache[i].has_limit == has_limit &&
+            strcmp(g_rf_cache[i].path, realp) == 0) {
+            e = &g_rf_cache[i];
+            break;
+        }
+    }
+    if (!e) {
+        e = &g_rf_cache[g_rf_cache_next % RF_CACHE_MAX];
+        g_rf_cache_next = (g_rf_cache_next + 1) % RF_CACHE_MAX;
+    }
+    if (e) {
+        int slot = (int)(e - g_rf_cache);
+        memset(e, 0, sizeof *e);
+        rf_norm_path(realp, e->path);
+        e->offset = offset;
+        e->limit = limit;
+        e->has_offset = has_offset;
+        e->has_limit = has_limit;
+        e->mtime = mtime;
+        e->size = size;
+        e->line_from = line_from;
+        e->line_to = line_to;
+        e->out_bytes = out_bytes;
+        e->is_outline = is_outline;
+        e->used = true;
+        g_rf_cache_last = slot;
+    }
 }
 
 static tool_status t_read_file(cJSON *args, sbuf *out) {
+    g_rf_cache_last = -1;
     const char *path = jstr(args, "path", NULL);
     if (!path) { sb_puts(out, "error: missing 'path'"); return TOOL_ERROR; }
     char *p = tool_path(path);
     if (is_dir(p)) { sb_printf(out, "error: %s is a directory (use list_dir)", path); free(p); return TOOL_ERROR; }
+    const char *symbol = jstr(args, "symbol", NULL);
+    while (symbol && (*symbol == ' ' || *symbol == '\t')) symbol++;
+    bool has_symbol = (symbol && *symbol);
     bool has_offset = cJSON_GetObjectItemCaseSensitive(args, "offset") != NULL;
     bool has_limit  = cJSON_GetObjectItemCaseSensitive(args, "limit") != NULL;
     int offset = jint(args, "offset", 1), limit = jint(args, "limit", 0);
     if (offset < 1) offset = 1;
 
-    /* Session read_file deduplication (when index is on): avoid re-injecting identical unmodified
-     * >=2 KB outlines or slices into context; invalidated on write/edit/bash/compaction. */
+    /* Symbol-filtered reads bypass rf_cache so they never alias whole-file/offset entries. */
+    if (has_symbol) {
+        size_t len = 0;
+        char *d = read_whole_file(p, &len, READ_FILE_MAX);
+        if (!d) { sb_printf(out, "error: cannot read %s: %s", path, strerror(errno)); free(p); return TOOL_ERROR; }
+        if (memchr(d, 0, len)) { sb_printf(out, "error: %s appears to be a binary file", path); free(d); free(p); return TOOL_ERROR; }
+        char *slices = idx_read_symbols(path, d, len, symbol, 0, READ_CAP);
+        free(d); free(p);
+        if (slices) {
+            sb_puts(out, slices);
+            if (len >= READ_FILE_MAX)
+                sb_printf(out, "\n[file is larger than %d MB; only the beginning was read]\n", READ_FILE_MAX / (1024 * 1024));
+            free(slices);
+            return TOOL_OK;
+        }
+        sb_printf(out, "error: no symbols extracted from %s (unsupported language or no symbols found) — use offset/limit or grep to inspect.", path);
+        if (len >= READ_FILE_MAX)
+            sb_printf(out, " [file is larger than %d MB; only the beginning was read]", READ_FILE_MAX / (1024 * 1024));
+        return TOOL_ERROR;
+    }
+
+    /* Session read_file deduplication (when index is on and enabled for this conversation): avoid
+     * re-injecting identical unmodified >=1 KB outlines/slices or contained sub-ranges into context;
+     * invalidated per-path on write/edit, cleared on bash/compaction/elision. */
     char realp[PATH_MAX] = "";
     struct stat rf_st;
     bool have_rf_st = false;
-    if (g_cfg.index && stat(p, &rf_st) == 0 && S_ISREG(rf_st.st_mode)) {
+    if (g_cfg.index && g_rf_cache_enabled && stat(p, &rf_st) == 0 && S_ISREG(rf_st.st_mode)) {
         have_rf_st = true;
-        if (!realpath(p, realp)) snprintf(realp, sizeof realp, "%.4095s", p);
+        rf_norm_path(p, realp);
         const rf_cache_ent *hit = rf_cache_find(realp, offset, limit, has_offset, has_limit,
                                                 rf_st.st_mtime, rf_st.st_size);
         if (hit) {
             if (hit->is_outline) {
-                sb_printf(out, "[already read earlier in this session and unchanged: outline of %s (%zu bytes) — refer to the outline above and pass offset/limit to inspect specific symbols]\n",
+                sb_printf(out, "[already read earlier in this session and unchanged: outline of %s (%zu bytes) — refer to the outline above and pass symbol=\"...\" or offset/limit to inspect specific symbols]\n",
                           path, hit->out_bytes);
             } else {
                 sb_printf(out, "[already read earlier in this session and unchanged: %s lines %d-%d (%zu bytes) — refer to the previous read_file output above or pass a different offset/limit]\n",
@@ -1161,6 +1267,17 @@ static tool_status t_read_file(cJSON *args, sbuf *out) {
             }
             free(p);
             return TOOL_OK;
+        }
+        if ((has_offset || has_limit) && limit > 0) {
+            int req_to = limit > INT_MAX - offset ? INT_MAX : offset + limit - 1;
+            const rf_cache_ent *sup = rf_cache_find_contained(realp, offset, req_to,
+                                                              rf_st.st_mtime, rf_st.st_size);
+            if (sup) {
+                sb_printf(out, "[already read earlier in this session and unchanged: %s lines %d-%d are inside previously read lines %d-%d (%zu bytes) — refer to the previous read_file output above]\n",
+                          path, offset, req_to, sup->line_from, sup->line_to, sup->out_bytes);
+                free(p);
+                return TOOL_OK;
+            }
         }
     }
 
@@ -1196,7 +1313,7 @@ static tool_status t_read_file(cJSON *args, sbuf *out) {
                 if (!e) break;
                 s = e + 1;
             }
-            sb_printf(out, "\n[outline of %s (%d lines, %d symbols) — call read_file(path, offset=START, limit=LEN) to inspect any symbol body before citing details]:\n",
+            sb_printf(out, "\n[outline of %s (%d lines, %d symbols) — call read_file(path, symbol=\"name1,name2\") or read_file(path, offset=START, limit=LEN) to inspect symbol bodies before asserting behavior]:\n",
                       path, total_lines, nsyms);
             sb_puts(out, outline);
             if (have_rf_st)
@@ -1238,6 +1355,18 @@ static tool_status t_read_file(cJSON *args, sbuf *out) {
          * default to a focused 250-line window instead of dumping 2000 lines / 64 KB. */
         if (g_cfg.index && has_offset && total_lines - offset + 1 > 320) eff_limit = 250;
         else eff_limit = READ_LINES;
+    }
+    if (have_rf_st && offset <= total_lines && (has_offset || has_limit)) {
+        int eff_to = eff_limit > INT_MAX - offset ? INT_MAX : offset + eff_limit - 1;
+        if (eff_to > total_lines) eff_to = total_lines;
+        const rf_cache_ent *sup = rf_cache_find_contained(realp, offset, eff_to,
+                                                          rf_st.st_mtime, rf_st.st_size);
+        if (sup) {
+            sb_printf(out, "[already read earlier in this session and unchanged: %s lines %d-%d are inside previously read lines %d-%d (%zu bytes) — refer to the previous read_file output above]\n",
+                      path, offset, eff_to, sup->line_from, sup->line_to, sup->out_bytes);
+            free(d); free(p);
+            return TOOL_OK;
+        }
     }
     int lineno = 0, emitted = 0;
     bool capped = false;   /* stopped early: default line limit or byte cap reached with more of the file left */
@@ -1304,7 +1433,7 @@ static tool_status t_write_file(cJSON *args, sbuf *out) {
         sb_printf(out, "error: cannot write %s: %s", path, (g_tool_root && errno == ELOOP) ? "refusing to write through a symlink inside an isolated copy" : strerror(errno));
         free(p); return TOOL_ERROR;
     }
-    tools_read_cache_clear();
+    tools_read_cache_evict(p);
     if (g_tools_idx && !g_tool_root) repo_index_mark_dirty(g_tools_idx, p);
     int lines = 0; for (const char *c = content; *c; c++) if (*c == '\n') lines++;
     sb_printf(out, "Wrote %zu bytes (%d lines) to %s", strlen(content), lines, path);
@@ -1366,7 +1495,7 @@ static tool_status t_edit_file(cJSON *args, sbuf *out) {
         sb_printf(out, "error: cannot write %s: %s", path, (g_tool_root && errno == ELOOP) ? "refusing to write through a symlink inside an isolated copy" : strerror(errno));
         sb_free(&nb); free(d); free(p); return TOOL_ERROR;
     }
-    tools_read_cache_clear();
+    tools_read_cache_evict(p);
     if (g_tools_idx && !g_tool_root) repo_index_mark_dirty(g_tools_idx, p);
     sb_printf(out, "Edited %s: %d replacement%s made.", path, occ, occ == 1 ? "" : "s");
     if (g_tool_root && tools_copy_wrote) tools_copy_wrote(p);
@@ -2096,40 +2225,214 @@ static bool grep_find_git_root(const char *start_dir, char *out, size_t out_sz) 
     return false;
 }
 
+static void grep_strip_prefix(const char *s, size_t len, const char *cwd, size_t cwd_len,
+                              const char **out_s, size_t *out_l) {
+    if (cwd_len > 0 && len > cwd_len + 1 && memcmp(s, cwd, cwd_len) == 0 && s[cwd_len] == '/') {
+        *out_s = s + cwd_len + 1;
+        *out_l = len - cwd_len - 1;
+    } else if (len > 2 && s[0] == '.' && s[1] == '/') {
+        *out_s = s + 2;
+        *out_l = len - 2;
+    } else {
+        *out_s = s;
+        *out_l = len;
+    }
+}
+
+typedef struct {
+    const char *path;
+    size_t      path_len;
+    long        count;
+} grep_count_ent;
+
+static int grep_count_cmp(const void *a, const void *b) {
+    const grep_count_ent *x = (const grep_count_ent *)a;
+    const grep_count_ent *y = (const grep_count_ent *)b;
+    if (x->count != y->count) return x->count > y->count ? -1 : 1;
+    size_t ml = x->path_len < y->path_len ? x->path_len : y->path_len;
+    int c = ml ? memcmp(x->path, y->path, ml) : 0;
+    if (c != 0) return c;
+    return x->path_len < y->path_len ? -1 : (x->path_len > y->path_len ? 1 : 0);
+}
+
+static void grep_count_scan_slice(const char *p, const char *end, const char *single_file,
+                                  const char *cwd, size_t cwd_len, grep_count_ent **ents, int *n, int *cap) {
+    while (p < end) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        while (ll > 0 && p[ll - 1] == '\r') ll--;
+        if (ll > 0) {
+            size_t dstart = ll;
+            while (dstart > 0 && isdigit((unsigned char)p[dstart - 1])) dstart--;
+            long cnt = 0;
+            const char *fp = NULL;
+            size_t fl = 0;
+            if (dstart < ll) {
+                char num[32];
+                size_t nl_len = ll - dstart;
+                if (nl_len < sizeof num) {
+                    memcpy(num, p + dstart, nl_len);
+                    num[nl_len] = '\0';
+                    cnt = strtol(num, NULL, 10);
+                }
+                if (dstart > 1 && p[dstart - 1] == ':') {
+                    grep_strip_prefix(p, dstart - 1, cwd, cwd_len, &fp, &fl);
+                } else if (dstart == 0 && single_file && *single_file) {
+                    grep_strip_prefix(single_file, strlen(single_file), cwd, cwd_len, &fp, &fl);
+                }
+            }
+            if (fp && fl > 0 && cnt > 0) {
+                if (*n == *cap) { *cap *= 2; *ents = xrealloc(*ents, sizeof **ents * (size_t)*cap); }
+                (*ents)[*n].path = fp;
+                (*ents)[*n].path_len = fl;
+                (*ents)[*n].count = cnt;
+                (*n)++;
+            }
+        }
+        p = nl ? nl + 1 : end;
+    }
+}
+
+static int grep_format_count(const char *raw, size_t len, const char *single_file,
+                             const char *cwd, size_t cwd_len, size_t max_bytes, bool *was_truncated, sbuf *out) {
+    int cap = 64, n = 0;
+    grep_count_ent *ents = xmalloc(sizeof *ents * (size_t)cap);
+    static const char TRUNC_MARK[] = "\n\n[... output truncated: ";
+    const char *mark = len >= sizeof TRUNC_MARK ? memmem(raw, len, TRUNC_MARK, sizeof TRUNC_MARK - 1) : NULL;
+    if (was_truncated) *was_truncated = (mark != NULL);
+    if (mark) {
+        /* cap_output() keeps head + marker + tail; drop the potentially cut line before and after the marker. */
+        const char *head_end = mark;
+        while (head_end > raw && head_end[-1] != '\n') head_end--;
+        grep_count_scan_slice(raw, head_end, single_file, cwd, cwd_len, &ents, &n, &cap);
+        const char *mend = memmem(mark + sizeof TRUNC_MARK - 1, (size_t)((raw + len) - (mark + sizeof TRUNC_MARK - 1)), "]\n\n", 3);
+        if (mend) {
+            const char *tail_start = mend + 3;
+            const char *tnl = memchr(tail_start, '\n', (size_t)((raw + len) - tail_start));
+            if (tnl) grep_count_scan_slice(tnl + 1, raw + len, single_file, cwd, cwd_len, &ents, &n, &cap);
+        }
+    } else {
+        grep_count_scan_slice(raw, raw + len, single_file, cwd, cwd_len, &ents, &n, &cap);
+    }
+    if (n > 1) qsort(ents, (size_t)n, sizeof *ents, grep_count_cmp);
+    int limit = n < 300 ? n : 300;
+    int emitted = 0;
+    for (int i = 0; i < limit; i++) {
+        if (emitted > 0 && out->len + ents[i].path_len + 24 > max_bytes) break;
+        sb_append(out, ents[i].path, ents[i].path_len);
+        sb_printf(out, ":%ld\n", ents[i].count);
+        emitted++;
+    }
+    if (n > emitted) sb_printf(out, "... (+%d more files)\n", n - emitted);
+    free(ents);
+    return n;
+}
+
+static void grep_format_files(const char *raw, size_t len, const char *cwd, size_t cwd_len,
+                              size_t max_bytes, sbuf *out) {
+    const char *p = raw, *end = raw + len;
+    int emitted = 0;
+    while (p < end) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        while (ll > 0 && p[ll - 1] == '\r') ll--;
+        if (ll > 0) {
+            const char *fp; size_t fl;
+            grep_strip_prefix(p, ll, cwd, cwd_len, &fp, &fl);
+            if (emitted >= 300 || (emitted > 0 && out->len + fl + 2 > max_bytes)) {
+                sb_puts(out, "... (output capped; narrow pattern, path, or include glob)\n");
+                break;
+            }
+            sb_append(out, fp, fl);
+            sb_putc(out, '\n');
+            emitted++;
+        }
+        p = nl ? nl + 1 : end;
+    }
+}
+
+static void grep_format_context(const char *raw, size_t len, const char *cwd, size_t cwd_len,
+                                size_t max_bytes, sbuf *out) {
+    enum { LINE_CAP = 220 };
+    const char *p = raw, *end = raw + len;
+    int emitted = 0;
+    while (p < end) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        while (ll > 0 && p[ll - 1] == '\r') ll--;
+        const char *lp; size_t fl;
+        grep_strip_prefix(p, ll, cwd, cwd_len, &lp, &fl);
+        size_t show = fl;
+        if (show > LINE_CAP) {
+            show = LINE_CAP;
+            while (show > 0 && ((unsigned char)lp[show] & 0xC0) == 0x80) show--;
+        }
+        if (emitted > 0 && out->len + show + 32 > max_bytes) {
+            sb_puts(out, "... (output capped; narrow pattern, path, or include glob)\n");
+            break;
+        }
+        sb_append(out, lp, show);
+        if (show < fl) sb_printf(out, " ...[+%zu chars]", fl - show);
+        sb_putc(out, '\n');
+        emitted++;
+        p = nl ? nl + 1 : end;
+    }
+}
+
 static tool_status t_grep(cJSON *args, sbuf *out) {
     const char *pat = jstr(args, "pattern", NULL);
     const char *path = jstr(args, "path", ".");
     const char *inc = jstr(args, "include", NULL);
+    const char *mode_s = jstr(args, "mode", "matches");
     if (!pat || !*pat) { sb_puts(out, "error: missing 'pattern'"); return TOOL_ERROR; }
+    enum { GM_MATCHES = 0, GM_FILES, GM_COUNT } mode = GM_MATCHES;
+    if (!mode_s || !*mode_s || !strcmp(mode_s, "matches")) mode = GM_MATCHES;
+    else if (!strcmp(mode_s, "files")) mode = GM_FILES;
+    else if (!strcmp(mode_s, "count")) mode = GM_COUNT;
+    else { sb_printf(out, "error: invalid grep mode '%s' (expected matches, files, or count)", mode_s); return TOOL_ERROR; }
+    int ctx = jint(args, "context", 0);
+    if (ctx < 0) ctx = 0;
+    if (ctx > 3) ctx = 3;
+    if (mode != GM_MATCHES) ctx = 0;
     if (!*path) path = ".";
     char *p = tool_path(path);
     bool p_is_file = is_file(p);
     sbuf cmd; sb_init(&cmd);
 
     /* When index is on and searching a directory inside the current git repo (not a separate submodule),
-     * use `git grep --untracked -nIE`: respects .gitignore, skips git submodules (e.g. ClickHouse/contrib/),
+     * use `git grep --untracked -nIE` (or -lIE / -cIE): respects .gitignore, skips git submodules,
      * includes new untracked files, returns sorted paths, and runs 5-20x faster on large repos. */
     bool use_git_grep = false;
     char rel_p[PATH_MAX] = ".";
-    if (g_cfg.index && !p_is_file && is_dir(p)) {
-        char cwd[PATH_MAX], real_p[PATH_MAX], g_cwd[PATH_MAX], g_p[PATH_MAX];
-        if (getcwd(cwd, sizeof cwd) && realpath(p, real_p) &&
+    char cwd[PATH_MAX] = "";
+    size_t cwd_len = 0;
+    if (getcwd(cwd, sizeof cwd)) cwd_len = strlen(cwd);
+    if (g_cfg.index && !p_is_file && is_dir(p) && cwd_len > 0) {
+        char real_p[PATH_MAX], g_cwd[PATH_MAX], g_p[PATH_MAX];
+        if (realpath(p, real_p) &&
             grep_find_git_root(cwd, g_cwd, sizeof g_cwd) &&
             grep_find_git_root(real_p, g_p, sizeof g_p) &&
             strcmp(g_cwd, g_p) == 0) {
-            size_t cl = strlen(cwd);
             if (strcmp(real_p, cwd) == 0) {
                 snprintf(rel_p, sizeof rel_p, ".");
                 use_git_grep = true;
-            } else if (strncmp(real_p, cwd, cl) == 0 && real_p[cl] == '/') {
-                snprintf(rel_p, sizeof rel_p, "%s", real_p + cl + 1);
-                use_git_grep = true;
+            } else if (strncmp(real_p, cwd, cwd_len) == 0 && real_p[cwd_len] == '/') {
+                size_t rl = strlen(real_p + cwd_len + 1);
+                if (rl < sizeof rel_p) {
+                    memcpy(rel_p, real_p + cwd_len + 1, rl + 1);
+                    use_git_grep = true;
+                }
             }
         }
     }
 
+    const char *gg_flags = mode == GM_FILES ? "-lIE" : mode == GM_COUNT ? "-cIE" : "-nIE";
+    const char *gr_flags = mode == GM_FILES ? "-rlIE" : mode == GM_COUNT ? "-rcIE" : "-rnIE";
+
     if (use_git_grep) {
-        sb_puts(&cmd, "{ git grep --untracked -nIE --no-color -e ");
+        sb_printf(&cmd, "{ git grep --untracked %s --no-color ", gg_flags);
+        if (ctx > 0) sb_printf(&cmd, "-C %d ", ctx);
+        sb_puts(&cmd, "-e ");
         sh_quote(&cmd, pat);
         sb_puts(&cmd, " -- ");
         if (inc && *inc) {
@@ -2151,26 +2454,42 @@ static tool_status t_grep(cJSON *args, sbuf *out) {
             sb_printf(&cmd, " ':(exclude)%s'", GG_EXCL[i]);
         }
         /* Safety net: if git grep errors (exit >= 2, e.g. unsupported glob), fall back to GNU grep. */
-        sb_puts(&cmd, " 2>/dev/null; if [ $? -ge 2 ]; then grep -rnIE ");
+        sb_printf(&cmd, " 2>/dev/null; if [ $? -ge 2 ]; then grep %s ", gr_flags);
+        if (ctx > 0) sb_printf(&cmd, "-C %d ", ctx);
         grep_append_excludes(&cmd, true);
         if (inc && *inc) { sb_puts(&cmd, "--include="); sh_quote(&cmd, inc); sb_putc(&cmd, ' '); }
         sb_puts(&cmd, "-e "); sh_quote(&cmd, pat); sb_puts(&cmd, " -- ");
         sh_quote(&cmd, p);
-        sb_puts(&cmd, " 2>/dev/null; fi; } | head -n 300");
+        if (mode == GM_COUNT) sb_puts(&cmd, " 2>/dev/null; fi; } | grep -v ':0$'");
+        else sb_puts(&cmd, " 2>/dev/null; fi; } | head -n 300");
     } else {
-        sb_puts(&cmd, "grep -rnIE ");
+        sb_printf(&cmd, "grep %s ", gr_flags);
+        if (ctx > 0) sb_printf(&cmd, "-C %d ", ctx);
         grep_append_excludes(&cmd, g_cfg.index);
         if (inc && *inc) { sb_puts(&cmd, "--include="); sh_quote(&cmd, inc); sb_putc(&cmd, ' '); }
         sb_puts(&cmd, "-e "); sh_quote(&cmd, pat); sb_puts(&cmd, " -- ");
         sh_quote(&cmd, p);
-        sb_puts(&cmd, " 2>/dev/null | head -n 300");
+        if (mode == GM_COUNT) sb_puts(&cmd, " 2>/dev/null | grep -v ':0$'");
+        else sb_puts(&cmd, " 2>/dev/null | head -n 300");
     }
+    size_t shell_cap = (mode == GM_COUNT) ? OUT_CAP * 8 : (g_cfg.index ? OUT_CAP * 4 : OUT_CAP * 2);
     sbuf o; sb_init(&o); bool intr = false;
-    int rc = run_shell(cmd.data, 60, &o, &intr, g_cfg.index ? OUT_CAP * 4 : OUT_CAP * 2, "running command", "running");
+    int rc = run_shell(cmd.data, 60, &o, &intr, shell_cap, "running command", "running");
     if (intr) { sb_puts(out, "(grep interrupted by user with Ctrl-C)"); free(p); sb_free(&o); sb_free(&cmd); return TOOL_ERROR; }
     if (rc == 124) { sb_printf(out, "error: grep timed out after 60s searching %s", path); free(p); sb_free(&o); sb_free(&cmd); return TOOL_ERROR; }
     if (!o.len) sb_printf(out, "No matches for /%s/ in %s", pat, path);
-    else if (g_cfg.index) {
+    else if (mode == GM_COUNT) {
+        bool trunc = false;
+        int found = grep_format_count(o.data, o.len, p_is_file ? path : NULL, cwd, cwd_len, OUT_CAP, &trunc, out);
+        if (found > 0 && trunc)
+            sb_puts(out, "... (ranking may be partial: count stream exceeded cap; narrow path or include glob)\n");
+        if (!found) sb_printf(out, "No matches for /%s/ in %s", pat, path);
+    } else if (mode == GM_FILES) {
+        grep_format_files(o.data, o.len, cwd, cwd_len, OUT_CAP, out);
+    } else if (ctx > 0) {
+        if (g_cfg.index) grep_format_context(o.data, o.len, cwd, cwd_len, OUT_CAP, out);
+        else { cap_output(&o, OUT_CAP); sb_append(out, o.data, o.len); }
+    } else if (g_cfg.index) {
         /* Format BEFORE cap_output so one huge minified JS/JSON line gets line-capped to 220 chars
          * instead of truncating all subsequent matches, and multi-match files share one header. */
         char *ann = idx_annotate_grep(o.data, o.len, p_is_file ? p : NULL, OUT_CAP);

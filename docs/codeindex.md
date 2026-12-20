@@ -37,14 +37,21 @@ To share one warm cache across multiple agents (e.g. Corbie Nest, Claude Code, A
 
 ## Using with coding agents (MCP & CLI)
 
-`codeindex mcp` runs a JSON-RPC 2.0 MCP server over stdio exposing four read-only tools:
+`codeindex mcp` runs a JSON-RPC 2.0 MCP server over stdio exposing seven read-only tools:
 
 | Tool | Purpose |
 |---|---|
 | `code_map` | Centrality-ranked compact Repository Map (files + top symbols with line numbers) |
 | `code_outline` | File symbol outline (imports + all symbols with line ranges) or directory map |
-| `code_search` | BM25 + centrality search across symbols/comments/bodies (auto-inlines `<= 10`L bodies) |
+| `code_search` | BM25 + centrality search across symbols/comments/bodies (auto-inlines `<= 16`L bodies) |
 | `code_symbol` | Inspect up to 10 comma-separated symbols in one call (exact bodies + call-site lines + callees) |
+| `code_deps` | Show resolved file-level dependencies (imports) and/or reverse dependents (`dir`: `deps`, `rdeps`, `both`) |
+| `code_trace` | Trace shortest call path(s) from `from` to `to`, or print a BFS call tree from `from` |
+| `code_impact` | Transitive caller blast radius, subtype/trait implementors, affected files (`rdeps`), and affected tests |
+
+In Corbie Nest itself, `libcodeindex` also upgrades the built-in tools in place without adding extra tool schemas:
+- `read_file(path, symbol="...")` slices comma-separated symbols (supports `Parent.name`) directly from a file without scanning line offsets; un-ranged reads on `>800`-line code files return lines 1–80 plus a compact symbol outline.
+- `grep` adds `mode="files"` (matching paths only), `mode="count"` (`path:count` sorted descending), and `context=0..3` (lines of surrounding context for `mode="matches"`).
 
 The index is opened lazily on the first tool call (so MCP `initialize` responds in <1 ms) and refreshed incrementally before each query. By default, `codeindex mcp` is strictly local, offline, read-only, skips symlinks, respects `.gitignore`, and confines all `root` arguments to `--root` (default: cwd). For global plugin installs where the host launches the MCP server in the plugin directory (such as Antigravity's `plugins/codeindex/mcp_config.json`), `--allow-project-roots` permits project directories passed via `root` while still blocking system directories (`/`, `/etc`, `/proc`, `/sys`, `/usr`, `/var`, bare `$HOME`) and sensitive dot-directories (`/.ssh`, `/.gnupg`, `/.aws`, `/.config`, etc.).
 
@@ -161,8 +168,11 @@ Global options (may appear before the command; `--root`, `--cache-dir`, and `--e
 Commands:
 - `codeindex map [SUBPATH] [--budget N]` — compact centrality-ranked repo map (default 2000 bytes)
 - `codeindex outline [PATH[,PATH2...]] [--max-lines N]` — file symbol outline or directory map (comma-separated, up to 6; default 120 lines)
-- `codeindex search QUERY [--kind K] [--path P] [--limit N]` — ranked structural/BM25 search (auto-inlines `<= 8`-line top bodies)
+- `codeindex search QUERY [--kind K] [--path P] [--limit N]` — ranked structural/BM25 search (auto-inlines `<= 16`-line top bodies)
 - `codeindex symbol NAME[,NAME2...] [--file F] [--no-body] [--no-refs] [--call-context N]` — batch inspect up to 10 symbols (with optional `±N`-line call-site snippets)
+- `codeindex deps PATH [--dir deps|rdeps|both]` — resolved file-level imports and reverse dependents
+- `codeindex trace FROM [TO] [--max-depth N] [--max-nodes N] [--include-tests]` — shortest call path(s) or BFS call tree over callees
+- `codeindex impact NAME [--max-depth N] [--max-nodes N] [--include-tests]` — transitive caller blast radius, affected files, and tests
 - `codeindex stats` — show indexed files, symbols, edges, terms, build time, and cache path/size
 - `codeindex refresh [--force]` — incrementally refresh (or force rebuild) the cache on disk
 - `codeindex embed-sync` — compute and persist `.emb` embeddings for `--embed MODEL`
@@ -210,8 +220,9 @@ cc -O2 -Ilib/codeindex example.c libcodeindex.a -lm -o example
 ### Public API summary
 
 - **Lifecycle:** `codeindex_open(root, opts)`, `codeindex_free(idx)`, `codeindex_refresh(idx, force)`, `codeindex_mark_dirty(idx, path)`, `codeindex_clear_cache(root, cache_dir)`
-- **Queries** (all return a `malloc`'d UTF-8 string; caller `free()`s): `codeindex_map()`, `codeindex_outline()`, `codeindex_search()`, `codeindex_symbol()`, `codeindex_stats()`
+- **Queries** (all return a `malloc`'d UTF-8 string; caller `free()`s): `codeindex_map()`, `codeindex_outline()`, `codeindex_search()`, `codeindex_symbol()`, `codeindex_symbol_ex()`, `codeindex_deps()`, `codeindex_trace()`, `codeindex_impact()`, `codeindex_enclosing()`, `codeindex_symbol_at()`, `codeindex_stats()`
+- **Incremental single-file refresh:** `codeindex_refresh_file(idx, rel)`
 - **Optional Phase 2 embeddings:** pass `embed_model`, `embed_fn`, and `embed_ud` in `ci_options` (or call `codeindex_set_embed()`), then run `codeindex_embed_sync()` to compute and cache L2-normalized symbol vectors. `codeindex_search()` automatically fuses BM25 + vector results with Reciprocal Rank Fusion and falls back to BM25 if the callback fails.
-- **Pure helpers:** `ci_sym_kind_name()`, `ci_sym_kind_parse()`, `ci_tokenize_code()`, `ci_gitignore_match()`, `ci_scan_summary()`, `ci_rrf_merge()`
+- **Pure / single-file helpers:** `ci_sym_kind_name()`, `ci_sym_kind_parse()`, `ci_tokenize_code()`, `ci_gitignore_match()`, `ci_scan_summary()`, `ci_file_outline()`, `ci_read_symbols()`, `ci_annotate_grep()`, `ci_rrf_merge()`
 
 See [src/repo_index.c](../src/repo_index.c) for a complete ~100-line example of wiring `libcodeindex` into a host agent with a custom embedding callback.

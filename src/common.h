@@ -813,6 +813,9 @@ void   tools_todo_render(sbuf *out);   /* the list as text: a header with the co
 tool_status tools_execute(const char *name, cJSON *args, sbuf *out);
 void tools_reset_permissions(void);       /* forget the "always this session" answers */
 void tools_read_cache_clear(void);        /* forget deduplicated read_file entries (e.g. on compaction) */
+void tools_read_cache_evict(const char *path); /* forget deduplicated read_file entries for one path */
+void tools_read_cache_drop_last(void);    /* forget the most recently stored entry (e.g. when its result was trimmed) */
+bool tools_read_cache_enable(bool on);    /* toggle read_file dedup (disabled in sub-agents/workers); returns previous */
 bool tools_exit_asked(void);              /* the model called the exit tool: end the program after this turn */
 void tools_exit_clear(void);
 /* Persistent per-project permission rules (kept in the config directory, one per line:

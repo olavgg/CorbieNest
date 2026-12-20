@@ -615,6 +615,7 @@ int cmd_rewind(void) {
                 while (cJSON_GetArraySize(g_messages) > at) cJSON_DeleteItemFromArray(g_messages, cJSON_GetArraySize(g_messages) - 1);
                 typed_trim_to_messages(at);
                 notices_trim(at);
+                tools_read_cache_clear();
                 if (g_prev_request_first >= at) g_prev_request_first = -1;
                 memory_rewind_to(at);
                 g_sug_seen = -1;
