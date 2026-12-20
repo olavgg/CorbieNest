@@ -20,12 +20,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-/* a string as one shell word */
-static void shq(sbuf *b, const char *s) {
-    sb_putc(b, '\'');
-    for (; *s; s++) { if (*s == '\'') sb_puts(b, "'\\''"); else sb_putc(b, *s); }
-    sb_putc(b, '\'');
-}
+/* shared single-quote shell escaping (tools.c) */
+#define shq sh_quote_single
 
 /* a copy of s without its trailing newlines and blanks, malloc'd */
 static char *trim_end(const char *s) {
@@ -134,7 +130,7 @@ static bool temp_index(sbuf *c, const char *top, const char *d) {
     bool ok = (!au.len || write_whole_file(fa, au.data, au.len) == 0) && (!sw.len || write_whole_file(fs, sw.data, sw.len) == 0);
     sbuf ix; sb_init(&ix); sb_printf(&ix, "%s/index", d);
     sb_puts(c, "cd "); shq(c, top);
-    sb_puts(c, " && I=$(git rev-parse --git-path index) && { if [ -f \"$I\" ]; then cp \"$I\" "); shq(c, ix.data); sb_puts(c, "; fi; }");
+    sb_puts(c, " && I=$(git rev-parse --git-path index) && { if [ -f \"$I\" ]; then cp -p \"$I\" "); shq(c, ix.data); sb_puts(c, "; fi; }");
     if (au.len) { sb_puts(c, " && GIT_INDEX_FILE="); shq(c, ix.data); sb_puts(c, " git update-index -z --no-assume-unchanged --stdin < "); shq(c, fa); }
     if (sw.len) { sb_puts(c, " && GIT_INDEX_FILE="); shq(c, ix.data); sb_puts(c, " git update-index -z --no-skip-worktree --stdin < "); shq(c, fs); }
     sb_puts(c, " && GIT_INDEX_FILE="); shq(c, ix.data); sb_puts(c, " git add -A >/dev/null 2>&1 && export GIT_INDEX_FILE="); shq(c, ix.data);
@@ -204,7 +200,7 @@ bool wt_add(const char *top, const char *dir, const char *commit) {
     char *parent = xstrdup(dir); char *sl = strrchr(parent, '/');
     if (sl && sl != parent) { *sl = 0; mkdir_p(parent); }
     free(parent);
-    sb_puts(&c, "git -C "); shq(&c, top); sb_puts(&c, " -c core.hooksPath=/dev/null worktree add --detach "); shq(&c, dir); sb_putc(&c, ' '); shq(&c, commit); sb_puts(&c, " >/dev/null 2>&1");
+    sb_puts(&c, "git -C "); shq(&c, top); sb_puts(&c, " -c core.hooksPath=/dev/null worktree add --detach -- "); shq(&c, dir); sb_putc(&c, ' '); shq(&c, commit); sb_puts(&c, " >/dev/null 2>&1");
     bool ok = run(&c, 120, &o, "making a copy of the project", "worktree") == 0;
     sb_free(&c); sb_free(&o);
     return ok;
@@ -212,14 +208,14 @@ bool wt_add(const char *top, const char *dir, const char *commit) {
 
 void wt_remove(const char *top, const char *dir) {
     sbuf c, o; sb_init(&c); sb_init(&o);
-    sb_puts(&c, "git -C "); shq(&c, top); sb_puts(&c, " worktree remove --force "); shq(&c, dir); sb_puts(&c, " >/dev/null 2>&1");
+    sb_puts(&c, "git -C "); shq(&c, top); sb_puts(&c, " -c core.hooksPath=/dev/null worktree remove --force -- "); shq(&c, dir); sb_puts(&c, " >/dev/null 2>&1");
     run(&c, 120, &o, "removing a copy", "worktree");
     sb_free(&c); sb_free(&o);
 }
 
 void wt_prune(const char *top) {
     sbuf c, o; sb_init(&c); sb_init(&o);
-    sb_puts(&c, "git -C "); shq(&c, top); sb_puts(&c, " worktree prune >/dev/null 2>&1");
+    sb_puts(&c, "git -C "); shq(&c, top); sb_puts(&c, " -c core.hooksPath=/dev/null worktree prune >/dev/null 2>&1");
     run(&c, 60, &o, "cleaning up", "worktree");
     sb_free(&c); sb_free(&o);
 }
@@ -243,6 +239,8 @@ bool wt_commit(const char *dir, const char *gitdir, const char *snap, bool (*kee
     /* every step must work, or there is no commit: a failed one must not read as "nothing changed". With the git
      * directory given, the copy's own .git file (which a command in it could have rewritten) is not trusted. */
     sb_puts(&env, "cd "); shq(&env, dir);
+    /* clear inherited git env (e.g., caller's GIT_INDEX_FILE from a git hook) so we always commit against the copy */
+    sb_puts(&env, " && unset GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE");
     if (gitdir && *gitdir) { sb_puts(&env, " && export GIT_DIR="); shq(&env, gitdir); sb_puts(&env, " GIT_WORK_TREE=."); }
     sb_puts(&env, " && ");
     const char *COMMIT = WT_GIT "git -c core.hooksPath=/dev/null -c commit.gpgsign=false commit -q --no-verify --allow-empty -m corbie-copy >/dev/null 2>&1 && git rev-parse --verify -q HEAD 2>/dev/null";
@@ -312,14 +310,21 @@ int wt_changed(const char *top, const char *snap, const char *commit, sbuf *name
     return n;
 }
 
-/* the patch from snap to commit, piped into git apply (with --check, or for real), from the repository's top */
+/* the patch from snap to commit, written to a temp file first so diff-tree errors cannot be masked by a shell pipeline,
+ * then applied (with --check, or for real) from the repository's top */
 static bool apply_patch(const char *top, const char *snap, const char *commit, bool check, sbuf *why) {
+    char d[1024];
+    if (!tmp_dir(d)) { if (why) sb_puts(why, "cannot create temporary directory for patch"); return false; }
+    char pf[1100]; snprintf(pf, sizeof pf, "%s/patch", d);
     sbuf c, o; sb_init(&c); sb_init(&o);
     sb_puts(&c, "cd "); shq(&c, top);
     sb_puts(&c, " && git diff-tree -p --binary --full-index --no-renames --src-prefix=a/ --dst-prefix=b/ "); shq(&c, snap); sb_putc(&c, ' '); shq(&c, commit);
-    sb_puts(&c, check ? " | git -c apply.whitespace=nowarn apply -p1 --check 2>&1" : " | git -c apply.whitespace=nowarn apply -p1 2>&1");
+    sb_puts(&c, " > "); shq(&c, pf);
+    sb_puts(&c, check ? " && git -c apply.whitespace=nowarn apply -p1 --check < " : " && git -c apply.whitespace=nowarn apply -p1 < ");
+    shq(&c, pf); sb_puts(&c, " 2>&1");
     int rc = run(&c, 300, &o, check ? "checking that the changes fit" : "applying the changes", "applying");
     if (rc != 0 && why && o.data) sb_put_cut(why, o.data, 400);
+    unlink(pf); rmdir(d);
     sb_free(&c); sb_free(&o);
     return rc == 0;
 }
@@ -328,7 +333,7 @@ bool wt_apply(const char *top, const char *snap, const char *commit, sbuf *why) 
 
 bool wt_branch(const char *top, const char *name, const char *commit) {
     sbuf c, o; sb_init(&c); sb_init(&o);
-    sb_puts(&c, "git -C "); shq(&c, top); sb_puts(&c, " branch "); shq(&c, name); sb_putc(&c, ' '); shq(&c, commit); sb_puts(&c, " >/dev/null 2>&1");
+    sb_puts(&c, "git -C "); shq(&c, top); sb_puts(&c, " branch -- "); shq(&c, name); sb_putc(&c, ' '); shq(&c, commit); sb_puts(&c, " >/dev/null 2>&1");
     bool ok = run(&c, 60, &o, "keeping the result", "branch") == 0;
     sb_free(&c); sb_free(&o);
     return ok;

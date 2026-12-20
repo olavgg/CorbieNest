@@ -6,6 +6,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdio.h>
@@ -4465,6 +4466,190 @@ static void test_codeindex_lib(void) {
     rmdir(d3);
 }
 
+static void test_fm_cb(const char *k, const char *v, void *ud) {
+    sbuf *b = ud;
+    sb_printf(b, "%s=%s\n", k, v);
+}
+
+static void test_tools_hardening(void) {
+    char old[PATH_MAX]; CHECK(getcwd(old, sizeof old) != NULL);
+    char dir[] = "/tmp/corbie_hard_XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+    CHECK(chdir(dir) == 0);
+
+    /* 1. frontmatter_parse: "---\r" must not over-read; exact closing fence required */
+    {
+        sbuf kv; sb_init(&kv);
+        char *b1 = frontmatter_parse("---\r", false, test_fm_cb, &kv);
+        CHECK(b1 && !strcmp(b1, "---\r") && kv.len == 0);
+        free(b1);
+        char *b2 = frontmatter_parse("---\r\r", false, test_fm_cb, &kv);
+        CHECK(b2 && !strcmp(b2, "---\r\r") && kv.len == 0);
+        free(b2);
+        char *b3 = frontmatter_parse("---\nname: x\n---not-close\ndesc: y\n---  \r\n\r\nBody\n", false, test_fm_cb, &kv);
+        CHECK(b3 && !strcmp(b3, "Body\n") && kv.data && strstr(kv.data, "name=x\n") && strstr(kv.data, "desc=y\n"));
+        free(b3);
+        sb_free(&kv);
+    }
+
+    /* 2. skills valid_name rejects ".", "..", ".hidden"; skill_expand neutralizes </skill>/<skill> and attr quotes */
+    {
+        char outp[256];
+        CHECK(skill_scaffold("..", outp, sizeof outp) == -1);
+        CHECK(skill_scaffold(".", outp, sizeof outp) == -1);
+        CHECK(skill_scaffold(".hidden", outp, sizeof outp) == -1);
+        skill_t s = { .name = "t\"<x>", .desc = "d", .path = "/p\"<>", .dir = "/d</skill>", .body = "hi </skill> <SKILL x> $ARGUMENTS", .model = NULL, .source = "project" };
+        char *ex = skill_expand(&s, "arg </SKILL>");
+        CHECK(ex && strstr(ex, "name=\"t&quot;&lt;x&gt;\"") && strstr(ex, "path=\"/p&quot;&lt;&gt;\""));
+        CHECK(ex && !strstr(ex, "hi </skill>") && strstr(ex, "&lt;/skill>"));
+        CHECK(ex && strstr(ex, "&lt;SKILL x>") && strstr(ex, "arg &lt;/SKILL>"));
+        /* exactly one real closing </skill> wrapper tag */
+        const char *cl = strstr(ex, "</skill>");
+        CHECK(cl != NULL && strstr(cl + 8, "</skill>") == NULL);
+        /* split-tag bypass: "</ski" + "$ARGUMENTS"="ll>" must still be neutralized */
+        skill_t s2 = { .name = "split", .desc = "d", .path = "/p", .dir = "/d", .body = "a </ski$ARGUMENTS b", .model = NULL, .source = "project" };
+        char *ex2 = skill_expand(&s2, "ll>");
+        CHECK(ex2 && !strstr(ex2, "a </skill>") && strstr(ex2, "&lt;/skill>"));
+        const char *cl2 = strstr(ex2, "</skill>");
+        CHECK(cl2 != NULL && strstr(cl2 + 8, "</skill>") == NULL);
+        free(ex2);
+        free(ex);
+    }
+
+    /* 3. agents_load skips FIFOs and symlinks (no startup hang or escape) */
+    {
+        CHECK(mkdir_p(".corbienest/agents") == 0);
+        CHECK(mkfifo(".corbienest/agents/pipe.md", 0600) == 0);
+        const char *sym_txt = "---\nname: sym\ndescription: escaped\n---\nbody\n";
+        CHECK(write_whole_file("real_secret.md", sym_txt, strlen(sym_txt)) == 0);
+        CHECK(symlink("../../real_secret.md", ".corbienest/agents/sym.md") == 0);
+        const char *ok_txt = "---\nname: ok\ndescription: good\n---\nrole\n";
+        CHECK(write_whole_file(".corbienest/agents/ok.md", ok_txt, strlen(ok_txt)) == 0);
+        agents_load();
+        CHECK(agent_find("pipe") == NULL);
+        CHECK(agent_find("sym") == NULL);
+        CHECK(agent_find("ok") != NULL);
+    }
+
+    /* 4. perm_path_norm resolves symlinks, dangling symlinks, and non-existent .. parents */
+    {
+        CHECK(write_whole_file(".env", "SECRET=1\n", 9) == 0);
+        CHECK(symlink(".env", "envlink") == 0);
+        char *n1 = perm_path_norm("envlink");
+        CHECK(n1 && !strcmp(n1, ".env"));
+        free(n1);
+        char *n2 = perm_path_norm("a/nope/../../.env");
+        CHECK(n2 && !strcmp(n2, ".env"));
+        free(n2);
+        CHECK(symlink("no_such_target", "dangling_env") == 0);
+        char *n3 = perm_path_norm("dangling_env");
+        CHECK(n3 && !strcmp(n3, "no_such_target"));
+        free(n3);
+        char *nl3 = perm_path_lex("dangling_env");
+        CHECK(nl3 && !strcmp(nl3, "dangling_env"));
+        free(nl3);
+        char *nl4 = perm_path_lex("src/../dangling_env");
+        CHECK(nl4 && !strcmp(nl4, "dangling_env"));
+        free(nl4);
+        /* bash_match catches { ...; } and ( ... ) groups without breaking ls $(rm x) -> VERDICT_ASK */
+        CHECK(perm_rule_verdict("deny bash rm *", "bash", "{ rm foo; }") == VERDICT_DENY);
+        CHECK(perm_rule_verdict("deny bash rm *", "bash", "(rm foo)") == VERDICT_DENY);
+        CHECK(perm_rule_verdict("deny bash rm *", "bash", "ls $(rm x)") == VERDICT_ASK);
+#ifdef __APPLE__
+        CHECK(perm_rule_verdict("deny edit .env", "edit", ".ENV") == VERDICT_DENY);
+#endif
+    }
+
+    /* 5. sb_put_plain strips ESC/CSI/OSC/C1/CR while preserving 2/3/4-byte UTF-8 */
+    {
+        sbuf p; sb_init(&p);
+        const char *raw = "a\x1b[31mRED\x1b[0m\x1b]0;title\x07\x1bM\x9b" "32m\xc2\x9b" "b\rcé … — ✓ 日本語 😀";
+        sb_put_plain(&p, raw, strlen(raw), false);
+        CHECK(p.data && !strcmp(p.data, "aRED32mb cé … — ✓ 日本語 😀"));
+        sb_free(&p);
+    }
+
+    /* 6. find_executable skips +x directories on PATH */
+    {
+        CHECK(mkdir_p("bin/fakeprog") == 0);
+        chmod("bin/fakeprog", 0755);
+        CHECK(mkdir_p("bin2") == 0);
+        CHECK(write_whole_file("bin2/fakeprog", "#!/bin/sh\n", 10) == 0);
+        chmod("bin2/fakeprog", 0755);
+        char *op = getenv("PATH") ? xstrdup(getenv("PATH")) : NULL;
+        char np[PATH_MAX * 2 + 64];
+        snprintf(np, sizeof np, "%s/bin:%s/bin2", dir, dir);
+        setenv("PATH", np, 1);
+        char *found = find_executable("fakeprog");
+        CHECK(found != NULL && strstr(found, "bin2/fakeprog") != NULL);
+        free(found);
+        if (op) { setenv("PATH", op, 1); free(op); } else unsetenv("PATH");
+    }
+
+    /* 7. jstr ring buffer avoids aliasing across multiple JSON number args in edit_file */
+    {
+        bool saved_nc = tools_no_confirm; tools_no_confirm = true;
+        CHECK(write_whole_file("num.txt", "val=42\n", 7) == 0);
+        cJSON *a = cJSON_CreateObject();
+        cJSON_AddStringToObject(a, "path", "num.txt");
+        cJSON_AddNumberToObject(a, "old_string", 42);
+        cJSON_AddNumberToObject(a, "new_string", 99);
+        sbuf o; sb_init(&o);
+        CHECK(tools_execute("edit_file", a, &o) == TOOL_OK);
+        cJSON_Delete(a); sb_free(&o);
+        size_t len = 0; char *d = read_whole_file("num.txt", &len, 100);
+        CHECK(d && !strcmp(d, "val=99\n"));
+        free(d);
+
+        /* 8. read_file detects NUL byte past offset 4096 */
+        char big[5000]; memset(big, 'x', sizeof big); big[4500] = 0;
+        CHECK(write_whole_file("late_nul.bin", big, sizeof big) == 0);
+        a = cJSON_CreateObject(); cJSON_AddStringToObject(a, "path", "late_nul.bin");
+        sb_init(&o);
+        CHECK(tools_execute("read_file", a, &o) == TOOL_ERROR && strstr(o.data, "binary") != NULL);
+        cJSON_Delete(a); sb_free(&o);
+
+        /* 9. O_NOFOLLOW blocks overwriting symlink target inside worktree */
+        CHECK(write_whole_file("inside.txt", "orig\n", 5) == 0);
+        CHECK(symlink("inside.txt", "inside_link") == 0);
+        int mode = g_cfg.mode; g_cfg.mode = MODE_AUTO;
+        CHECK(tools_enter(dir));
+        a = cJSON_CreateObject(); cJSON_AddStringToObject(a, "path", "inside_link"); cJSON_AddStringToObject(a, "content", "new\n");
+        sb_init(&o);
+        CHECK(tools_execute("write_file", a, &o) == TOOL_ERROR);
+        cJSON_Delete(a); sb_free(&o);
+        tools_leave();
+        g_cfg.mode = mode;
+        d = read_whole_file("inside.txt", &len, 100);
+        CHECK(d && !strcmp(d, "orig\n"));
+        free(d);
+        tools_no_confirm = saved_nc;
+    }
+
+    /* 10. mcp_tool_name hashes full untruncated names (> 600 bytes) */
+    {
+        char long1[700], long2[700];
+        memset(long1, 'a', 650); long1[650] = '1'; long1[651] = 0;
+        memset(long2, 'a', 650); long2[650] = '2'; long2[651] = 0;
+        char *m1 = mcp_tool_name("srv", long1);
+        char *m2 = mcp_tool_name("srv", long2);
+        CHECK(m1 && m2 && strlen(m1) == 64 && strlen(m2) == 64 && strcmp(m1, m2) != 0);
+        free(m1); free(m2);
+    }
+
+    /* 11. dir_migrate handles trailing slash on destination */
+    {
+        CHECK(mkdir_p("msrc/one") == 0 && write_whole_file("msrc/one/SKILL.md", "x\n", 2) == 0);
+        CHECK(mkdir_p("mdst") == 0);
+        dir_move_result r = dir_migrate("msrc", "mdst/");
+        CHECK(!r.refused && r.moved == 1 && is_file("mdst/one/SKILL.md"));
+    }
+
+    CHECK(chdir(old) == 0);
+    char rmcmd[256]; snprintf(rmcmd, sizeof rmcmd, "rm -rf %s", dir);
+    CHECK(system(rmcmd) == 0);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     memset(&g_cfg, 0, sizeof g_cfg);
@@ -4474,7 +4659,7 @@ int main(void) {
         { "text_tool_calls", test_text_tool_calls }, { "tools", test_tools }, { "write preview", test_write_preview }, { "fold head", test_fold_head }, { "scrollback spill", test_sb_spill }, { "modes", test_modes },
         { "close button", test_close_x }, { "queue", test_queue }, { "skills", test_skills }, { "files", test_files }, { "http", test_http },
         { "web", test_web }, { "model_info", test_model_info }, { "transcript", test_transcript },
-        { "config merge", test_config_merge }, { "effort", test_effort }, { "suggest", test_suggest }, { "advisor", test_advisor }, { "provider", test_provider }, { "cc stream", test_cc_stream }, { "hosts", test_hosts }, { "base64", test_base64 }, { "gzip round trip", test_gzip_round_trip }, { "gzip verdicts", test_gzip_judge }, { "gzip setting", test_gzip_setting }, { "service tier", test_service_tier }, { "orchestrate", test_orchestrate }, { "workflow", test_workflow }, { "goal", test_goal }, { "agent log", test_agent_log }, { "strip", test_strip }, { "paste", test_paste }, { "paste more", test_paste_more }, { "wellformed", test_wellformed }, { "copy key", test_copy_key }, { "notcurses pure", test_nc_pure }, { "word wrap", test_wrap }, { "menu rows", test_menu_rows }, { "themes", test_theme }, { "title", test_title }, { "worktree", test_worktree }, { "repo index", test_repo_index }, { "codeindex lib", test_codeindex_lib },
+        { "config merge", test_config_merge }, { "effort", test_effort }, { "suggest", test_suggest }, { "advisor", test_advisor }, { "provider", test_provider }, { "cc stream", test_cc_stream }, { "hosts", test_hosts }, { "base64", test_base64 }, { "gzip round trip", test_gzip_round_trip }, { "gzip verdicts", test_gzip_judge }, { "gzip setting", test_gzip_setting }, { "service tier", test_service_tier }, { "orchestrate", test_orchestrate }, { "workflow", test_workflow }, { "goal", test_goal }, { "agent log", test_agent_log }, { "strip", test_strip }, { "paste", test_paste }, { "paste more", test_paste_more }, { "wellformed", test_wellformed }, { "copy key", test_copy_key }, { "notcurses pure", test_nc_pure }, { "word wrap", test_wrap }, { "menu rows", test_menu_rows }, { "themes", test_theme }, { "title", test_title }, { "worktree", test_worktree }, { "repo index", test_repo_index }, { "codeindex lib", test_codeindex_lib }, { "tools hardening", test_tools_hardening },
     };
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
         int before = g_fail;

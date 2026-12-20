@@ -740,11 +740,22 @@ bool  mcp_is_tool(const char *name);       /* a tool name that belongs to a serv
 char *mcp_tool_name(const char *server, const char *tool);   /* the name the model sees (malloc'd) */
 char *mcp_content_text(cJSON *result);     /* the text of a result (malloc'd) */
 void  mcp_list(void);                      /* /mcp */
-int   mcp_count(void);
-const char *mcp_server_name(int i);
 bool  mcp_config_add(const char *name, const char *command, char **args, int nargs, bool global);
 bool  mcp_config_remove(const char *name, bool global);
 
+
+/* shared low-level helpers implemented in tools.c (used by mcp.c and worktree.c) */
+unsigned long long fnv1a_64(const char *s);
+void  sh_quote_single(sbuf *b, const char *s);
+bool  cloexec_pipe(int p[2]);
+int   fd_close_limit(void);
+void  close_fds_from(int min_fd, int max_fd);
+long  waitpid_retry(long pid, int *status, int flags);
+double mono_seconds(void);
+char *find_executable(const char *cmd);
+void  sb_put_plain(sbuf *b, const char *s, size_t n, bool allow_nl);
+char *perm_path_norm(const char *path);   /* exposed for unit tests */
+char *perm_path_lex(const char *path);    /* exposed for unit tests */
 
 extern const char *SEARCH_URL_DEFAULT;   /* web_search engine template, %s = the query */
 cJSON *tools_definitions(void);   /* array of tool defs (Ollama/OpenAI format), caller owns */
@@ -839,6 +850,9 @@ typedef struct {
     char *model;          /* the frontmatter's "model:": the model a worker in this role runs on (NULL: the one in use) */
     const char *source;   /* "project", "user" or "bundled" */
 } skill_t;
+/* shared frontmatter parser (implemented in skills.c, used by agents.c too): returns malloc'd body */
+typedef void (*frontmatter_kv_fn)(const char *key, const char *val, void *ctx);
+char *frontmatter_parse(const char *text, bool strip_quotes, frontmatter_kv_fn on_kv, void *ctx);
 int   skills_load(void);                 /* (re)scan skill directories, returns count */
 int   skills_count(void);
 const skill_t *skill_get(int i);
@@ -1199,8 +1213,6 @@ void        repo_index_embed_clear(repo_index *idx);   /* drops in-memory vector
 void        tools_index_set(repo_index *idx);   /* the live index tools.c queries and marks dirty (NULL = none) */
 
 /* Pure helpers exposed for unit tests (tests/test_unit.c) */
-const char *sym_kind_name(sym_kind k);
-int         sym_kind_parse(const char *s);      /* -1 if unknown */
 int         idx_tokenize_code(const char *text, size_t len, char **out, int max);   /* camelCase/snake_case split lowercase tokens; caller frees each */
 bool        idx_gitignore_match(const char *rules, const char *rel_path, bool is_dir);
 int         idx_scan_summary(const char *rel_path, const char *src, size_t len, sbuf *out);   /* scans one in-memory buffer and writes "kind:name:parent:start-end\n" lines */
