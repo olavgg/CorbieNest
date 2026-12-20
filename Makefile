@@ -40,7 +40,7 @@ NC_DIR   := vendor/notcurses
 NC_TINFO := $(if $(filter Darwin,$(UNAME_S)),-lncurses,-ltinfo)
 NC_LIBS  := -lunistring $(NC_TINFO) -lz -lm
 NC_PROBE := printf '%s\n' '\#include <curses.h>' '\#include <term.h>' '\#include <zlib.h>' '\#include <unigbrk.h>' 'int main(void) { return 0; }' | $(CC) $(BREW_CPPFLAGS) -x c - -o /dev/null $(BREW_LDFLAGS) $(NC_LIBS) >/dev/null 2>&1 && echo 1 || echo 0
-# zlib is optional too: gzip request bodies (util.c gzip_body, WITH_ZLIB) need it. ZLIB=auto (the default) builds
+# zlib is optional too: gzip request bodies (config.c gzip_body, WITH_ZLIB) need it. ZLIB=auto (the default) builds
 # with it when zlib.h and -lz are there; ZLIB=0 leaves it out; ZLIB=1 insists on it.
 ZLIB_PROBE := printf '%s\n' '\#include <zlib.h>' 'int main(void) { return 0; }' | $(CC) $(BREW_CPPFLAGS) -x c - -o /dev/null $(BREW_LDFLAGS) -lz >/dev/null 2>&1 && echo 1 || echo 0
 ZLIB ?= auto
@@ -101,7 +101,7 @@ CI_HDR   := $(CI_DIR)/codeindex.h
 CI_OBJ   := $(CI_DIR)/codeindex.o
 CI_CLIOBJ:= $(CI_DIR)/codeindex_cli.o
 
-SRC := src/main.c src/util.c src/http.c src/term.c src/term_nc.c src/tools.c src/ollama.c src/provider.c src/skills.c src/theme.c src/mcp.c src/agents.c src/stream.c src/worktree.c src/repo_index.c
+SRC := src/main.c src/util.c src/config.c src/web_util.c src/complete.c src/plan.c src/http.c src/term.c src/term_nc.c src/tools.c src/ollama.c src/provider.c src/skills.c src/theme.c src/mcp.c src/agents.c src/stream.c src/worktree.c src/repo_index.c
 OBJ := $(SRC:.c=.o)
 
 corbie: $(OBJ) $(CI_OBJ) $(NC_OBJ)

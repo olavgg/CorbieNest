@@ -99,6 +99,7 @@ void *xmalloc(size_t n);
 void *xrealloc(void *p, size_t n);
 char *xstrdup(const char *s);
 char *xstrndup(const char *s, size_t n);
+void  trim(char *s);                             /* strip trailing \n, \r, space, tab in place */
 void  util_set_fatal_hook(void (*fn)(void));   /* registered by term_init() so die() restores the tty without util->term link dep */
 
 /* Safe cJSON field accessors (util.c): return default when missing or wrong type. */
@@ -171,7 +172,7 @@ char  *paste_clean(const char *s, size_t n, size_t *out_len);
  * `log`, which is cut from its front, at a line, once it is past `cap` bytes. */
 void  agent_log_add(sbuf *log, const char *text, size_t cap);
 
-/* URLs and HTML, for the web_fetch tool (in util.c so the unit tests can reach them) */
+/* URLs and HTML, for the web_fetch tool (in web_util.c so the unit tests can reach them) */
 bool  url_ok(const char *url);                                  /* http(s), sane, not cloud metadata */
 bool  url_host(const char *url, char *out, size_t n);           /* "host[:port]", lowercased */
 bool  url_hostname(const char *url, char *out, size_t n);       /* just the host, of a URL or a host setting ("gpu-box:11434"), lowercased */
@@ -243,7 +244,7 @@ bool   messages_has_thinking(cJSON *msgs, int from);
 void   messages_note_thinking(cJSON *msgs, int index);
 int    messages_thinking_cut(cJSON *msgs);
 
-/* The advisor (/advisor): where a consultation runs and what it is shown — see util.c. */
+/* The advisor (/advisor): where a consultation runs and what it is shown — see config.c and util.c. */
 #define ADVISOR_CTX_AUTO     16384        /* its window unless /advisor ctx says otherwise (and never more than the main one) */
 #define ADVISOR_CTX_CLOUD    32768        /* what is planned for with a cloud model, which has its own (large) window */
 #define ADVISOR_CTX_UNSET    4096         /* what to plan for when num_ctx is left to the server */
@@ -587,7 +588,7 @@ int         term_fold_all(void);
  * expand/collapse), malloc'd; the text as it was when neither is in it */
 void        fold_hint_put(sbuf *b, bool open);
 char       *fold_head_turn(const char *line, bool open);
-/* rate limits: the anthropic-ratelimit-* headers of a response (util.c); per model, the last seen */
+/* rate limits: the anthropic-ratelimit-* headers of a response (config.c); per model, the last seen */
 void        ratelimit_header(ratelimit_info *rl, const char *line, size_t n);
 void        ratelimit_set(const char *model, const ratelimit_info *rl);
 bool        ratelimit_get(const char *model, ratelimit_info *out);
