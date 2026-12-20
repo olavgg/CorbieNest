@@ -4966,7 +4966,7 @@ static void test_core_fixes(void) {
         "-u GOOGLE_API_KEY -u DEEPSEEK_API_KEY -u KIMI_API_KEY -u MOONSHOT_API_KEY -u CORBIENEST_MODEL";
     char dir[] = "/tmp/corbie_core_XXXXXX";
     CHECK(mkdtemp(dir) != NULL);
-    char cfg[512], jobs[600], victim[600], badjson[600], ext[600], cmd[2048];
+    char cfg[512], jobs[600], victim[512], badjson[640], ext[512], cmd[2048];
     snprintf(cfg, sizeof cfg, "%s/xdg", dir);
     snprintf(jobs, sizeof jobs, "%s/corbienest/memory-jobs", cfg);
     snprintf(victim, sizeof victim, "%s/victim.json", dir);
