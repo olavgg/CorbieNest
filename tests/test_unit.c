@@ -1223,11 +1223,41 @@ static void test_skills(void) {
         CHECK(symlink("target", "sl/dstlink") == 0 && symlink("src", "sl/srclink") == 0);
         dir_move_result r = dir_migrate("sl/src", "sl/dstlink");
         CHECK(r.refused && r.moved == 0 && is_dir("sl/src/x"));
+        r = dir_migrate("sl/src", "sl/dstlink/");
+        CHECK(r.refused && r.moved == 0 && is_dir("sl/src/x"));
         r = dir_migrate("sl/srclink", "sl/real");
         CHECK(r.refused && r.moved == 0 && is_dir("sl/src/x") && dir_entries("sl/srclink") == -1);
+        r = dir_migrate("sl/srclink/", "sl/real");
+        CHECK(r.refused && r.moved == 0 && is_dir("sl/src/x") && dir_entries("sl/srclink/") == -1);
         CHECK(mkdir_p("sl/parent-real") == 0 && symlink("target", "sl/parent-real/agents") == 0);   /* the destination folder itself a symlink */
         r = dir_migrate("sl/src", "sl/parent-real/agents");
         CHECK(r.refused && is_dir("sl/src/x") && !is_dir("sl/target/x"));
+        /* symlinked immediate parent directory is refused */
+        CHECK(mkdir_p("sl/target/agents") == 0 && symlink("target", "sl/parentlink") == 0);
+        r = dir_migrate("sl/src", "sl/parentlink/agents");
+        CHECK(r.refused && is_dir("sl/src/x") && !is_dir("sl/target/agents/x"));
+        /* symlinked ancestor (like $HOME on NFS) is allowed when missing children are created */
+        CHECK(mkdir_p("sl/hsrc/sk") == 0);
+        r = dir_migrate("sl/hsrc", "sl/parentlink/newagents/skills");
+        CHECK(!r.refused && r.moved == 1 && r.clashed == 0 && r.failed == 0 && is_dir("sl/target/newagents/skills/sk"));
+        /* symlinked source entry moves as a symlink without being followed */
+        CHECK(mkdir_p("sl/ext") == 0 && write_whole_file("sl/ext/f", "ok", 2) == 0);
+        CHECK(mkdir_p("sl/ssrc") == 0 && symlink("../ext", "sl/ssrc/link") == 0);
+        r = dir_migrate("sl/ssrc", "sl/sdst");
+        struct stat lst;
+        CHECK(!r.refused && r.moved == 1 && lstat("sl/sdst/link", &lst) == 0 && S_ISLNK(lst.st_mode) && is_file("sl/ext/f"));
+        /* clashing regular file must not be overwritten atomically */
+        CHECK(write_whole_file("sl/src/dup.md", "new\n", 4) == 0 && write_whole_file("sl/real/dup.md", "old\n", 4) == 0);
+        r = dir_migrate("sl/src", "sl/real");
+        CHECK(!r.refused && r.moved == 1 && r.clashed == 1 && r.failed == 0);
+        CHECK_STR(r.names, "dup.md");
+        size_t dl; char *dd = read_whole_file("sl/real/dup.md", &dl, 100);
+        CHECK(dd && !strcmp(dd, "old\n")); free(dd);
+        CHECK(is_file("sl/src/dup.md"));
+        /* multi-level missing destination is created safely and receives entries */
+        CHECK(mkdir_p("sl/msrc/item") == 0);
+        r = dir_migrate("sl/msrc", "sl/newparent/sub/dst");
+        CHECK(!r.refused && r.moved == 1 && r.clashed == 0 && r.failed == 0 && is_dir("sl/newparent/sub/dst/item"));
     }
     {   /* the pairs the offer asks about: a folder with entries, once; a declined one never again */
         char *oh = getenv("HOME") ? xstrdup(getenv("HOME")) : NULL;

@@ -277,22 +277,142 @@ int skill_scaffold(const char *name, char *path_out, size_t n) {
  * Only the skills/ and agents/ folders move: memory.md (rewritten by the program itself), commands/, hooks and the
  * rest of the config directory stay where they are, so .corbienest is removed only when nothing is left in it.
  * Nothing is overwritten, nothing is copied, nothing is removed that is not empty. */
+#include <fcntl.h>
 #include <limits.h>
 #include <sys/types.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1 << 0)
+#endif
+#endif
 
-static bool is_real_dir(const char *path) {   /* a folder that is not a symlink */
-    struct stat st;
-    return lstat(path, &st) == 0 && S_ISDIR(st.st_mode);
+static int open_dir_create_nofollow(const char *path) {
+    char buf[1100];
+    int bn = snprintf(buf, sizeof buf, "%s", path);
+    if (bn <= 0 || (size_t)bn >= sizeof buf) return -1;
+    size_t len = (size_t)bn;
+    while (len > 1 && buf[len - 1] == '/') buf[--len] = 0;
+    if (len == 1 && buf[0] == '/')
+        return open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+
+    /* Walk backwards stripping trailing components only while ENOENT.
+     * Refuse a symlink at the immediate parent (ncomps == 0), while allowing symlinked
+     * ancestors above it (e.g. $HOME on NFS or /tmp on macOS) when creating missing children. */
+    const char *comps[64];
+    int ncomps = 0;
+    int fd = -1;
+    for (;;) {
+        if (!strchr(buf, '/')) {
+            if (ncomps >= 64) return -1;
+            comps[ncomps++] = buf;
+            fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            break;
+        }
+        int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | (ncomps == 0 ? O_NOFOLLOW : 0);
+        fd = open(buf, flags);
+        if (fd >= 0) break;
+        if (errno != ENOENT) return -1;
+        char *sl = strrchr(buf, '/');
+        if (!sl) return -1;
+        if (sl == buf) {
+            if (buf[1]) {
+                if (ncomps >= 64) return -1;
+                comps[ncomps++] = buf + 1;
+            }
+            fd = open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            break;
+        }
+        *sl = 0;
+        if (sl[1]) {
+            if (ncomps >= 64) return -1;
+            comps[ncomps++] = sl + 1;
+        }
+        while (sl > buf + 1 && sl[-1] == '/') *--sl = 0;
+    }
+    if (fd < 0) return -1;
+    for (int i = ncomps - 1; i >= 0; i--) {
+        if (mkdirat(fd, comps[i], 0755) != 0 && errno != EEXIST) { close(fd); return -1; }
+        int nfd = openat(fd, comps[i], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        close(fd);
+        if (nfd < 0) return -1;
+        fd = nfd;
+    }
+    return fd;
 }
-static bool is_symlink(const char *path) {
-    struct stat st;
-    return lstat(path, &st) == 0 && S_ISLNK(st.st_mode);
+/* Open (creating if missing) clean_to without following symlinks in either its parent or final component. */
+static int open_dest_dir_nofollow(const char *clean_to) {
+    if (!strcmp(clean_to, "/"))
+        return open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    char parent[1100];
+    int pn = snprintf(parent, sizeof parent, "%s", clean_to);
+    if (pn <= 0 || (size_t)pn >= sizeof parent) return -1;
+    char *sl = strrchr(parent, '/');
+    const char *base;
+    int pfd;
+    if (!sl) {
+        base = clean_to;
+        pfd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    } else {
+        base = sl + 1;
+        if (sl == parent) parent[1] = 0;
+        else {
+            *sl = 0;
+            while (sl > parent + 1 && sl[-1] == '/') *--sl = 0;
+        }
+        pfd = open_dir_create_nofollow(parent);
+    }
+    if (pfd < 0) return -1;
+    if (mkdirat(pfd, base, 0755) != 0 && errno != EEXIST) { close(pfd); return -1; }
+    int dfd = openat(pfd, base, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    close(pfd);
+    return dfd;
+}
+static int rename_noreplace_at(int sfd, const char *sname, int dfd, const char *dname) {
+#if defined(__linux__) && defined(SYS_renameat2)
+    int rc = (int)syscall(SYS_renameat2, sfd, sname, dfd, dname, (unsigned int)RENAME_NOREPLACE);
+    if (rc == 0) return 0;
+    if (errno != ENOSYS && errno != EINVAL && errno != EPERM) return -1;
+#elif defined(__APPLE__)
+    int rc = renameatx_np(sfd, sname, dfd, dname, RENAME_EXCL);
+    if (rc == 0) return 0;
+    if (errno != ENOTSUP && errno != EINVAL) return -1;
+#endif
+    /* Atomic no-replace fallback for filesystems without renameat2/renameatx_np:
+     * hard-link regular files/symlinks; for directories (linkat -> EPERM/EISDIR),
+     * reserve the destination name with mkdirat and rename over that empty dir. */
+    if (linkat(sfd, sname, dfd, dname, 0) == 0) {
+        if (unlinkat(sfd, sname, 0) != 0 && errno != ENOENT) {
+            int saved = errno;
+            unlinkat(dfd, dname, 0);
+            errno = saved;
+            return -1;
+        }
+        return 0;
+    }
+    if (errno == EEXIST) return -1;
+    if (errno == EPERM || errno == EISDIR) {
+        if (mkdirat(dfd, dname, 0700) != 0) return -1;   /* EEXIST -> clash */
+        if (renameat(sfd, sname, dfd, dname) == 0) return 0;
+        int saved = errno;
+        unlinkat(dfd, dname, AT_REMOVEDIR);
+        errno = saved;
+        return -1;
+    }
+    return -1;
 }
 int dir_entries(const char *dir) {
-    if (!is_real_dir(dir)) return -1;
-    DIR *dp = opendir(dir);
-    if (!dp) return -1;
+    if (!dir || !*dir) return -1;
+    char clean[1100];
+    int cn = snprintf(clean, sizeof clean, "%s", dir);
+    if (cn <= 0 || (size_t)cn >= sizeof clean) return -1;
+    size_t cl = (size_t)cn;
+    while (cl > 1 && clean[cl - 1] == '/') clean[--cl] = 0;   /* trailing slash would make O_NOFOLLOW follow a symlink */
+    int fd = open(clean, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    DIR *dp = fdopendir(fd);
+    if (!dp) { close(fd); return -1; }
     int n = 0;
     struct dirent *de;
     while ((de = readdir(dp))) if (de->d_name[0] != '.') n++;   /* as scan_dir: hidden entries are not skills */
@@ -302,18 +422,22 @@ int dir_entries(const char *dir) {
 
 dir_move_result dir_migrate(const char *from, const char *to) {
     dir_move_result r; memset(&r, 0, sizeof r);
-    if (!from || !to || !*from || !*to || !is_real_dir(from)) { r.refused = true; return r; }   /* a symlinked source may be shared: moving out of it would take files from elsewhere */
-    char clean_to[1100];
+    if (!from || !to || !*from || !*to) { r.refused = true; return r; }
+    char clean_from[1100], clean_to[1100];
+    int fn = snprintf(clean_from, sizeof clean_from, "%s", from);
     int tn = snprintf(clean_to, sizeof clean_to, "%s", to);
-    if (tn <= 0 || (size_t)tn >= sizeof clean_to) { r.refused = true; return r; }
-    size_t tl = (size_t)tn;
-    while (tl > 1 && clean_to[tl - 1] == '/') clean_to[--tl] = 0;   /* strip trailing slashes before finding parent */
-    char parent[1100]; snprintf(parent, sizeof parent, "%s", clean_to);
-    char *sl = strrchr(parent, '/'); if (sl && sl != parent) *sl = 0; else if (sl == parent) parent[1] = 0;
-    if ((sl && is_symlink(parent)) || is_symlink(clean_to)) { r.refused = true; return r; }   /* ... and so could a symlinked destination carry them out of the project */
-    if (mkdir_p(clean_to) != 0) { r.refused = true; return r; }
-    DIR *dp = opendir(from);
-    if (!dp) { r.refused = true; return r; }
+    if (fn <= 0 || (size_t)fn >= sizeof clean_from || tn <= 0 || (size_t)tn >= sizeof clean_to) { r.refused = true; return r; }
+    size_t fl = (size_t)fn, tl = (size_t)tn;
+    while (fl > 1 && clean_from[fl - 1] == '/') clean_from[--fl] = 0;   /* trailing slash would make O_NOFOLLOW follow a symlink */
+    while (tl > 1 && clean_to[tl - 1] == '/') clean_to[--tl] = 0;       /* strip trailing slashes before finding parent */
+    int sfd = open(clean_from, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);   /* a symlinked source may be shared: moving out of it would take files from elsewhere */
+    if (sfd < 0) { r.refused = true; return r; }
+    int dfd = open_dest_dir_nofollow(clean_to);   /* ... and so could a symlinked destination or parent carry them out of the project */
+    if (dfd < 0) { close(sfd); r.refused = true; return r; }
+    int rdfd = fcntl(sfd, F_DUPFD_CLOEXEC, 0);
+    if (rdfd < 0) { close(dfd); close(sfd); r.refused = true; return r; }
+    DIR *dp = fdopendir(rdfd);
+    if (!dp) { close(rdfd); close(dfd); close(sfd); r.refused = true; return r; }
     char **names = NULL; int n = 0, cap = 0;
     struct dirent *de;
     while ((de = readdir(dp))) {
@@ -325,20 +449,18 @@ dir_move_result dir_migrate(const char *from, const char *to) {
     qsort(names, (size_t)n, sizeof(char*), cmp_name);
     size_t nl = 0;
     for (int i = 0; i < n; i++) {
-        char src[2300], dst[2300]; struct stat st;
-        int sn = snprintf(src, sizeof src, "%s/%s", from, names[i]);
-        int dn = snprintf(dst, sizeof dst, "%s/%s", clean_to, names[i]);
         bool left = false;
-        if (sn <= 0 || (size_t)sn >= sizeof src || dn <= 0 || (size_t)dn >= sizeof dst) { r.failed++; left = true; }
-        else if (lstat(dst, &st) == 0 || errno != ENOENT) { r.clashed++; left = true; }   /* rename(2) would replace it, silently: look first */
-        else if (rename(src, dst) == 0) r.moved++;
+        if (rename_noreplace_at(sfd, names[i], dfd, names[i]) == 0) r.moved++;
+        else if (errno == EEXIST) { r.clashed++; left = true; }   /* atomic no-replace: never clobber an existing entry */
         else if (errno == ENOENT) { /* another session moved it first */ }
         else { r.failed++; left = true; }   /* another filesystem (EXDEV) and the like: left where it is */
         if (left && nl + strlen(names[i]) + 3 < sizeof r.names) nl += (size_t)snprintf(r.names + nl, sizeof r.names - nl, "%s%s", nl ? ", " : "", names[i]);
         free(names[i]);
     }
     free(names);
-    rmdir(from);   /* only when it ended empty */
+    close(dfd);
+    close(sfd);
+    rmdir(clean_from);   /* only when it ended empty */
     return r;
 }
 
