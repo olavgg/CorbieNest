@@ -86,7 +86,7 @@ void theme_recolor(const char *s, sbuf *out, const unsigned *from, const unsigne
             int v[3], k = 0; size_t j = i + 5;
             while (k < 3 && j < n && s[j] >= '0' && s[j] <= '9') {
                 int x = 0;
-                while (j < n && s[j] >= '0' && s[j] <= '9') x = x * 10 + (s[j++] - '0');
+                while (j < n && s[j] >= '0' && s[j] <= '9') { if (x < 10000) x = x * 10 + (s[j] - '0'); j++; }
                 v[k++] = x;
                 if (k < 3 && j < n && s[j] == ';') j++;
             }

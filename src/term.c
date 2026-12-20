@@ -16,6 +16,7 @@
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -35,6 +36,11 @@ static bool is_word(char c);
 static size_t vis_offset(const char *s, size_t len, int col);
 static int vis_width_n(const char *s, size_t len);
 
+static void term_size(int *rows, int *cols);
+static void term_banner_hide(void);
+static void term_overlay_close(void);
+static char *term_ask_line(const char *prompt);
+static void nc_echo_line(const char *prompt, const char *s);
 static void on_winch(int s) { (void)s; g_winch = 1; }
 
 /* ---------- trace (CORBIENEST_TRACE=FILE) ----------
@@ -119,8 +125,7 @@ static ssize_t in_read(void *buf, size_t n) {
  * string that turns off the modes the program sets (mouse, the kitty and modifyOtherKeys keyboard modes,
  * bracketed paste, the alternate screen). The signal is then raised again with its default action (a core
  * dump, or macOS's crash report). Without this, every key after a crash comes out as escape text. */
-#define FATAL_UNDO "\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[<u\x1b[<u\x1b[>4m\x1b[?2004l" \
-                   "\x1b[0m\x1b[0 q\x1b[r\x1b[?25h\x1b[?1049l"
+#define FATAL_UNDO TERM_FATAL_UNDO
 /* SIGTERM and SIGHUP are the background jobs' (tools.c bg_on_signal), which calls term_fatal_restore() itself */
 static const int g_fatal_sigs[] = { SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGQUIT, SIGSEGV };
 static char g_altstack[64 * 1024];   /* a crash by stack overflow still runs the handler */
@@ -211,7 +216,8 @@ void term_restore(void) {
     }
 }
 
-void term_size(int *rows, int *cols) {
+static void sb_spill_close_at_exit(void);
+static void term_size(int *rows, int *cols) {
     if (g_ui_nc && nc_size(rows, cols)) return;
     struct winsize ws;
     int r = 24, c = 80;
@@ -246,7 +252,6 @@ static int  g_conv_row = 1, g_conv_col = 1; /* where conversation output continu
 static long g_live_out = 0;                 /* output tokens of the generation in flight */
 static struct timeval g_live_t;             /* last live redraw (throttle) */
 static const char *g_busy = NULL;           /* activity label shown (animated) in the bar; NULL = idle */
-static int  g_busy_frame = 0;
 static struct timeval g_busy_t;             /* last spinner advance (throttle) */
 static int g_queue_n;                       /* messages queued while busy (see term_queue_*) */
 static int  g_view_top = -1;                /* scrolled back: the first row shown (see "scrolling back"); -1 = the live view */
@@ -259,7 +264,6 @@ static ansi_pt g_sel_a, g_sel_b;     /* where the gesture began and where it is 
 static int g_sel_row = 0;            /* the screen row of the press: a release that did not move is a click there (fold_click) */
 static bool g_view_stale = false;           /* ... and its window has to be painted again (the geometry changed) */
 static char *g_ov_text = NULL;              /* the overlay's text (term_overlay_show): a centred window over the conversation; NULL = none */
-static int g_ov_geo[4] = { -1, -1, -1, -1 };   /* the box last painted: top, left, height, width (-1: none) */
 /* the banner's modal (term_banner_show): the box's lines, drawn as they are, with the close button at (g_bn_xr, g_bn_xc) */
 static bool g_banner_on = false;
 static bool g_bn_key = false;   /* the banner now up goes away with the first key typed (set for the start-up box only) */
@@ -326,7 +330,11 @@ static void loc_text(sbuf *o, int maxw) {
     char tail[160] = "";
     if (git_branch(cwd, br, sizeof br) == 1) snprintf(tail, sizeof tail, "  · branch %s", br);
     size_t w = maxw > 1 ? (size_t)maxw : 1, pl = strlen(cwd), tl = strlen(tail);
-    if (tl > w) tail[w] = 0, tl = w;
+    if (tl > w) {
+        size_t cut = w;
+        while (cut > 0 && ((unsigned char)tail[cut] & 0xC0) == 0x80) cut--;
+        tail[cut] = 0; tl = cut;
+    }
     char shown[4200];
     if (pl + tl > w) {
         size_t keep = w > tl + 1 ? w - tl - 1 : 0;   /* one column for the … */
@@ -366,7 +374,8 @@ static void bar_build(sbuf *o, int cols) {
     long out_now = g_session.eval_tokens + g_live_out;
     /* the input the model read is the total: the part it had from the prompt cache is shown on its own (⟳), so ↑ is what was billed as input */
     long cached = g_session.cache_read > 0 ? g_session.cache_read : 0;
-    fmt_tokens(g_session.prompt_tokens - cached, tin, sizeof tin);
+    long input_now = g_session.prompt_tokens > cached ? g_session.prompt_tokens - cached : 0;
+    fmt_tokens(input_now, tin, sizeof tin);
     fmt_tokens(out_now, tout, sizeof tout);
     fmt_tokens(g_session.prompt_tokens + out_now, ttot, sizeof ttot);
     char ctx[32] = "";
@@ -962,7 +971,6 @@ void term_status_live(long out_tokens) {
 void term_busy(const char *label) {
     if (label != g_busy) trace_note('B', "%s", label ? label : "-");
     g_busy = label;
-    if (label) g_busy_frame = 0;
     gettimeofday(&g_busy_t, NULL);
     term_status_refresh();
 }
@@ -973,7 +981,6 @@ void term_busy_tick(void) {
     double dt = (double)(t.tv_sec - g_busy_t.tv_sec) + (double)(t.tv_usec - g_busy_t.tv_usec) / 1e6;
     if (dt < 0.1 && dt >= 0) return;
     g_busy_t = t;
-    g_busy_frame++;
     term_status_refresh();
 }
 
@@ -993,6 +1000,7 @@ void term_busy_tick(void) {
 
 void term_finish(void) {
     term_restore();
+    sb_spill_close_at_exit();
     g_ui_nc = false;   /* the program is ending: what is printed from here (the goodbye) goes to the terminal itself */
 }
 
@@ -1067,9 +1075,9 @@ static bool sb_hidden(int line) { return line >= 0 && line < g_sb_n && g_sb_meta
 int         term_sb_nlines(void) { return g_sb_n; }
 int         term_sb_epoch(void) { return g_sb_epoch; }
 bool        term_is_fullscreen(void) { return g_fs; }
-const char *term_sb_line(int i) { return g_sb[i].data ? g_sb[i].data : ""; }
+static void sb_spill_close_at_exit(void) { sb_spill_close(&g_spill); }
+const char *term_sb_line(int i) { return i >= 0 && i < g_sb_n && g_sb[i].data ? g_sb[i].data : ""; }
 bool        term_sb_hidden(int i) { return sb_hidden(i); }
-int         term_sb_col(void) { return g_sb_col; }
 static int   g_sb_line = 0;           /* cursor: line index ... */
 /* g_sb_col: visual column in that line (>= width means a wrapped row), declared with the field */
 /* g_sb_pause (not conversation output: don't record) is declared at the top: the layout code uses it */
@@ -1085,7 +1093,7 @@ static int sb_width(void) { return g_fs_cols > 0 ? g_fs_cols : term_width(); }
 static size_t vis_offset(const char *s, size_t len, int col) {
     int w = 0; size_t i = 0;
     while (i < len) {
-        if (s[i] == 27) { while (i < len && s[i] != 'm') i++; if (i < len) i++; continue; }
+        if ((unsigned char)s[i] == 27) { size_t sk = term_esc_skip(s + i, len - i); i += sk ? sk : 1; continue; }
         if (w >= col) break;
         i = u8_next(s, i, len); w++;
     }
@@ -1094,7 +1102,7 @@ static size_t vis_offset(const char *s, size_t len, int col) {
 static int vis_width_n(const char *s, size_t len) {
     int w = 0;
     for (size_t i = 0; i < len; ) {
-        if (s[i] == 27) { while (i < len && s[i] != 'm') i++; if (i < len) i++; continue; }
+        if ((unsigned char)s[i] == 27) { size_t sk = term_esc_skip(s + i, len - i); i += sk ? sk : 1; continue; }
         if (((unsigned char)s[i] & 0xC0) != 0x80) w++;
         i++;
     }
@@ -1181,7 +1189,8 @@ static void sb_feed(const char *p, size_t n);
 /* tests only (test_unit.c): the model fed directly, without a screen or the stdout hook */
 static void sb_clear_all(void) {
     for (int i = 0; i < g_sb_n; i++) sb_free(&g_sb[i]);
-    g_sb_n = 0; g_sb_line = 0; g_sb_col = 0; g_sb_epoch++;
+    g_sb_n = 0; g_sb_line = 0; g_sb_col = 0; g_sb_epoch++; g_fold_rec = 0;
+    g_sel_on = g_sel_down = g_sel_moved = false;
     g_sb_seqn = -1; g_sb_cr = false; g_sb_sgrn = 0; g_sb_decsc = 0;
     sb_spill_close(&g_spill);
 }
@@ -1211,7 +1220,10 @@ static void sb_cut_at_cursor(void) {
     else while (w < g_sb_col) { sb_putc(l, ' '); w++; }   /* cursor beyond the text: pad */
 }
 static void sb_drop_after(int line) {
+    if (line < 0) line = -1;
     while (g_sb_n > line + 1) sb_free(&g_sb[--g_sb_n]);
+    g_sb_epoch++;
+    g_sel_on = g_sel_down = g_sel_moved = false;
 }
 static void sb_cursor_up(int n) {
     int width = sb_width(); if (width < 1) width = 1;
@@ -1270,7 +1282,7 @@ static void sb_escape_done(void) {
         case 'D': g_sb_col -= a ? a : 1; if (g_sb_col < 0) g_sb_col = 0; break;
         case 'K': if (a == 2) { int width = sb_width(); if (width < 1) width = 1; g_sb_col = ((g_sb_col == 0 ? 0 : (g_sb_col - 1) / width)) * width; }
                   sb_cut_at_cursor(); break;
-        case 'J': if (a == 2) { for (int i = 0; i < g_sb_n; i++) sb_free(&g_sb[i]); g_sb_n = 0; g_sb_line = 0; g_sb_col = 0; g_sb_epoch++; sb_spill_reset(&g_spill); }
+        case 'J': if (a == 2) { for (int i = 0; i < g_sb_n; i++) sb_free(&g_sb[i]); g_sb_n = 0; g_sb_line = 0; g_sb_col = 0; g_sb_epoch++; g_fold_rec = 0; g_sel_on = g_sel_down = g_sel_moved = false; sb_spill_reset(&g_spill); }
                   else { sb_cut_at_cursor(); sb_drop_after(g_sb_line); }
                   break;
         default: break;                                       /* H, r, n … : absolute moves and queries, not tracked */
@@ -1476,7 +1488,7 @@ static void sb_hook_stdout(void) {
  * cache is cleared whenever something else may have drawn over the chrome (sb_pause(true): menus, overlays,
  * the viewer; a repaint; a resize; an erase). Over ssh, a keystroke then sends the row it changed. */
 #define CHROME_KEYS 96
-static struct { int row, col; char *text; size_t n; } g_chrome[CHROME_KEYS];
+static struct { int row; char *text; size_t n; } g_chrome[CHROME_KEYS];
 static int g_chrome_n = 0;
 static void chrome_invalidate(void) {
     for (int i = 0; i < g_chrome_n; i++) { free(g_chrome[i].text); g_chrome[i].text = NULL; }
@@ -1530,7 +1542,7 @@ static void chrome_send(sbuf *o) {
                 for (int i = 0; i < g_chrome_n; i++) if (g_chrome[i].row == grow) { hit = i; break; } \
                 if (hit >= 0 && g_chrome[hit].n == grp.len && !memcmp(g_chrome[hit].text, grp.data, grp.len)) sent = false; \
                 else if (hit < 0 && g_chrome_n >= CHROME_KEYS) { } \
-                else { int i = hit >= 0 ? hit : g_chrome_n++; free(g_chrome[i].text); g_chrome[i].row = grow; g_chrome[i].col = 0; g_chrome[i].text = xmalloc(grp.len); g_chrome[i].n = grp.len; memcpy(g_chrome[i].text, grp.data, grp.len); } \
+                else { int i = hit >= 0 ? hit : g_chrome_n++; free(g_chrome[i].text); g_chrome[i].row = grow; g_chrome[i].text = xmalloc(grp.len); g_chrome[i].n = grp.len; memcpy(g_chrome[i].text, grp.data, grp.len); } \
             } else if (grow >= 0) { /* an erase with no text: the row is blank now, whatever the cache held. Forget it, or the next \
                                        text that equals the old one is skipped and the row stays blank (the busy list's hint) */ \
                 for (int i = 0; i < g_chrome_n; i++) if (g_chrome[i].row == grow) g_chrome[i].n = 0; \
@@ -1650,7 +1662,7 @@ static void sel_row_paint(sbuf *o, const char *t, int len, int line, int off) {
     if (g_sel_on) {   /* during a drag too (g_sel_on is set once it has moved): the highlight follows the pointer */
         ansi_pt lo = g_sel_a, hi = g_sel_b;
         if (lo.line > hi.line || (lo.line == hi.line && lo.idx > hi.idx)) { ansi_pt q = lo; lo = hi; hi = q; }
-        if (line >= lo.line && line <= hi.line) {
+        if (line >= lo.line && line <= hi.line && line >= 0 && line < g_sb_n && hi.line >= 0 && hi.line < g_sb_n) {
             int from = line == lo.line ? lo.idx : 0;
             int to = line == hi.line ? sel_after(hi.line, hi.idx) : (int)strlen(term_sb_line(line));   /* the character under the end is in it */
             a = from - off; b = to - off;
@@ -1682,7 +1694,7 @@ static void repaint_conv_soon(void) {
     if (g_view_top >= 0) view_paint();
     else if (g_sb_active && !g_ov_text) {   /* the live screen: painted as the rest of the conversation is */
         sbuf o; sb_init(&o);
-        sb_printf(&o, "[1;%dr", fs_region());
+        sb_printf(&o, "\x1b[1;%dr", fs_region());
         conv_repaint(&o);
         if (g_field_focus) field_cursor(&o);   /* the editor keeps its cursor: back in the field, not at the transcript */
         bool was = g_sb_pause; sb_pause(true);
@@ -1741,14 +1753,17 @@ static bool close_hit(int row, int col) {
     }
     return false;
 }
+static void term_sanitize_keep_sgr(sbuf *out, const char *s, size_t len);
 static void overlay_box(sbuf *o) {
-    g_ov_geo[0] = -1; g_mx[MX_OVERLAY][0] = -1;
+    g_mx[MX_OVERLAY][0] = -1;
     if (!g_ov_text) return;
     if (g_banner_on) { banner_box(o, NULL); return; }
     int region = fs_region(), cols = g_fs_cols > 0 ? g_fs_cols : term_width();
     if (region < 4 || cols < 16) return;
-    const char *base = g_ov_text;
-    size_t len = strlen(base); while (len && base[len - 1] == '\n') len--;
+    sbuf san; sb_init(&san);
+    term_sanitize_keep_sgr(&san, g_ov_text, strlen(g_ov_text));
+    const char *base = san.data ? san.data : "";
+    size_t len = san.len; while (len && base[len - 1] == '\n') len--;
     const char *end = base + len;
     int maxw = cols - 8; if (maxw < 10) maxw = 10;
     int W = 0;   /* the widest line, up to the box's width */
@@ -1778,7 +1793,6 @@ static void overlay_box(sbuf *o) {
     int maxh = region - 2, show = R > maxh ? maxh - 1 : R;   /* the last row says the rest is cut */
     int bh = show + 2 + (R > maxh ? 1 : 0), bw = W + 4;
     int top = (region - bh) / 2 + 1, left = (cols - bw) / 2 + 1; if (left < 1) left = 1;
-    g_ov_geo[0] = top; g_ov_geo[1] = left; g_ov_geo[2] = bh; g_ov_geo[3] = bw;
     sb_printf(o, "\x1b[%d;%dH" C_DIM "┌", top, left);
     for (int i = 0; i < bw - 2; i++) sb_puts(o, "─");
     sb_puts(o, "┐" C_RESET);
@@ -1804,7 +1818,7 @@ static void overlay_box(sbuf *o) {
     sb_printf(o, "\x1b[%d;%dH" C_DIM "└", top + bh - 1, left);
     for (int i = 0; i < bw - 2; i++) sb_puts(o, "─");
     sb_puts(o, "┘" C_RESET);
-    sb_free(&st); free(rows);
+    sb_free(&st); free(rows); sb_free(&san);
 }
 
 /* which of the model's rows is the region's first on the live screen; *cur and *ccol: the cursor's row, and its column in it */
@@ -1944,7 +1958,7 @@ void term_banner_draw(const char **lines, int n, int bw) {
     sb_pause(was);
     sb_free(&o);
 }
-void term_banner_hide(void) {
+static void term_banner_hide(void) {
     if (g_ui_nc) { nc_banner_set(NULL, 0, 0, false); return; }
     if (g_banner_on) term_overlay_close();
 }
@@ -1965,10 +1979,10 @@ bool term_overlay_show(const char *text) {
     term_status_refresh();
     return true;
 }
-void term_overlay_close(void) {
+static void term_overlay_close(void) {
     if (g_ui_nc) { nc_overlay_set(NULL); return; }
     if (!g_ov_text) return;
-    free(g_ov_text); g_ov_text = NULL; g_banner_on = false; g_ov_geo[0] = -1; g_mx[MX_OVERLAY][0] = -1;
+    free(g_ov_text); g_ov_text = NULL; g_banner_on = false; g_mx[MX_OVERLAY][0] = -1;
     bool was = g_sb_pause; sb_pause(true);
     if (!layout_sync()) { sbuf o; sb_init(&o); conv_repaint(&o); fwrite(o.data, 1, o.len, stdout); fflush(stdout); sb_free(&o); }
     sb_pause(was);
@@ -2193,14 +2207,17 @@ static int read_key(void);   /* defined with the decoder; the modal's loop calls
 static void modal_line(sbuf *o, const char *s, int width, bool sel) {
     sbuf row; sb_init(&row);
     if (sel) sb_puts(&row, "\x1b[7m");
-    int w = s ? vis_width(s) : 0;
-    if (!s) s = "";
+    sbuf clean; sb_init(&clean);
+    if (s) term_sanitize_keep_sgr(&clean, s, strlen(s));
+    const char *cs = clean.data ? clean.data : "";
+    int w = vis_width(cs);
     if (w > width) {
-        size_t cut = vis_offset(s, strlen(s), width > 1 ? width - 1 : 0);
-        sb_append(&row, s, cut);
+        size_t cut = vis_offset(cs, clean.len, width > 1 ? width - 1 : 0);
+        sb_append(&row, cs, cut);
         if (width > 1) sb_puts(&row, "…");
         w = width;
-    } else sb_puts(&row, s);
+    } else sb_puts(&row, cs);
+    sb_free(&clean);
     for (; w < width; w++) sb_putc(&row, ' ');
     if (sel) sb_puts(&row, C_RESET);
     sb_puts(o, row.data ? row.data : "");
@@ -2505,9 +2522,13 @@ static void ta_type(unsigned char c) {
     if (g_ta_x10) {   /* button, column, row — each offset by 32 */
         static unsigned char rep[3];
         rep[3 - g_ta_x10] = c;
-        if (--g_ta_x10 == 0) ta_act(mouse_key(rep[0] - 32, rep[2] - 32, rep[1] - 32));
+        if (--g_ta_x10 == 0) {
+            if (rep[0] >= 32 && rep[1] >= 32 && rep[2] >= 32)
+                ta_act(mouse_key(rep[0] - 32, rep[2] - 32, rep[1] - 32));
+        }
         return;
     }
+    bool was_paste = g_ta_paste;
     memmove(g_ta_tail, g_ta_tail + 1, sizeof g_ta_tail - 1); g_ta_tail[sizeof g_ta_tail - 1] = c;
     if (!memcmp(g_ta_tail, "\x1b[200~", 6)) g_ta_paste = true;
     else if (!memcmp(g_ta_tail, "\x1b[201~", 6)) g_ta_paste = false;
@@ -2547,7 +2568,7 @@ static void ta_type(unsigned char c) {
     ta_put(c);
     /* show it in the field — unless it is a byte of a key sequence still arriving (a wheel
      * report is a dozen of them), which is not text and changes nothing there */
-    if (g_fs && g_cfg.interactive && (c >= 32 || c == 127 || c == 8 || c == 21 || c == 23 || c == '\n') && (g_ta_paste || !ta_csi())) term_status_refresh();
+    if (g_fs && g_cfg.interactive && ((was_paste && !g_ta_paste) || (!g_ta_paste && !ta_csi() && (c >= 32 || c == 127 || c == 8 || c == 21 || c == 23 || c == '\n')))) term_status_refresh();
 }
 
 /* Give queued messages back to the user (after an interrupt): they reappear in the
@@ -2755,24 +2776,52 @@ static int sel_after(int line, int idx) {
     return idx >= n ? n : idx + vis_to_raw(t + idx, 1);
 }
 
-static void sel_copy(void) {
-    if (!g_sel_on) return;
-    char *t = sel_text(g_sel_a, g_sel_b);
-    if (!t || !*t) { free(t); return; }
-    size_t n = strlen(t);
-    char *enc = base64_encode(t, n);
+void term_copy_clipboard(const char *text, size_t len) {
+    if (!text || !len) return;
+    char *enc = base64_encode(text, len);
     if (enc) {
         sbuf osc; sb_init(&osc);
         sb_printf(&osc, "\x1b]52;c;%s\x07", enc);   /* the terminal's clipboard (OSC 52) */
-        fflush(stdout);
+        if (!g_ui_nc) fflush(stdout);
         fd1_write(osc.data, osc.len);   /* to fd 1 itself: the stdout hook would record it as conversation */
         sb_free(&osc);
         free(enc);
     }
-    if (access("/usr/bin/pbcopy", X_OK) == 0) {   /* and the macOS clipboard, for terminals that ignore OSC 52 */
-        FILE *f = popen("/usr/bin/pbcopy", "w");
-        if (f) { fwrite(t, 1, n, f); pclose(f); }
+    struct stat st;
+    if (stat("/usr/bin/pbcopy", &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0111)) {
+        int pf[2];
+        if (pipe(pf) == 0) {
+            (void)fcntl(pf[0], F_SETFD, FD_CLOEXEC);
+            (void)fcntl(pf[1], F_SETFD, FD_CLOEXEC);
+            pid_t pid = fork();
+            if (pid == 0) {
+                term_fatal_default();
+                signal(SIGPIPE, SIG_DFL);
+                dup2(pf[0], STDIN_FILENO);
+                close(pf[0]);
+                close(pf[1]);
+                char *const argv[] = { "/usr/bin/pbcopy", NULL };
+                execv("/usr/bin/pbcopy", argv);
+                _exit(127);
+            }
+            close(pf[0]);
+            if (pid > 0) {
+                (void)fd_write_all(pf[1], text, len);
+                close(pf[1]);
+                int wst = 0;
+                while (waitpid(pid, &wst, 0) < 0 && errno == EINTR) {}
+            } else {
+                close(pf[1]);
+            }
+        }
     }
+}
+
+static void sel_copy(void) {
+    if (!g_sel_on) return;
+    char *t = sel_text(g_sel_a, g_sel_b);
+    if (!t || !*t) { free(t); return; }
+    term_copy_clipboard(t, strlen(t));
     free(t);
 }
 
@@ -2978,11 +3027,24 @@ static int read_key_prompt(bool idle) {
 
 static int read_key_wait(int ms) {
     if (g_ta_pos >= g_ta_len) {   /* type-ahead counts as typed */
-        fd_set rf; FD_ZERO(&rf); FD_SET(STDIN_FILENO, &rf);
-        struct timeval tv = { ms / 1000, (ms % 1000) * 1000 };
-        int r = select(STDIN_FILENO + 1, &rf, NULL, NULL, &tv);
-        if (r == 0) return K_IDLE;
-        if (r < 0) { if (errno != EINTR) return -1; g_winch = 0; return -2; }
+        sigset_t winch, old;
+        sigemptyset(&winch); sigaddset(&winch, SIGWINCH);
+        sigprocmask(SIG_BLOCK, &winch, &old);
+        int res = 1;
+        if (g_winch) { g_winch = 0; res = -2; }
+        else {
+            fd_set rf; FD_ZERO(&rf); FD_SET(STDIN_FILENO, &rf);
+            struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
+            int r = pselect(STDIN_FILENO + 1, &rf, NULL, NULL, &ts, &old);
+            if (r == 0) res = K_IDLE;
+            else if (r < 0) {
+                if (errno == EINTR && g_winch) { g_winch = 0; res = -2; }
+                else if (errno == EINTR) res = K_IDLE;
+                else res = -1;
+            }
+        }
+        sigprocmask(SIG_SETMASK, &old, NULL);
+        if (res != 1) return res;
     }
     return read_key();
 }
@@ -3015,13 +3077,6 @@ static void scroll_view_impl(int delta) {
     }
     ta_restore(stash);
     if (typed >= 0) ta_put((unsigned char)typed);
-}
-
-int term_getkey(void) {
-    term_raw(true);
-    int k;
-    do { k = read_key(); } while (k == -2);
-    return k;
 }
 
 /* ---------- history ---------- */
@@ -3120,7 +3175,7 @@ void hist_save(void) {
     }
     /* O_APPEND: every write lands at the end of the file as it is *now*, so it goes after
      * whatever another session wrote in the meantime instead of on top of it. */
-    int fd = open(hist_path(), O_WRONLY | O_CREAT | O_APPEND, 0600);
+    int fd = open(hist_path(), O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) { sb_free(&b); return; }
     for (size_t off = 0; off < b.len; ) {
         ssize_t k = write(fd, b.data + off, b.len - off);
@@ -3133,25 +3188,139 @@ void hist_save(void) {
     hist_compact();
 }
 
-/* ---------- UTF-8 helpers ---------- */
-static int u8_len(unsigned char c) {
+/* ---------- UTF-8, escape-skip, and sanitization helpers ---------- */
+size_t u8_char_len(unsigned char c) {
     if (c < 0x80) return 1;
     if ((c >> 5) == 6) return 2;
     if ((c >> 4) == 14) return 3;
     if ((c >> 3) == 30) return 4;
     return 1;
 }
-static size_t u8_prev(const char *s, size_t pos) {
+size_t u8_prev_pos(const char *s, size_t pos) {
     if (pos == 0) return 0;
     pos--;
     while (pos > 0 && ((unsigned char)s[pos] & 0xC0) == 0x80) pos--;
     return pos;
 }
-static size_t u8_next(const char *s, size_t pos, size_t len) {
+size_t u8_next_pos(const char *s, size_t pos, size_t len) {
     if (pos >= len) return len;
-    size_t n = pos + (size_t)u8_len((unsigned char)s[pos]);
+    size_t n = pos + u8_char_len((unsigned char)s[pos]);
     return n > len ? len : n;
 }
+int u8_encode(unsigned cp, char *b) {
+    if (cp < 0x80) { b[0] = (char)cp; return 1; }
+    if (cp < 0x800) { b[0] = (char)(0xC0 | (cp >> 6)); b[1] = (char)(0x80 | (cp & 0x3F)); return 2; }
+    if (cp < 0x10000) { b[0] = (char)(0xE0 | (cp >> 12)); b[1] = (char)(0x80 | ((cp >> 6) & 0x3F)); b[2] = (char)(0x80 | (cp & 0x3F)); return 3; }
+    b[0] = (char)(0xF0 | (cp >> 18)); b[1] = (char)(0x80 | ((cp >> 12) & 0x3F)); b[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); b[3] = (char)(0x80 | (cp & 0x3F));
+    return 4;
+}
+static size_t esc_skip_string(const char *s, size_t i, size_t n) {
+    while (i < n) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == 0x07) return i + 1;
+        if (c == 0x9c && (i == 0 || (unsigned char)s[i - 1] < 0xc2 || (unsigned char)s[i - 1] > 0xf4)) return i + 1;
+        if (c == 0x1b && i + 1 < n && s[i + 1] == '\\') return i + 2;
+        if (c == 0xc2 && i + 1 < n && (unsigned char)s[i + 1] == 0x9c) return i + 2;
+        i++;
+    }
+    return n;
+}
+size_t term_esc_skip(const char *s, size_t n) {
+    if (n == 0) return 0;
+    unsigned char c0 = (unsigned char)s[0];
+    if (c0 == 0x1b) {
+        if (n < 2) return 1;
+        unsigned char c1 = (unsigned char)s[1];
+        if (c1 == '[') {
+            size_t i = 2;
+            while (i < n && ((unsigned char)s[i] < 0x40 || (unsigned char)s[i] > 0x7e)) i++;
+            return i < n ? i + 1 : n;
+        }
+        if (c1 == ']' || c1 == 'P' || c1 == '_' || c1 == '^' || c1 == 'X')
+            return esc_skip_string(s, 2, n);
+        return 2;
+    }
+    if (c0 == 0x9b) {
+        size_t i = 1;
+        while (i < n && ((unsigned char)s[i] < 0x40 || (unsigned char)s[i] > 0x7e)) i++;
+        return i < n ? i + 1 : n;
+    }
+    if (c0 == 0x9d || c0 == 0x90 || c0 == 0x9e || c0 == 0x9f || c0 == 0x98)
+        return esc_skip_string(s, 1, n);
+    if (c0 == 0xc2 && n >= 2) {
+        unsigned char c1 = (unsigned char)s[1];
+        if (c1 == 0x9b) {
+            size_t i = 2;
+            while (i < n && ((unsigned char)s[i] < 0x40 || (unsigned char)s[i] > 0x7e)) i++;
+            return i < n ? i + 1 : n;
+        }
+        if (c1 == 0x9d || c1 == 0x90 || c1 == 0x9e || c1 == 0x9f || c1 == 0x98)
+            return esc_skip_string(s, 2, n);
+        if (c1 >= 0x80 && c1 <= 0x9f) return 2;
+    }
+    return 0;
+}
+static bool is_sgr_seq(const char *s, size_t n) {
+    return n >= 3 && (unsigned char)s[0] == 0x1b && s[1] == '[' && s[n - 1] == 'm';
+}
+static void sanitize_impl(sbuf *out, const char *s, size_t len, bool keep_nl, bool keep_tab, bool keep_sgr) {
+    if (!s || !len) { sb_append(out, "", 0); return; }
+    for (size_t i = 0; i < len; ) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == 0x1b) {
+            size_t sk = term_esc_skip(s + i, len - i);
+            if (!sk) sk = 1;
+            if (keep_sgr && is_sgr_seq(s + i, sk)) sb_append(out, s + i, sk);
+            i += sk; continue;
+        }
+        if (c == '\n') { if (keep_nl) sb_putc(out, '\n'); i++; continue; }
+        if (c == '\t') { if (keep_tab) sb_putc(out, '\t'); i++; continue; }
+        if (c < 0x20 || c == 0x7f) { i++; continue; }
+        if (c < 0x80) { sb_putc(out, (char)c); i++; continue; }
+        if (c >= 0x80 && c <= 0x9f) {
+            size_t sk = term_esc_skip(s + i, len - i);
+            i += sk ? sk : 1; continue;
+        }
+        if (c == 0xc2 && i + 1 < len && (unsigned char)s[i + 1] >= 0x80 && (unsigned char)s[i + 1] <= 0x9f) {
+            size_t sk = term_esc_skip(s + i, len - i);
+            i += sk ? sk : 2; continue;
+        }
+        size_t cl = u8_char_len(c);
+        if (cl > 1 && i + cl <= len) {
+            bool ok = true;
+            for (size_t j = 1; j < cl; j++) if (((unsigned char)s[i + j] & 0xC0) != 0x80) { ok = false; break; }
+            if (ok) { sb_append(out, s + i, cl); i += cl; continue; }
+        }
+        i++;
+    }
+    sb_append(out, "", 0);
+}
+void term_sanitize_str(sbuf *out, const char *s, size_t len, bool keep_nl, bool keep_tab) {
+    sanitize_impl(out, s, len, keep_nl, keep_tab, false);
+}
+static void term_sanitize_keep_sgr(sbuf *out, const char *s, size_t len) {
+    sanitize_impl(out, s, len, true, true, true);
+}
+int term_sug_clamp(int n, int sel, int top, int show) {
+    if (sel >= 0 && sel < top) top = sel;
+    if (sel >= top + show) top = sel - show + 1;
+    if (top > n - show) top = n - show;
+    if (top < 0) top = 0;
+    return top;
+}
+int term_confirm_opts(const char *always_label, const char *project_label, const char *labels[4], const char *keys[4], int *no_i) {
+    labels[0] = "Yes";
+    labels[1] = always_label ? always_label : "Yes, and don't ask again this session";
+    labels[2] = project_label ? project_label : "No, and tell the model what to do instead";
+    labels[3] = "No, and tell the model what to do instead";
+    keys[0] = "y"; keys[1] = "a"; keys[2] = project_label ? "p" : "n"; keys[3] = "n";
+    int nopt = project_label ? 4 : 3;
+    if (no_i) *no_i = nopt - 1;
+    return nopt;
+}
+static int u8_len(unsigned char c) { return (int)u8_char_len(c); }
+static size_t u8_prev(const char *s, size_t pos) { return u8_prev_pos(s, pos); }
+static size_t u8_next(const char *s, size_t pos, size_t len) { return u8_next_pos(s, pos, len); }
 /* The byte offset in [ts, te] that is `col` characters into that line (a column kept in
  * characters, so a move between lines never lands inside a UTF-8 sequence). */
 static size_t u8_col_to(const char *s, size_t ts, size_t te, size_t col) {
@@ -3160,13 +3329,7 @@ static size_t u8_col_to(const char *s, size_t ts, size_t te, size_t col) {
     return p;
 }
 static int vis_width(const char *s) {   /* width of prompt ignoring escapes */
-    int w = 0;
-    for (const char *p = s; *p; ) {
-        if (*p == 27) { while (*p && *p != 'm') p++; if (*p) p++; continue; }
-        if (((unsigned char)*p & 0xC0) != 0x80) w++;
-        p++;
-    }
-    return w;
+    return vis_width_n(s, strlen(s));
 }
 
 /* ---------- editor ----------
@@ -3336,10 +3499,7 @@ static void put_clipped(sbuf *o, const char *s, int w, bool keep_tail) {
 static void sug_draw(sbuf *o, int row) {
     if (g_sug_rows < 2) return;
     int show = g_sug_rows - 1, cols = g_fs_cols;
-    if (g_sug_sel >= 0 && g_sug_sel < g_sug_top) g_sug_top = g_sug_sel;
-    if (g_sug_sel >= g_sug_top + show) g_sug_top = g_sug_sel - show + 1;
-    if (g_sug_top > g_sug_n - show) g_sug_top = g_sug_n - show;
-    if (g_sug_top < 0) g_sug_top = 0;
+    g_sug_top = term_sug_clamp(g_sug_n, g_sug_sel, g_sug_top, show);
     int namew = 0; bool descs = false;
     for (int i = g_sug_top; i < g_sug_n && i < g_sug_top + show; i++) {
         int w = vis_width(g_sug[i].text);
@@ -3420,7 +3580,9 @@ static void sug_fill(const char *buf, size_t cur) {
     if (!term_suggest) return;
     term_sug *items = NULL; size_t from = 0;
     int n = term_suggest(buf, cur, &from, &items);
-    if (n > 0 && items && from <= cur) { g_sug = items; g_sug_n = n; g_sug_from = from; }
+    if (n > 0 && items && from <= cur) { g_sug = items; g_sug_n = n; g_sug_from = from; return; }
+    for (int i = 0; items && i < n; i++) { free(items[i].text); free(items[i].desc); }
+    free(items);
 }
 static void sug_update(editor *e) {
     if (e->in_field && !e->sug_off) sug_fill(e->buf.data, e->cur); else sug_clear();
@@ -3880,16 +4042,27 @@ static char *readline_impl(const char *prompt, bool in_field) {
                 }
                 break; }
             case K_PASTE_START: {
-                /* read raw until ESC[201~ */
+                /* read raw until ESC[201~, capped at 4 MiB so an unterminated paste cannot OOM */
+                #define PASTE_READ_MAX (4u << 20)
                 sbuf p; sb_init(&p);
+                unsigned char tail[6] = {0}; size_t total = 0;
                 for (;;) {
                     int c = read_byte_timeout(2000);
                     if (c < 0) break;
-                    sb_putc(&p, (char)c);
-                    if (p.len >= 6 && !memcmp(p.data + p.len - 6, "\x1b[201~", 6)) { p.len -= 6; break; }
+                    memmove(tail, tail + 1, 5); tail[5] = (unsigned char)c;
+                    total++;
+                    if (p.len < PASTE_READ_MAX) sb_putc(&p, (char)c);
+                    if (total >= 6 && !memcmp(tail, "\x1b[201~", 6)) {
+                        if (p.len >= 6 && total <= PASTE_READ_MAX) p.len -= 6;
+                        else if (total > PASTE_READ_MAX && total - PASTE_READ_MAX < 6) {
+                            size_t trim = 6 - (total - PASTE_READ_MAX);
+                            p.len = p.len > trim ? p.len - trim : 0;
+                        }
+                        break;
+                    }
                 }
                 /* CRLF and CR become LF; other control characters and DEL are dropped, tab stays (paste_clean) */
-                size_t ql = 0; char *q = paste_clean(p.data, p.len, &ql);
+                size_t ql = 0; char *q = paste_clean(p.data ? p.data : "", p.len, &ql);
                 if (ql) paste_insert(&e, q, ql);
                 free(q); sb_free(&p);
                 break; }
@@ -3952,7 +4125,7 @@ bool term_is_ready(void) { return g_ready; }
 
 /* The notcurses screen: a line the user sent goes into the conversation on the user's ground, as the ANSI
  * editor's submitted line does (readline_impl). An empty line leaves nothing, as it does there. */
-void nc_echo_line(const char *prompt, const char *s) {
+static void nc_echo_line(const char *prompt, const char *s) {
     if (!s || !*s) return;
     char *b = term_user_band(prompt, s);
     fputs(b, stdout); fflush(stdout);
@@ -3986,14 +4159,17 @@ char *term_user_band(const char *lead, const char *text) {
     bool first = true;
     for (;;) {
         const char *nl = strchr(p, '\n');
-        char *line = xstrndup(p, nl ? (size_t)(nl - p) : strlen(p));
+        size_t raw_len = nl ? (size_t)(nl - p) : strlen(p);
+        sbuf clean; sb_init(&clean);
+        term_sanitize_str(&clean, p, raw_len, false, true);
+        const char *line = clean.data ? clean.data : "";
         int used = nc_text_width(line);
         sb_puts(&o, bg);
         if (first && lead) { band_put(&o, lead, bg); used += nc_text_width(lead); }
-        band_put(&o, line, bg);
+        sb_puts(&o, line);
         for (int pad = width - used; pad > 0; pad--) sb_putc(&o, ' ');
         sb_puts(&o, C_RESET "\n");
-        free(line);
+        sb_free(&clean);
         if (!nl) break;
         p = nl + 1; first = false;
     }
@@ -4020,7 +4196,7 @@ char *term_readline(const char *prompt) {
     if (s) term_title_set(2);   /* 🟠 working (the next prompt says ready again) */
     return s;
 }
-char *term_ask_line(const char *prompt) {
+static char *term_ask_line(const char *prompt) {
     int before = g_title_state;
     if (before) term_title_set(3);   /* 🟡 a question waits for the user */
     char *r;
@@ -4045,12 +4221,12 @@ static int confirm_impl(const char *question, const char *always_label, const ch
     if (reason) *reason = NULL;
     term_raw(true);
     ta_stash stash = ta_take();
-    const char *labels[4] = { "Yes", always_label ? always_label : "Yes, and don't ask again this session",
-                              project_label ? project_label : "No, and tell the model what to do instead",
-                              "No, and tell the model what to do instead" };
-    const char *keys[4] = { "y", "a", project_label ? "p" : "n", "n" };
-    int nopt = project_label ? 4 : 3, no_i = nopt - 1;
+    const char *labels[4], *keys[4]; int no_i = 0;
+    int nopt = term_confirm_opts(always_label, project_label, labels, keys, &no_i);
     int sel = 0, drawn = 0, choice = -1;
+    sbuf qclean; sb_init(&qclean);
+    term_sanitize_str(&qclean, question ? question : "", question ? strlen(question) : 0, false, false);
+    const char *qtext = qclean.data ? qclean.data : "";
     /* on the full-screen ANSI screen the question is held in rows under the input field (the band); anywhere else it is
      * printed where the output stands and drawn again over itself */
     bool band = band_room() >= nopt + 2;   /* the question, the options and the keys */
@@ -4065,15 +4241,18 @@ static int confirm_impl(const char *question, const char *always_label, const ch
             sb_puts(&o, "\r\x1b[J");
         }
         int lines = 0;
-        sb_printf(&o, "  " C_YELLOW C_BOLD "%s" C_RESET "\n", question); lines++;
+        sb_printf(&o, "  " C_YELLOW C_BOLD "%s" C_RESET "\n", qtext); lines++;
         for (int i = 0; i < nopt; i++) {
-            char line[256];
-            snprintf(line, sizeof line, "%d. %s", i + 1, labels[i]);
+            sbuf lclean, line; sb_init(&lclean); sb_init(&line);
+            term_sanitize_str(&lclean, labels[i], strlen(labels[i]), false, false);
+            sb_printf(&line, "%d. %s", i + 1, lclean.data ? lclean.data : "");
             int room = width - 4 - 5 - 1;   /* "  ❯ " prefix, "  (x)" suffix, never touch the last column */
             if (room < 8) room = 8;
-            if ((int)strlen(line) > room) { line[room - 1] = 0; strcat(line, "…"); }
-            if (i == sel) sb_printf(&o, "  " C_ORANGE "❯ " C_BOLD "%s" C_RESET C_DIM "  (%s)" C_RESET "\n", line, keys[i]);
-            else          sb_printf(&o, "    %s" C_DIM "  (%s)" C_RESET "\n", line, keys[i]);
+            if (i == sel) sb_puts(&o, "  " C_ORANGE "❯ " C_BOLD);
+            else          sb_puts(&o, "    ");
+            put_clipped(&o, line.data ? line.data : "", room, false);
+            sb_printf(&o, C_RESET C_DIM "  (%s)" C_RESET "\n", keys[i]);
+            sb_free(&line); sb_free(&lclean);
             lines++;
         }
         sb_puts(&o, "  " C_GRAY);
@@ -4119,9 +4298,10 @@ static int confirm_impl(const char *question, const char *always_label, const ch
         printf("\r\x1b[J");
     }
     sb_pause(false);
-    if (!term_confirm_quiet) printf("  " C_YELLOW "%s" C_RESET "  %s\n", question,
+    if (!term_confirm_quiet) printf("  " C_YELLOW "%s" C_RESET "  %s\n", qtext,
            choice == 0 ? C_GREEN "yes" C_RESET : choice == 1 ? C_GREEN "yes, always this session" C_RESET
            : (nopt == 4 && choice == 2) ? C_GREEN "yes, always in this project" C_RESET : C_RED "no" C_RESET);
+    sb_free(&qclean);
     term_status_refresh();
     fflush(stdout);
     int rc = choice == 0 ? 1 : choice == 1 ? 2 : (nopt == 4 && choice == 2) ? 3 : 0;
@@ -4208,8 +4388,33 @@ static void md_flush_star(md_state *m) {
 
 void md_feed(md_state *m, const char *s, size_t n) {
     for (size_t i = 0; i < n; i++) {
-        char c = s[i];
-        if (((unsigned char)c < 32 && c != '\n' && c != '\t') || (unsigned char)c == 127) continue;   /* no escapes from model text */
+        unsigned char uc = (unsigned char)s[i];
+        char c = (char)uc;
+        if (m->u8_rem > 0) {
+            if ((uc & 0xC0) == 0x80) {
+                m->u8_rem--;
+                if (m->c1_lead) {
+                    m->c1_lead = false;
+                    if (uc <= 0x9f) continue;   /* drop UTF-8 C1 controls U+0080..U+009F */
+                    if (m->in_fence && m->in_info) { md_prose(m, (char)0xc2); sb_putc(&m->info, (char)0xc2); }
+                    else if (m->in_fence) sb_putc(&m->line, (char)0xc2);
+                    else md_prose(m, (char)0xc2);
+                }
+            } else {
+                m->u8_rem = 0; m->c1_lead = false;   /* truncated sequence: handle uc fresh */
+                goto fresh_byte;
+            }
+        } else {
+        fresh_byte:
+            if (uc == 0xc2) {
+                md_flush_star(m);
+                if (m->pending_ticks) { md_flush_ticks(m); m->at_line_start = false; }
+                m->c1_lead = true; m->u8_rem = 1; continue;
+            }
+            if (uc >= 0x80 && uc <= 0x9f) continue;   /* drop raw C1 controls */
+            if (uc >= 0xc0 && uc <= 0xf7) m->u8_rem = (int)u8_char_len(uc) - 1;
+        }
+        if ((uc < 32 && c != '\n' && c != '\t') || uc == 127) continue;   /* no escapes from model text */
         if (c == '`') { md_flush_star(m); m->pending_ticks++; continue; }
         if (m->pending_ticks) { md_flush_ticks(m); m->at_line_start = false; }
         if (m->in_fence && m->in_info) {   /* the info string: printed as it comes, and kept for the language */
@@ -4256,6 +4461,7 @@ void md_finish(md_state *m) {
     if (m->in_fence && m->line.len) md_code_line(m);   /* a last line that never ended */
     fputs(C_RESET, stdout);
     m->in_fence = m->in_code = m->in_bold = m->in_info = false;
+    m->u8_rem = 0; m->c1_lead = false;
     sb_free(&m->line); sb_free(&m->info); sb_free(&m->word);   /* (the word was flushed above) */
     fflush(stdout);
 }
@@ -4430,11 +4636,15 @@ static int select_impl(const char *title, const char **items, const char **descs
         int lines = 0;
         int mw = (g_fs_cols > 0 ? g_fs_cols : w) - 3;   /* a menu's lines fit the width it is drawn in */
         /* one row, whatever the width: a title that wraps is still counted as one */
-        int tw = vis_width(title);
-        if (modal) { sbuf t; sb_init(&t); cells_cut(&t, title, mw); sb_printf(&o, C_BOLD "%s" C_RESET "\n", t.data ? t.data : ""); sb_free(&t); }
-        else if (tw > w - 1) sb_printf(&o, C_BOLD "%.*s…" C_RESET "\n", (int)vis_offset(title, strlen(title), w > 2 ? w - 2 : 0), title);
-        else if (tw + 2 + vis_width(HINT) > w - 1) sb_printf(&o, C_BOLD "%s" C_RESET "\n", title);
-        else sb_printf(&o, C_BOLD "%s" C_RESET "  " C_DIM "%s" C_RESET "\n", title, HINT);
+        sbuf tclean; sb_init(&tclean);
+        term_sanitize_str(&tclean, title ? title : "", title ? strlen(title) : 0, false, false);
+        const char *ctitle = tclean.data ? tclean.data : "";
+        int tw = vis_width(ctitle);
+        if (modal) { sbuf t; sb_init(&t); cells_cut(&t, ctitle, mw); sb_printf(&o, C_BOLD "%s" C_RESET "\n", t.data ? t.data : ""); sb_free(&t); }
+        else if (tw > w - 1) sb_printf(&o, C_BOLD "%.*s…" C_RESET "\n", (int)vis_offset(ctitle, tclean.len, w > 2 ? w - 2 : 0), ctitle);
+        else if (tw + 2 + vis_width(HINT) > w - 1) sb_printf(&o, C_BOLD "%s" C_RESET "\n", ctitle);
+        else sb_printf(&o, C_BOLD "%s" C_RESET "  " C_DIM "%s" C_RESET "\n", ctitle, HINT);
+        sb_free(&tclean);
         lines++;
         sb_printf(&o, "  " C_DIM "filter:" C_RESET " %s" C_DIM "▏" C_RESET "\n", filter); lines++;
         int rows = 0, shown = 0;   /* the list's rows drawn, and the items they are of */
@@ -4447,11 +4657,14 @@ static int select_impl(const char *title, const char **items, const char **descs
             int nr = menu_item_rows(items[idx], descs ? descs[idx] : NULL, room, namew, block, rw, kind, MENU_LINES_MAX);
             int nk = nr < MENU_LINES_MAX ? nr : MENU_LINES_MAX;
             for (int r = 0; r < nk && rows < max_show; r++) {
+                sbuf rclean; sb_init(&rclean);
+                term_sanitize_str(&rclean, rw[r].data ? rw[r].data : "", rw[r].len, false, true);
                 if (kind[r] == 0) {   /* a title: the selection marker on its first row, the title in bold while selected */
                     sb_puts(&o, is_sel && r == 0 ? C_ORANGE "❯" C_RESET " " : "  ");
                     if (mark >= 0) sb_puts(&o, r == 0 && idx == mark ? "* " : "  ");
-                    sb_printf(&o, "%s%s" C_RESET "\n", is_sel ? C_BOLD : "", rw[r].data);
-                } else sb_printf(&o, "%*s" C_DIM "%s" C_RESET "\n", lead + kind[r], "", rw[r].data);
+                    sb_printf(&o, "%s%s" C_RESET "\n", is_sel ? C_BOLD : "", rclean.data ? rclean.data : "");
+                } else sb_printf(&o, "%*s" C_DIM "%s" C_RESET "\n", lead + kind[r], "", rclean.data ? rclean.data : "");
+                sb_free(&rclean);
                 rows++; lines++;
             }
             for (int r = 0; r < nk; r++) sb_free(&rw[r]);

@@ -459,7 +459,18 @@ void term_fatal_default(void);   /* a forked child: its fatal signals are the de
 void term_finish(void);       /* the program is ending: restores the terminal, and output after it is not the screen's */
 void term_raw(bool on);
 int  term_width(void);
-void term_size(int *rows, int *cols);
+/* Shared UTF-8 / escape / UI helpers (term.c) */
+size_t u8_char_len(unsigned char c);
+size_t u8_prev_pos(const char *s, size_t pos);
+size_t u8_next_pos(const char *s, size_t pos, size_t len);
+int    u8_encode(unsigned cp, char *out);
+size_t term_esc_skip(const char *s, size_t n);
+void   term_sanitize_str(sbuf *out, const char *s, size_t len, bool keep_nl, bool keep_tab);
+void   term_copy_clipboard(const char *text, size_t len);
+int    term_confirm_opts(const char *always_label, const char *project_label, const char *labels[4], const char *keys[4], int *no_i);
+int    term_sug_clamp(int n, int sel, int top, int show);
+#define TERM_FATAL_UNDO "\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[<u\x1b[<u\x1b[>4m\x1b[?2004l" \
+                        "\x1b[0m\x1b[0 q\x1b[r\x1b[?25h\x1b[?1049l"
 /* The file CORBIENEST_TRACE names, while everything drawn and typed is being written to it for
  * tools/trace_replay.py (see "trace" in term.c); NULL when it is not. */
 const char *term_trace_path(void);
@@ -492,11 +503,8 @@ const char *hist_get(int i);   /* 0 = oldest kept … hist_count()-1 = most rece
 
 /* Interactive line editor. Returns malloc'd string, or NULL on EOF (Ctrl-D). */
 char *term_readline(const char *prompt);
-char *term_user_band(const char *lead, const char *text);
-void  nc_echo_line(const char *prompt, const char *s);   /* notcurses: the line sent goes into the conversation (term.c) */   /* a line the user sent, on the user's ground (theme user_bg), padded to the width; malloc'd */
+char *term_user_band(const char *lead, const char *text);   /* a line the user sent, on the user's ground (theme user_bg), padded to the width; malloc'd */
 
-/* Read a single key while in raw mode. Returns the byte or -1. */
-int term_getkey(void);
 /* Non-blocking: drain pending stdin into the type-ahead buffer; returns 1 if Ctrl-C/Esc was pressed.
  * Enter while busy turns the pending text into a queued message (see below). */
 int term_poll_interrupt(void);
@@ -580,7 +588,6 @@ bool        ratelimit_get(const char *model, ratelimit_info *out);
 /* a text in a centred window over the conversation, while the model may keep working underneath
  * (Esc closes it). false when there is no full-screen conversation to draw it on: print it instead */
 bool        term_overlay_show(const char *text);
-void        term_overlay_close(void);
 void        term_fold_end(void);
 int         term_fold_toggle(int line);   /* the fold whose head is scrollback line `line`: shown or hidden; the body lines flipped, -1 if no head there */
 void        term_line_break(void);        /* start a fresh line if output is mid-line (the model may be mid-sentence) */
@@ -590,8 +597,6 @@ char       *term_keys_to_text(const unsigned char *keys, size_t n, size_t *caret
 int         menu_label_width(const char **items, int n, int room);   /* a one-line picker's label column (term.c) */
 int         menu_item_rows(const char *label, const char *desc, int width, int namew, bool block, sbuf *rows, int *kind, int cap);   /* an item as rows (term.c) */
 bool        menu_item_sep(const char **descs, int a, int b);   /* a blank row goes between two block items (term.c) */
-/* Simple prompt for a single line. malloc'd or NULL */
-char *term_ask_line(const char *prompt);
 /* Interactive yes / always (session) / [always (project)] / no question rendered as a
  * small menu. Returns 1 = yes, 2 = yes-always-this-session, 3 = yes-always-in-project
  * (only offered when project_label != NULL), 0 = no. On "no" the user may type a
@@ -632,7 +637,6 @@ int         term_sb_nlines(void);                     /* the conversation: the s
 void        term_tick_set(void (*fn)(bool still));     /* the banner: called every TICK_MS while the top-level prompt waits; still=true once, when it returns */
 bool        term_banner_show(const char **lines, int n, int bw);   /* the banner's modal (its lines, the box's width): up; false when there is no screen for it */
 void        term_banner_draw(const char **lines, int n, int bw);   /* the modal's lines again (a tick) */
-void        term_banner_hide(void);
 bool        term_banner_open(void);
 void        term_banner_key(void);   /* a key typed in the field: the start-up box goes away with it */
 void        term_banner_dismiss_on_key(void);   /* the banner that is up goes away with the first key typed in the field (the start-up box; /banner stays until its X or Esc) */
@@ -661,7 +665,6 @@ void        term_sb_test(bool on);
 void        term_sb_test_feed(const char *s);
 void        term_sb_test_fold(const char *head, const char *body);   /* a closed fold, as term_fold_begin…end make it */
 void        term_sgr_track(sbuf *st, const char *d, size_t len);   /* the colours in effect after d: what a wrapped row continues in */
-int         term_sb_col(void);                        /* column the output is at (0 = a fresh line) */
 
 /* ---------- term_nc.c: the notcurses frontend ----------
  * Always compiled; with WITH_NOTCURSES (notcurses found by make) they drive notcurses, without it they are
@@ -705,7 +708,6 @@ int    nc_scroll_modal(const char *title, const char **lines, int n, int start);
 void   nc_banner_set(const char **lines, int n, int bw, bool on);   /* the banner's modal: its lines and width, shown or not */
 bool   nc_banner_open(void);                          /* the banner's modal is up */
 void   nc_overlay_set(const char *text);              /* the overlay (/usage and the like) as a modal over the pane; NULL closes it */
-bool   nc_overlay_open(void);
 
 /* Basic syntax highlighting of one line of code, by the fence's language (or NULL/unknown: unchanged). Only
  * escapes are added; each token returns to `base`. Keywords, strings, comments, numbers. */
@@ -719,13 +721,14 @@ typedef struct {
     bool at_line_start;
     int  pending_ticks;
     bool pending_star;
-    int  fence_ticks;   /* ticks in the run at line start */
     bool in_info;       /* in a fence's info string (the language, after the opening ```) */
     sbuf info;          /* that info string */
     sbuf line;          /* the code line being collected, printed highlighted when it ends */
     char lang[24];      /* the fence's language (first word of its info string, lower case) */
     sbuf word;          /* the prose word being collected: printed when its end comes, so a word is never split across lines */
     int  col;           /* the columns the prose has taken on this line (the word wrap's count) */
+    int  u8_rem;        /* remaining UTF-8 continuation bytes expected */
+    bool c1_lead;       /* previous byte was 0xC2 (waiting to drop U+0080..U+009F) */
 } md_state;
 
 void md_init(md_state *m);

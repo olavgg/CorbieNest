@@ -3194,6 +3194,137 @@ static void test_nc_pure(void) {
     /* a copied line is its visible cells: the theme roles and SGR codes are not text (a copy once took them) */
     n = nc_cells("\x1b[1002m\x1b[1001mhi\x1b[0m", strlen("\x1b[1002m\x1b[1001mhi\x1b[0m"), cells, 64, NULL);
     CHECK(n == 2 && strcmp(cells[0].egc, "h") == 0 && strcmp(cells[1].egc, "i") == 0);
+    /* tab width: must not truncate at byte length */
+    CHECK(nc_text_width("a\tb") == 9 && nc_text_width("\t\t") == 16);
+    /* colon subparameters must not bleed into italic or green RGB */
+    st = (nc_style){ NC_DEFAULT, NC_DEFAULT, 0 };
+    CHECK(nc_sgr_parse("\x1b[4:3m", 6, &st) == 6 && st.styles == 0);
+    CHECK(nc_sgr_parse("\x1b[38:2::255:0:0m", strlen("\x1b[38:2::255:0:0m"), &st) == strlen("\x1b[38:2::255:0:0m") && st.fg == NC_DEFAULT);
+    /* RGB channels clamp to 255 instead of wrapping */
+    CHECK(nc_sgr_parse("\x1b[38;2;300;0;500m", strlen("\x1b[38;2;300;0;500m"), &st) == strlen("\x1b[38;2;300;0;500m") && st.fg == 0xff00ffu);
+    /* unterminated/high-byte CSI is scanned safely without signed-char UB */
+    CHECK(nc_sgr_parse("\x1b[\xc3\xa6m", 5, &st) == 5);
+    /* OSC and C1 escapes are consumed cleanly, not rendered as visible text */
+    n = nc_cells("a\x1b]52;c;QUJD\x07" "b\x9b" "31mc\xc2\x9b" "32md", strlen("a\x1b]52;c;QUJD\x07" "b\x9b" "31mc\xc2\x9b" "32md"), cells, 64, NULL);
+    CHECK(n == 4 && cells[0].egc[0] == 'a' && cells[1].egc[0] == 'b' && cells[2].egc[0] == 'c' && cells[3].egc[0] == 'd');
+    /* invalid/truncated/overlong/surrogate UTF-8 becomes U+FFFD */
+    n = nc_cells("\xe2\x80", 2, cells, 64, NULL);
+    CHECK(n == 1 && strcmp(cells[0].egc, "\xef\xbf\xbd") == 0);
+    n = nc_cells("\xc0\xaf", 2, cells, 64, NULL);
+    CHECK(n == 1 && strcmp(cells[0].egc, "\xef\xbf\xbd") == 0);
+    n = nc_cells("\xed\xa0\x80", 3, cells, 64, NULL);
+    CHECK(n == 1 && strcmp(cells[0].egc, "\xef\xbf\xbd") == 0);
+    /* stray continuation byte becomes U+FFFD (raw C1 0x80..0x9F dropped) */
+    n = nc_cells("\xa5", 1, cells, 64, NULL);
+    CHECK(n == 1 && strcmp(cells[0].egc, "\xef\xbf\xbd") == 0);
+}
+
+static void test_ui_security_fixes(void) {
+    /* term_sanitize_str: strips CSI, OSC (BEL & ST), DCS, raw C1, UTF-8 C1, C0/DEL; keeps valid UTF-8 */
+    sbuf o; sb_init(&o);
+    const char *raw = "hi\x1b[1A\x1b[2K\x1b]52;c;AAA\x07\x1b]0;t\x1b\\\x1bPdcs\x9c\x9b" "31m\xc2\x9b" "32m\xc2\x85" "ok\x7f\x01 — \xc3\xa6";
+    term_sanitize_str(&o, raw, strlen(raw), false, false);
+    CHECK_STR(o.data, "hiok — \xc3\xa6");
+    sb_free(&o);
+    /* term_sanitize_str preserves \n and \t when requested */
+    sb_init(&o);
+    term_sanitize_str(&o, "a\tb\nc\x1b[31m", strlen("a\tb\nc\x1b[31m"), true, true);
+    CHECK_STR(o.data, "a\tb\nc");
+    sb_free(&o);
+    /* term_esc_skip handles CSI, OSC, 2-byte ESC, C1 CSI */
+    CHECK(term_esc_skip("\x1b[31;1mX", 8) == 7);
+    CHECK(term_esc_skip("\x1b]52;c;ab\x07X", 11) == 10);
+    CHECK(term_esc_skip("\x1b]0;ab\x1b\\X", 9) == 8);
+    CHECK(term_esc_skip("\x1b]0;\xc3\x9c" "ber\x07X", 11) == 10);
+    CHECK(term_esc_skip("\x9b" "2JX", 4) == 3);
+    CHECK(term_esc_skip("\xc2\x9b" "2JX", 5) == 4);
+    CHECK(term_esc_skip("plain", 5) == 0);
+    /* stream_messages: explicit IDs do not accumulate in st->pend */
+    {
+        cJSON *msgs = cJSON_CreateArray();
+        for (int i = 0; i < STREAM_PEND_MAX + 10; i++) {
+            char id[32]; snprintf(id, sizeof id, "call_%d", i);
+            cJSON *a = cJSON_CreateObject();
+            cJSON_AddStringToObject(a, "role", "assistant");
+            cJSON *tcs = cJSON_AddArrayToObject(a, "tool_calls");
+            cJSON *tc = cJSON_CreateObject();
+            cJSON_AddStringToObject(tc, "id", id);
+            cJSON *fn = cJSON_AddObjectToObject(tc, "function");
+            cJSON_AddStringToObject(fn, "name", "bash");
+            cJSON_AddStringToObject(fn, "arguments", "{}");
+            cJSON_AddItemToArray(tcs, tc);
+            cJSON_AddItemToArray(msgs, a);
+        }
+        /* append an ID-less tool call and its ID-less result */
+        cJSON *a2 = cJSON_CreateObject();
+        cJSON_AddStringToObject(a2, "role", "assistant");
+        cJSON *tcs2 = cJSON_AddArrayToObject(a2, "tool_calls");
+        cJSON *tc2 = cJSON_CreateObject();
+        cJSON *fn2 = cJSON_AddObjectToObject(tc2, "function");
+        cJSON_AddStringToObject(fn2, "name", "bash");
+        cJSON_AddStringToObject(fn2, "arguments", "{}");
+        cJSON_AddItemToArray(tcs2, tc2);
+        cJSON_AddItemToArray(msgs, a2);
+        cJSON *tr = cJSON_CreateObject();
+        cJSON_AddStringToObject(tr, "role", "tool");
+        cJSON_AddStringToObject(tr, "content", "ok");
+        cJSON_AddItemToArray(msgs, tr);
+        stream_st st; memset(&st, 0, sizeof st);
+        sbuf so; sb_init(&so);
+        stream_messages(&st, msgs, 0, "sid", &so);
+        CHECK(st.npend == 0);
+        char want_id[64]; snprintf(want_id, sizeof want_id, "\"tool_use_id\":\"toolu_%d_0\"", STREAM_PEND_MAX + 10);
+        CHECK(so.data && strstr(so.data, want_id) != NULL);
+        sb_free(&so); stream_reset(&st); cJSON_Delete(msgs);
+    }
+    /* term_sb_line bounds safety and ESC[2J resetting state */
+    term_sb_test(true);
+    CHECK_STR(term_sb_line(-1), "");
+    CHECK_STR(term_sb_line(999), "");
+    term_sb_test_feed("hello\n");
+    term_sb_test_feed("\x1b[2Jafter");
+    CHECK(term_sb_nlines() == 1 && !strcmp(term_sb_line(0), "after"));
+    term_sb_test(false);
+    /* md_feed drops raw C1 and UTF-8 C1 while keeping valid UTF-8 */
+    {
+        char out[128] = {0};
+        FILE *orig = stdout;
+        FILE *tmp = tmpfile();
+        if (tmp) {
+            stdout = tmp;
+            md_state m; md_init(&m);
+            const char *s = "a\x9b" "b\xc2\x9b" "c\xe2\x80\x94" "d\xc2\xa0" "e";
+            md_feed(&m, s, strlen(s));
+            md_finish(&m);
+            fflush(tmp);
+            rewind(tmp);
+            size_t got = fread(out, 1, sizeof out - 1, tmp);
+            out[got] = 0;
+            fclose(tmp);
+            stdout = orig;
+            CHECK(strstr(out, "\x9b") == NULL);
+            CHECK(strstr(out, "\xc2\x9b") == NULL);
+            CHECK(strstr(out, "\xe2\x80\x94") != NULL);
+            CHECK(strstr(out, "\xc2\xa0") != NULL);
+        }
+    }
+    /* theme_recolor handles huge digit run without UB */
+    sb_init(&o);
+    unsigned from = 0x112233u, to = 0x445566u;
+    theme_recolor("38;2;9999999999999999999999;1;2", &o, &from, &to, 1);
+    CHECK(o.len > 0);
+    sb_free(&o);
+    /* shared confirm opts and sug clamp */
+    const char *labels[4], *keys[4]; int no_i = -1;
+    CHECK(term_confirm_opts("Always", NULL, labels, keys, &no_i) == 3 && no_i == 2);
+    CHECK(term_confirm_opts("Always", "Proj", labels, keys, &no_i) == 4 && no_i == 3 && !strcmp(keys[2], "p"));
+    CHECK(term_sug_clamp(10, 9, 0, 4) == 6);
+    CHECK(term_sug_clamp(10, 1, 5, 4) == 1);
+    CHECK(term_sug_clamp(2, -1, 5, 4) == 0);
+    /* shared UTF-8 helpers */
+    char ub[4];
+    CHECK(u8_encode(0x2014, ub) == 3 && !memcmp(ub, "\xe2\x80\x94", 3));
+    CHECK(u8_prev_pos("a\xc3\xa6" "b", 3) == 1 && u8_next_pos("a\xc3\xa6" "b", 1, 4) == 3);
 }
 
 /* menu rows: a block item is its label, then its description indented under it; a one-line item puts the description
@@ -4795,7 +4926,7 @@ int main(void) {
         { "text_tool_calls", test_text_tool_calls }, { "tools", test_tools }, { "write preview", test_write_preview }, { "fold head", test_fold_head }, { "scrollback spill", test_sb_spill }, { "modes", test_modes },
         { "close button", test_close_x }, { "queue", test_queue }, { "skills", test_skills }, { "files", test_files }, { "http", test_http },
         { "web", test_web }, { "model_info", test_model_info }, { "transcript", test_transcript },
-        { "config merge", test_config_merge }, { "effort", test_effort }, { "suggest", test_suggest }, { "advisor", test_advisor }, { "provider", test_provider }, { "cc stream", test_cc_stream }, { "hosts", test_hosts }, { "base64", test_base64 }, { "gzip round trip", test_gzip_round_trip }, { "gzip verdicts", test_gzip_judge }, { "gzip setting", test_gzip_setting }, { "service tier", test_service_tier }, { "orchestrate", test_orchestrate }, { "workflow", test_workflow }, { "goal", test_goal }, { "agent log", test_agent_log }, { "strip", test_strip }, { "paste", test_paste }, { "paste more", test_paste_more }, { "wellformed", test_wellformed }, { "copy key", test_copy_key }, { "notcurses pure", test_nc_pure }, { "word wrap", test_wrap }, { "menu rows", test_menu_rows }, { "themes", test_theme }, { "title", test_title }, { "worktree", test_worktree }, { "repo index", test_repo_index }, { "codeindex lib", test_codeindex_lib }, { "tools hardening", test_tools_hardening }, { "net util fixes", test_net_util_fixes },
+        { "config merge", test_config_merge }, { "effort", test_effort }, { "suggest", test_suggest }, { "advisor", test_advisor }, { "provider", test_provider }, { "cc stream", test_cc_stream }, { "hosts", test_hosts }, { "base64", test_base64 }, { "gzip round trip", test_gzip_round_trip }, { "gzip verdicts", test_gzip_judge }, { "gzip setting", test_gzip_setting }, { "service tier", test_service_tier }, { "orchestrate", test_orchestrate }, { "workflow", test_workflow }, { "goal", test_goal }, { "agent log", test_agent_log }, { "strip", test_strip }, { "paste", test_paste }, { "paste more", test_paste_more }, { "wellformed", test_wellformed }, { "copy key", test_copy_key }, { "notcurses pure", test_nc_pure }, { "ui security", test_ui_security_fixes }, { "word wrap", test_wrap }, { "menu rows", test_menu_rows }, { "themes", test_theme }, { "title", test_title }, { "worktree", test_worktree }, { "repo index", test_repo_index }, { "codeindex lib", test_codeindex_lib }, { "tools hardening", test_tools_hardening }, { "net util fixes", test_net_util_fixes },
     };
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
         int before = g_fail;
