@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -12,6 +13,7 @@
 #include <strings.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 #include <pwd.h>
@@ -26,12 +28,7 @@ config_t g_cfg;
 static int g_mode_saved = MODE_MANUAL;
 session_stats g_session;
 
-void *xmalloc(size_t n) { void *p = malloc(n ? n : 1); if (!p) die("out of memory"); return p; }
-void *xrealloc(void *p, size_t n) { p = realloc(p, n ? n : 1); if (!p) die("out of memory"); return p; }
-char *xstrdup(const char *s) { if (!s) return NULL; char *d = strdup(s); if (!d) die("out of memory"); return d; }
-char *xstrndup(const char *s, size_t n) { char *d = xmalloc(n + 1); memcpy(d, s, n); d[n] = 0; return d; }
-
-void die(const char *fmt, ...) {
+static void die(const char *fmt, ...) {
     term_restore();
     va_list ap; va_start(ap, fmt);
     fprintf(stderr, "corbienest: ");
@@ -41,14 +38,52 @@ void die(const char *fmt, ...) {
     exit(1);
 }
 
+void *xmalloc(size_t n) { void *p = malloc(n ? n : 1); if (!p) die("out of memory"); return p; }
+void *xrealloc(void *p, size_t n) { p = realloc(p, n ? n : 1); if (!p) die("out of memory"); return p; }
+char *xstrdup(const char *s) { if (!s) return NULL; char *d = strdup(s); if (!d) die("out of memory"); return d; }
+char *xstrndup(const char *s, size_t n) { char *d = xmalloc(n + 1); memcpy(d, s, n); d[n] = 0; return d; }
+
+/* ---------- safe cJSON field accessors ---------- */
+const char *json_str(const cJSON *obj, const char *key, const char *def) {
+    const cJSON *v = cJSON_IsObject(obj) ? cJSON_GetObjectItemCaseSensitive(obj, key) : NULL;
+    return cJSON_IsString(v) ? v->valuestring : def;
+}
+int json_int(const cJSON *obj, const char *key, int def) {
+    const cJSON *v = cJSON_IsObject(obj) ? cJSON_GetObjectItemCaseSensitive(obj, key) : NULL;
+    if (!cJSON_IsNumber(v) || !isfinite(v->valuedouble)) return def;
+    if (v->valuedouble < (double)INT_MIN || v->valuedouble > (double)INT_MAX) return def;
+    return (int)v->valuedouble;
+}
+cJSON *json_obj(const cJSON *obj, const char *key) {
+    cJSON *v = cJSON_IsObject(obj) ? cJSON_GetObjectItemCaseSensitive(obj, key) : NULL;
+    return cJSON_IsObject(v) ? v : NULL;
+}
+
+/* ---------- shared spinner glyph and elapsed time ---------- */
+const char *spin_glyph(int frame) {
+    static const char *const SPIN[] = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
+    int idx = frame % 10;
+    if (idx < 0) idx += 10;
+    return SPIN[idx];
+}
+double timeval_elapsed(const struct timeval *t0) {
+    struct timeval t; gettimeofday(&t, NULL);
+    return (double)(t.tv_sec - t0->tv_sec) + (double)(t.tv_usec - t0->tv_usec) / 1e6;
+}
+
 /* ---------- sbuf ---------- */
 void sb_init(sbuf *b) { b->data = NULL; b->len = b->cap = 0; }
 void sb_free(sbuf *b) { free(b->data); sb_init(b); }
 void sb_clear(sbuf *b) { b->len = 0; if (b->data) b->data[0] = 0; }
 static void sb_reserve(sbuf *b, size_t extra) {
-    if (b->len + extra + 1 > b->cap) {
-        size_t nc = b->cap ? b->cap * 2 : 256;
-        while (nc < b->len + extra + 1) nc *= 2;
+    if (b->len >= SIZE_MAX - 1 || extra > SIZE_MAX - 1 - b->len) die("string buffer overflow");
+    size_t need = b->len + extra + 1;
+    if (need > b->cap) {
+        size_t nc = b->cap ? b->cap : 256;
+        while (nc < need) {
+            if (nc > SIZE_MAX / 2) { nc = need; break; }
+            nc *= 2;
+        }
         b->data = xrealloc(b->data, nc);
         b->cap = nc;
     }
@@ -106,11 +141,12 @@ int write_whole_file(const char *path, const char *data, size_t len) {
 
 int write_whole_file_atomic(const char *path, const char *data, size_t len) {
     char tmp[1400];
-    if (snprintf(tmp, sizeof tmp, "%s.%d.tmp", path, (int)getpid()) >= (int)sizeof tmp) return -1;
+    if (snprintf(tmp, sizeof tmp, "%s.XXXXXX.tmp", path) >= (int)sizeof tmp) return -1;
     struct stat st;
-    mode_t mode = stat(path, &st) == 0 ? (st.st_mode & 07777) : 0600;   /* keep what was there */
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    mode_t mode = (lstat(path, &st) == 0 && S_ISREG(st.st_mode)) ? (st.st_mode & 0777) : 0600;   /* keep safe mode bits */
+    int fd = mkstemps(tmp, 4);   /* unique, O_CREAT | O_EXCL | O_NOFOLLOW, mode 0600 */
     if (fd < 0) return -1;
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
     for (size_t off = 0; off < len; ) {
         ssize_t k = write(fd, data + off, len - off);
         if (k < 0) { if (errno == EINTR) continue; close(fd); unlink(tmp); return -1; }
@@ -119,15 +155,18 @@ int write_whole_file_atomic(const char *path, const char *data, size_t len) {
     /* the data has to be on disk before the name points at it, or a crash between the two
      * leaves a file that is present, named right and empty */
     int bad = fsync(fd) != 0;
+    if (!bad && mode != 0600 && fchmod(fd, mode) != 0) bad = 1;
     if (close(fd) != 0) bad = 1;       /* closed whatever fsync said: a failed save must not leak the descriptor */
     if (bad || rename(tmp, path) != 0) { unlink(tmp); return -1; }
     /* the rename is a change of the directory: until that is on disk too, a system crash or power cut can bring back the old
      * name (or none, for a new file) although the data is safe. Best effort: a filesystem that cannot sync a directory is no failure. */
-    char dir[1400]; snprintf(dir, sizeof dir, "%s", path);
-    char *slash = strrchr(dir, '/');
-    if (slash == dir) dir[1] = 0; else if (slash) *slash = 0; else snprintf(dir, sizeof dir, ".");
-    int dfd = open(dir, O_RDONLY | O_DIRECTORY);
-    if (dfd >= 0) { (void)fsync(dfd); close(dfd); }
+    char dir[1400];
+    if (snprintf(dir, sizeof dir, "%s", path) < (int)sizeof dir) {
+        char *slash = strrchr(dir, '/');
+        if (slash == dir) dir[1] = 0; else if (slash) *slash = 0; else snprintf(dir, sizeof dir, ".");
+        int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dfd >= 0) { (void)fsync(dfd); close(dfd); }
+    }
     return 0;
 }
 
@@ -266,7 +305,7 @@ static void walk_tree(const char *root) {
         }
         if (d) closedir(d);
         sb_free(&dp);
-        qsort(g_walk + from, (size_t)(g_walk_n - from), sizeof *g_walk, walk_cmp);   /* readdir's order is nobody's */
+        if (g_walk_n > from) qsort(g_walk + from, (size_t)(g_walk_n - from), sizeof *g_walk, walk_cmp);   /* readdir's order is nobody's */
     }
 }
 
@@ -366,11 +405,28 @@ long shell_word(const char *buf, size_t cur, bool *command) {
 
 char *shell_escape(const char *s) {
     sbuf b; sb_init(&b); sb_append(&b, "", 0);
+    if (!s) return sb_detach(&b);
     for (; *s; s++) {
         unsigned char c = (unsigned char)*s;
+        if (c == '\n') { sb_puts(&b, "'\n'"); continue; }   /* \\\n is line continuation in POSIX sh */
         if (!isalnum(c) && c < 0x80 && !strchr("_-./~+:@%,", c)) sb_putc(&b, '\\');
         sb_putc(&b, (char)c);
     }
+    return sb_detach(&b);
+}
+
+void sb_put_sh_quote(sbuf *b, const char *s) {
+    sb_putc(b, '\'');
+    for (const char *p = s ? s : ""; *p; p++) {
+        if (*p == '\'') sb_puts(b, "'\\''");
+        else sb_putc(b, *p);
+    }
+    sb_putc(b, '\'');
+}
+
+char *sh_quote_single(const char *s) {
+    sbuf b; sb_init(&b);
+    sb_put_sh_quote(&b, s);
     return sb_detach(&b);
 }
 
@@ -455,13 +511,13 @@ void config_load(void) {
         if (!strcmp(k, "model")) { free(g_cfg.model); g_cfg.model = xstrdup(v); }
         else if (!strcmp(k, "host")) { free(g_cfg.host); g_cfg.host = xstrdup(v); }
         else if (!strcmp(k, "num_ctx")) g_cfg.num_ctx = atoi(v);
-        else if (!strcmp(k, "temperature")) g_cfg.temperature = atof(v);
+        else if (!strcmp(k, "temperature")) { char *end; double t = strtod(v, &end); if (end != v && isfinite(t)) g_cfg.temperature = t; }
         else if (!strcmp(k, "think")) g_cfg.think = atoi(v);
         else if (!strcmp(k, "think_level")) { free(legacy_level); legacy_level = *v ? xstrdup(v) : NULL; }
         else if (!strncmp(k, "effort.", 7)) { if (k[7] && effort_name_ok(v)) effort_set(k + 7, v); }
         else if (!strncmp(k, "gzip.", 5)) { if (k[5] && (!strcmp(v, "0") || !strcmp(v, "1"))) gzip_set(k + 5, !strcmp(v, "1")); }
         else if (!strncmp(k, "service_tier.", 13)) { if (k[13] && service_tier_ok(v)) service_tier_set(k + 13, v); }
-        else if (!strncmp(k, "price.", 6)) { double pi, po; if (k[6] && sscanf(v, "%lf/%lf", &pi, &po) == 2 && pi >= 0 && po >= 0) price_set(k + 6, pi, po); }
+        else if (!strncmp(k, "price.", 6)) { double pi, po; if (k[6] && sscanf(v, "%lf/%lf", &pi, &po) == 2 && isfinite(pi) && isfinite(po) && pi >= 0 && po >= 0) price_set(k + 6, pi, po); }
         else if (!strncmp(k, "host.", 5)) {   /* host.NAME=URL|KEY_ENV (/model add); a host that no longer passes the rules is said and skipped */
             char buf[1024]; snprintf(buf, sizeof buf, "%s", v);
             char *bar = strchr(buf, '|'); if (bar) *bar++ = 0;
@@ -545,11 +601,18 @@ static void config_base_forget(const char *key) {
 }
 void config_set_mode(int mode) { g_cfg.mode = mode; g_mode_saved = mode; config_base_forget("mode"); }
 
+static void sb_put_cfg(sbuf *b, const char *k, const char *v) {
+    sb_puts(b, k); sb_putc(b, '=');
+    for (const char *p = v ? v : ""; *p; p++)
+        if (*p != '\n' && *p != '\r') sb_putc(b, *p);
+    sb_putc(b, '\n');
+}
+
 static void config_text(sbuf *bp) {
     sbuf b = *bp;
     sb_puts(&b, "# corbienest config (auto-written)\n");
-    if (g_cfg.model && *g_cfg.model) sb_printf(&b, "model=%s\n", g_cfg.model);
-    if (g_cfg.host) sb_printf(&b, "host=%s\n", g_cfg.host);
+    if (g_cfg.model && *g_cfg.model) sb_put_cfg(&b, "model", g_cfg.model);
+    if (g_cfg.host) sb_put_cfg(&b, "host", g_cfg.host);
     sb_printf(&b, "num_ctx=%d\n", g_cfg.num_ctx);
     if (g_cfg.temperature >= 0) sb_printf(&b, "temperature=%g\n", g_cfg.temperature);
     sb_printf(&b, "think=%d\n", g_cfg.think);
@@ -557,16 +620,21 @@ static void config_text(sbuf *bp) {
     for (int i = 0; i < g_cfg.n_prices; i++) sb_printf(&b, "price.%s=%g/%g\n", g_cfg.prices[i].model, g_cfg.prices[i].in, g_cfg.prices[i].out);
     for (int i = 0; i < g_cfg.n_gzips; i++) sb_printf(&b, "gzip.%s=%d\n", g_cfg.gzips[i].name, g_cfg.gzips[i].on ? 1 : 0);
     for (int i = 0; i < g_cfg.n_tiers; i++) sb_printf(&b, "service_tier.%s=%s\n", g_cfg.tiers[i].name, g_cfg.tiers[i].tier);
-    for (int i = 0; provider_at(i); i++) if (provider_at(i)->host) sb_printf(&b, "host.%s=%s|%s\n", provider_at(i)->name, provider_at(i)->url, provider_at(i)->key_env);
-    if (g_cfg.advisor) sb_printf(&b, "advisor=%s\n", g_cfg.advisor);
+    for (int i = 0; provider_at(i); i++) if (provider_at(i)->host) {
+        sb_printf(&b, "host.%s=", provider_at(i)->name);
+        for (const char *p = provider_at(i)->url ? provider_at(i)->url : ""; *p; p++)
+            if (*p != '\n' && *p != '\r' && *p != '|') sb_putc(&b, *p);
+        sb_printf(&b, "|%s\n", provider_at(i)->key_env);
+    }
+    if (g_cfg.advisor) sb_put_cfg(&b, "advisor", g_cfg.advisor);
     if (g_cfg.advisor_ctx > 0) sb_printf(&b, "advisor_ctx=%d\n", g_cfg.advisor_ctx);
-    if (g_cfg.subagent && *g_cfg.subagent) sb_printf(&b, "subagent=%s\n", g_cfg.subagent);
+    if (g_cfg.subagent && *g_cfg.subagent) sb_put_cfg(&b, "subagent", g_cfg.subagent);
     if (g_cfg.workers > 0) sb_printf(&b, "workers=%d\n", g_cfg.workers);
     if (g_cfg.parallel_tasks) sb_puts(&b, "parallel=on\n");
     if (g_cfg.parallel_n > 0) sb_printf(&b, "parallel_agents=%d\n", g_cfg.parallel_n);
-    if (g_cfg.build && *g_cfg.build) sb_printf(&b, "build=%s\n", g_cfg.build);
+    if (g_cfg.build && *g_cfg.build) sb_put_cfg(&b, "build", g_cfg.build);
     if (g_cfg.advisor_window != ADVISOR_WINDOW_DEFAULT) sb_printf(&b, "advisor_window=%g\n", g_cfg.advisor_window / 60.0);   /* in minutes, as it is typed */
-    if (g_cfg.advisor_guidance != GUIDANCE_NORMAL) sb_printf(&b, "advisor_guidance=%s\n", advisor_guidance()->name);
+    if (g_cfg.advisor_guidance != GUIDANCE_NORMAL) sb_put_cfg(&b, "advisor_guidance", advisor_guidance()->name);
     sb_printf(&b, "show_thinking=%d\n", g_cfg.show_thinking ? 1 : 0);
     sb_printf(&b, "show_bash=%d\n", g_cfg.show_bash ? 1 : 0);
     sb_printf(&b, "show_read=%d\n", g_cfg.show_read ? 1 : 0);
@@ -583,16 +651,16 @@ static void config_text(sbuf *bp) {
     sb_printf(&b, "web=%d\n", g_cfg.web ? 1 : 0);
     sb_printf(&b, "index=%d\n", g_cfg.index ? 1 : 0);
     sb_printf(&b, "index_map=%d\n", g_cfg.index_map ? 1 : 0);
-    if (g_cfg.index_embed && *g_cfg.index_embed) sb_printf(&b, "index_embed=%s\n", g_cfg.index_embed);
+    if (g_cfg.index_embed && *g_cfg.index_embed) sb_put_cfg(&b, "index_embed", g_cfg.index_embed);
     sb_printf(&b, "sandbox=%s\n", g_cfg.sandbox ? "bwrap" : "off");
-    if (g_cfg.search_url) sb_printf(&b, "search_url=%s\n", g_cfg.search_url);
+    if (g_cfg.search_url) sb_put_cfg(&b, "search_url", g_cfg.search_url);
     sb_printf(&b, "memory_every=%d\n", g_cfg.memory_every);
     sb_printf(&b, "memory_idle=%d\n", g_cfg.memory_idle);
     sb_printf(&b, "suggest=%d\n", g_cfg.suggest ? 1 : 0);
     sb_printf(&b, "title=%d\n", g_cfg.title ? 1 : 0);
-    sb_printf(&b, "keep_alive=%s\n", g_cfg.keep_alive ? g_cfg.keep_alive : "");
-    if (g_cfg.ui) sb_printf(&b, "ui=%s\n", g_cfg.ui);
-    if (g_cfg.theme) sb_printf(&b, "theme=%s\n", g_cfg.theme);
+    sb_put_cfg(&b, "keep_alive", g_cfg.keep_alive ? g_cfg.keep_alive : "");
+    if (g_cfg.ui) sb_put_cfg(&b, "ui", g_cfg.ui);
+    if (g_cfg.theme) sb_put_cfg(&b, "theme", g_cfg.theme);
     *bp = b;
 }
 
@@ -1324,7 +1392,7 @@ bool url_hostname(const char *url, char *out, size_t n) {
     out[0] = 0;
     const char *p = strstr(url, "://"); p = p ? p + 3 : url;
     while (*p == ' ') p++;
-    size_t len = strcspn(p, "/?#");
+    size_t len = strcspn(p, "/?#\\");
     for (size_t i = len; i > 0; i--) if (p[i - 1] == '@') { p += i; len -= i; break; }
     size_t h = p[0] == '[' ? (memchr(p, ']', len) ? (size_t)((const char *)memchr(p, ']', len) - p) + 1 : len) : strcspn(p, ":/?#");
     if (h > len) h = len;
@@ -1397,8 +1465,17 @@ bool url_ok(const char *url) {
 }
 
 /* ---------- HTML -> text ---------- */
-static bool tag_is(const char *p, const char *name, size_t nlen) {
-    /* p points just past '<' (or '</'); does the tag name match? */
+static bool url_is_http(const char *s) {
+    return s && (!strncasecmp(s, "http://", 7) || !strncasecmp(s, "https://", 8));
+}
+static bool url_has_ctrl(const char *s) {
+    for (const unsigned char *p = (const unsigned char *)s; p && *p; p++)
+        if (*p <= 0x20 || *p == 0x7f) return true;
+    return false;
+}
+static bool tag_is(const char *p, const char *end, const char *name, size_t nlen) {
+    /* p points just past '<' (or '</'); does the tag name match within [p, end)? */
+    if (p >= end || (size_t)(end - p) <= nlen) return false;
     if (strncasecmp(p, name, nlen)) return false;
     char c = p[nlen];
     return c == '>' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '/';
@@ -1416,22 +1493,38 @@ static const struct { const char *name; const char *utf8; } ENTITIES[] = {
 
 static void put_codepoint(sbuf *b, unsigned long cp) {
     if (cp == 0 || cp > 0x10FFFF) return;
+    if (cp >= 0xD800 && cp <= 0xDFFF) return;                 /* UTF-16 surrogates are invalid UTF-8 */
+    if (cp < 0x20 && cp != '\n' && cp != '\t') return;        /* strip C0 controls (including ESC/BEL/CR) */
+    if (cp == 0x7F || (cp >= 0x80 && cp <= 0x9F)) return;     /* strip DEL and C1 controls */
     if (cp < 0x80) sb_putc(b, (char)cp);
     else if (cp < 0x800) { sb_putc(b, (char)(0xC0 | (cp >> 6))); sb_putc(b, (char)(0x80 | (cp & 0x3F))); }
     else if (cp < 0x10000) { sb_putc(b, (char)(0xE0 | (cp >> 12))); sb_putc(b, (char)(0x80 | ((cp >> 6) & 0x3F))); sb_putc(b, (char)(0x80 | (cp & 0x3F))); }
     else { sb_putc(b, (char)(0xF0 | (cp >> 18))); sb_putc(b, (char)(0x80 | ((cp >> 12) & 0x3F))); sb_putc(b, (char)(0x80 | ((cp >> 6) & 0x3F))); sb_putc(b, (char)(0x80 | (cp & 0x3F))); }
 }
 
-/* Decode one entity at *p (which points at '&'); advances *p past it and appends. */
-static void decode_entity(sbuf *b, const char **p) {
+/* Decode one entity at *p (which points at '&'); advances *p past it and appends. Bounded by end. */
+static void decode_entity(sbuf *b, const char **p, const char *end) {
     const char *s = *p + 1;
     const char *semi = NULL;
-    for (const char *q = s; *q && q - s < 12; q++) if (*q == ';') { semi = q; break; }
+    for (const char *q = s; q < end && q - s < 12; q++) if (*q == ';') { semi = q; break; }
     if (!semi) { sb_putc(b, '&'); (*p)++; return; }
     size_t n = (size_t)(semi - s);
-    if (*s == '#') {
-        unsigned long cp = (s[1] == 'x' || s[1] == 'X') ? strtoul(s + 2, NULL, 16) : strtoul(s + 1, NULL, 10);
-        put_codepoint(b, cp);
+    if (n > 1 && *s == '#') {
+        bool hex = (s[1] == 'x' || s[1] == 'X');
+        const char *q = s + (hex ? 2 : 1);
+        unsigned long cp = 0;
+        bool any = false;
+        while (q < semi) {
+            unsigned d;
+            if (*q >= '0' && *q <= '9') d = (unsigned)(*q - '0');
+            else if (hex && *q >= 'a' && *q <= 'f') d = (unsigned)(*q - 'a' + 10);
+            else if (hex && *q >= 'A' && *q <= 'F') d = (unsigned)(*q - 'A' + 10);
+            else break;
+            any = true;
+            if (cp <= 0x10FFFF) cp = cp * (hex ? 16u : 10u) + d;
+            q++;
+        }
+        if (any) put_codepoint(b, cp);
         *p = semi + 1;
         return;
     }
@@ -1461,7 +1554,7 @@ static char *attr_value(const char *start, const char *end, const char *name) {
         while (q < end && (quote ? *q != quote : (*q != ' ' && *q != '\t' && *q != '>'))) q++;
         if (q == v) return NULL;
         sbuf b; sb_init(&b);
-        for (const char *c = v; c < q; ) { if (*c == '&') decode_entity(&b, &c); else sb_putc(&b, *c++); }
+        for (const char *c = v; c < q; ) { if (*c == '&') decode_entity(&b, &c, q); else sb_putc(&b, *c++); }
         return sb_detach(&b);
     }
     return NULL;
@@ -1507,7 +1600,7 @@ char *html_to_text(const char *html, size_t len, const char *base) {
 
     while (p < end) {
         if (*p != '<') {
-            if (*p == '&') { const char *q = p; decode_entity(&b, &q); p = q; sol = false; continue; }
+            if (*p == '&') { const char *q = p; decode_entity(&b, &q, end); p = q; sol = false; continue; }
             if (pre) { sb_putc(&b, *p); if (*p == '\n') sol = true; else sol = false; p++; continue; }
             if (*p == '\n' || *p == '\r' || *p == '\t' || *p == ' ') {
                 if (!sol) { sb_putc(&b, ' '); sol = true; }   /* one space stands for any run */
@@ -1538,19 +1631,22 @@ char *html_to_text(const char *html, size_t len, const char *base) {
         const char *body_end = gt;
 
         /* elements whose entire content is dropped */
-        if (!closing && (tag_is(name, "script", 6) || tag_is(name, "style", 5) || tag_is(name, "head", 4) ||
-                         tag_is(name, "noscript", 8) || tag_is(name, "svg", 3))) {
+        if (!closing && (tag_is(name, end, "script", 6) || tag_is(name, end, "style", 5) || tag_is(name, end, "head", 4) ||
+                         tag_is(name, end, "noscript", 8) || tag_is(name, end, "svg", 3))) {
             const char *close = NULL;
-            size_t nlen = tag_is(name, "script", 6) ? 6 : tag_is(name, "style", 5) ? 5 :
-                          tag_is(name, "head", 4) ? 4 : tag_is(name, "noscript", 8) ? 8 : 3;
+            size_t nlen = tag_is(name, end, "script", 6) ? 6 : tag_is(name, end, "style", 5) ? 5 :
+                          tag_is(name, end, "head", 4) ? 4 : tag_is(name, end, "noscript", 8) ? 8 : 3;
+            for (const char *q = gt; q + nlen + 2 < end; q++)
+                if (*q == '<' && q[1] == '/' && !strncasecmp(q + 2, name, nlen)) { close = memchr(q, '>', (size_t)(end - q)); break; }
             /* <head> is skipped except for its <title>, which is worth the first line */
             if (nlen == 4) {
+                const char *head_end = close ? close : end;
                 const char *t = NULL;
-                for (const char *q = gt; q + 7 < end; q++)
-                    if (*q == '<' && tag_is(q + 1, "title", 5)) { t = memchr(q, '>', (size_t)(end - q)); break; }
+                for (const char *q = gt; q + 6 < head_end; q++)
+                    if (*q == '<' && tag_is(q + 1, head_end, "title", 5)) { t = memchr(q, '>', (size_t)(head_end - q)); break; }
                 if (t) {
-                    for (const char *q = t + 1; q < end && *q != '<'; ) {
-                        if (*q == '&') decode_entity(&b, &q);
+                    for (const char *q = t + 1; q < head_end && *q != '<'; ) {
+                        if (*q == '&') decode_entity(&b, &q, head_end);
                         else if (*q == '\n' || *q == '\t' || *q == '\r') { sb_putc(&b, ' '); q++; }
                         else sb_putc(&b, *q++);
                     }
@@ -1558,24 +1654,22 @@ char *html_to_text(const char *html, size_t len, const char *base) {
                     sol = true;
                 }
             }
-            for (const char *q = gt; q + nlen + 2 < end; q++)
-                if (*q == '<' && q[1] == '/' && !strncasecmp(q + 2, name, nlen)) { close = memchr(q, '>', (size_t)(end - q)); break; }
             p = close ? close + 1 : end;
             continue;
         }
-        if (tag_is(name, "pre", 3)) {
+        if (tag_is(name, end, "pre", 3)) {
             if (closing) { if (pre > 0 && --pre == 0) { sb_puts(&b, "\n```\n"); sol = true; } }
             else { if (pre++ == 0) { sb_puts(&b, "\n```\n"); sol = true; } }
             p = gt + 1;
             continue;
         }
-        if (tag_is(name, "li", 2) && !closing) {
+        if (tag_is(name, end, "li", 2) && !closing) {
             sb_puts(&b, "\n- ");
             sol = true;
             p = gt + 1;
             continue;
         }
-        if (tag_is(name, "a", 1)) {
+        if (tag_is(name, end, "a", 1)) {
             if (closing) {
                 if (link) {
                     /* "text (href)" — but not when the text already is the URL */
@@ -1587,8 +1681,11 @@ char *html_to_text(const char *html, size_t len, const char *base) {
             } else {
                 free(link);
                 link = attr_value(name, body_end, "href");
-                if (link && (link[0] == '#' || (strncasecmp(link, "http", 4) && link[0] != '/'))) { free(link); link = NULL; }
-                if (link && link[0] == '/' && base && *base) {   /* "/docs/x" -> "https://host/docs/x" */
+                if (link && (link[0] == '#' || url_has_ctrl(link) || (!url_is_http(link) && link[0] != '/'))) { free(link); link = NULL; }
+                if (link && !strncmp(link, "//", 2)) {   /* protocol-relative: "//host/path" */
+                    sbuf u; sb_init(&u); sb_printf(&u, "https:%s", link);
+                    free(link); link = sb_detach(&u);
+                } else if (link && link[0] == '/' && base && *base) {   /* "/docs/x" -> "https://host/docs/x" */
                     sbuf u; sb_init(&u); sb_puts(&u, base); sb_puts(&u, link);
                     free(link); link = sb_detach(&u);
                 }
@@ -1602,12 +1699,12 @@ char *html_to_text(const char *html, size_t len, const char *base) {
                                            "ul", "ol", "section", "article", "header", "footer", "table",
                                            "blockquote", "dt", "dd", "hr", "nav", "form", NULL };
             for (int i = 0; BLOCK[i]; i++)
-                if (tag_is(name, BLOCK[i], strlen(BLOCK[i]))) {
+                if (tag_is(name, end, BLOCK[i], strlen(BLOCK[i]))) {
                     if (!sol || b.len) sb_putc(&b, '\n');
                     sol = true;
                     break;
                 }
-            if (tag_is(name, "td", 2) || tag_is(name, "th", 2)) { if (!sol) { sb_putc(&b, '\t'); sol = true; } }
+            if (tag_is(name, end, "td", 2) || tag_is(name, end, "th", 2)) { if (!sol) { sb_putc(&b, '\t'); sol = true; } }
         }
         p = gt + 1;
     }
@@ -1662,7 +1759,7 @@ static char *unwrap_redirect(char *href) {
         size_t n = strcspn(p, "&");
         if (!n) continue;
         char *dec = url_decode(p, n);
-        if (!strncasecmp(dec, "http", 4)) { free(href); return dec; }   /* a real target, not the query text */
+        if (url_is_http(dec) && !url_has_ctrl(dec)) { free(href); return dec; }   /* a real target, not the query text */
         free(dec);
     }
     return href;
@@ -1674,7 +1771,7 @@ static char *flatten(const char *s, const char *end) {
     bool space = true;
     while (s < end) {
         if (*s == '<') { const char *gt = memchr(s, '>', (size_t)(end - s)); if (!gt) break; s = gt + 1; continue; }
-        if (*s == '&') { const char *q = s; decode_entity(&b, &q); s = q; space = false; continue; }
+        if (*s == '&') { const char *q = s; decode_entity(&b, &q, end); s = q; space = false; continue; }
         if (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') { if (!space) { sb_putc(&b, ' '); space = true; } s++; continue; }
         sb_putc(&b, *s++);
         space = false;
@@ -1690,8 +1787,11 @@ char *search_results_text(const char *html, size_t len, const char *engine_url, 
     char ehost[512] = "";
     url_host(engine_url, ehost, sizeof ehost);
     char base[600] = "";
-    { const char *sl = engine_url ? strchr(engine_url + 8, '/') : NULL;
-      if (engine_url) snprintf(base, sizeof base, "%.*s", sl ? (int)(sl - engine_url) : (int)strlen(engine_url), engine_url); }
+    if (engine_url) {
+        const char *sep = strstr(engine_url, "://");
+        const char *sl = sep ? strchr(sep + 3, '/') : NULL;
+        snprintf(base, sizeof base, "%.*s", sl ? (int)(sl - engine_url) : (int)strlen(engine_url), engine_url);
+    }
     if (max < 1) max = 1;
     if (max > SEARCH_MAX_HITS) max = SEARCH_MAX_HITS;
 
@@ -1716,7 +1816,7 @@ char *search_results_text(const char *html, size_t len, const char *engine_url, 
         href = unwrap_redirect(href);
 
         char hhost[512] = "";
-        if (strncasecmp(href, "http", 4) || !url_host(href, hhost, sizeof hhost) ||
+        if (!url_is_http(href) || url_has_ctrl(href) || !url_host(href, hhost, sizeof hhost) ||
             (ehost[0] && !strcmp(hhost, ehost))) { free(href); free(text); continue; }
 
         int at = -1;
@@ -1863,12 +1963,12 @@ static bool spill_open(sb_spill *s) {
     if (s->fd > 0) return true;
     const char *dir = getenv("TMPDIR");
     char path[PATH_MAX];
-    snprintf(path, sizeof path, "%s/corbie-scrollback-XXXXXX", dir && *dir ? dir : "/tmp");
+    if (snprintf(path, sizeof path, "%s/corbie-scrollback-XXXXXX", dir && *dir ? dir : "/tmp") >= (int)sizeof path) return false;
     int fd = mkstemp(path);
     if (fd < 0) return false;
     unlink(path);   /* nothing to clean up: the file goes when the program does */
-    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
     if (fd == 0) { int nfd = dup(fd); close(fd); if (nfd < 0) return false; fd = nfd; }   /* (0 means "not open" here) */
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
     s->fd = fd;
     return true;
 }
@@ -2574,7 +2674,7 @@ static bool hl_keyword(hl_lang l, const char *w, size_t n) {
         "else", "enum", "extern", "false", "final", "finally", "float", "for", "func", "fn", "function", "go", "if", "impl", "import",
         "in", "int", "interface", "let", "long", "match", "mut", "new", "nil", "null", "package", "private", "protected", "public",
         "return", "short", "signed", "sizeof", "static", "struct", "super", "switch", "this", "throw", "true", "try", "type", "typedef",
-        "union", "unsigned", "use", "var", "void", "volatile", "while", "const", "export", "from", "async", "await", "yield", "self",
+        "union", "unsigned", "use", "var", "void", "volatile", "while", "export", "from", "async", "await", "yield", "self",
         "bool", "string", "undefined", "pub", "mod", "where", "trait", "defer", "select", "chan", "range", "readonly", NULL };
     static const char *const PY_KW[] = { "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif",
         "else", "except", "False", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "None", "nonlocal", "not",
@@ -2674,22 +2774,66 @@ int git_branch(const char *dir, char *out, size_t n) {
  * bytes other than tab and newline are dropped (a fold body is written into the model, where a
  * CR or an ESC would move the cursor). Past `cap` bytes the front goes, cut after a line break,
  * with a note that lines were dropped. */
+/* Append s[0..n) stripping ESC sequences (CSI, OSC, DCS, APC, PM, SOS, 2-byte ESC x),
+ * C0 controls except \n and \t, DEL (0x7f), and C1 controls (both UTF-8 U+0080..U+009F
+ * and raw bytes 0x80..0x9F). Valid multibyte UTF-8 is preserved. */
+void sb_put_sanitized(sbuf *b, const char *s, size_t n) {
+    if (!b || !s || !n) return;
+    const unsigned char *p = (const unsigned char *)s;
+    for (size_t i = 0; i < n; ) {
+        unsigned char c = p[i];
+        if (c == 0x1b) {   /* ESC sequence */
+            if (i + 1 >= n) break;
+            unsigned char nx = p[i + 1];
+            i += 2;
+            if (nx == '[') {   /* CSI: params + intermediate bytes, final 0x40..0x7e */
+                while (i < n && (p[i] < 0x40 || p[i] > 0x7e)) i++;
+                if (i < n) i++;
+            } else if (nx == ']' || nx == 'P' || nx == '_' || nx == '^' || nx == 'X') {   /* OSC/DCS/APC/PM/SOS: ends at BEL or ST (ESC \) */
+                while (i < n) {
+                    if (p[i] == 0x07) { i++; break; }
+                    if (p[i] == 0x1b && i + 1 < n && p[i + 1] == '\\') { i += 2; break; }
+                    if (p[i] == 0x9c) { i++; break; }
+                    i++;
+                }
+            }
+            continue;
+        }
+        if (c < 0x80) {
+            if (c == '\r' || c == 0x7f || (c < 0x20 && c != '\n' && c != '\t')) { i++; continue; }
+            sb_putc(b, (char)c);
+            i++;
+            continue;
+        }
+        size_t len = utf8_seq_len(p + i, n - i);
+        if (len == 2 && c == 0xC2 && p[i + 1] >= 0x80 && p[i + 1] <= 0x9F) { i += 2; continue; }   /* UTF-8 C1 control */
+        if (len > 0) {
+            sb_append(b, s + i, len);
+            i += len;
+            continue;
+        }
+        /* invalid UTF-8 byte: skip raw 8-bit C1 sequence bodies too */
+        if (c == 0x9B) {   /* C1 CSI */
+            i++;
+            while (i < n && (p[i] < 0x40 || p[i] > 0x7e)) i++;
+            if (i < n) i++;
+        } else if (c == 0x9D || c == 0x90 || c == 0x9E || c == 0x9F || c == 0x98) {   /* C1 OSC/DCS/PM/APC/SOS */
+            i++;
+            while (i < n) {
+                if (p[i] == 0x07 || p[i] == 0x9c) { i++; break; }
+                if (p[i] == 0x1b && i + 1 < n && p[i + 1] == '\\') { i += 2; break; }
+                i++;
+            }
+        } else {
+            i++;
+        }
+    }
+}
+
 void agent_log_add(sbuf *log, const char *text, size_t cap) {
     static const char NOTE[] = "… earlier lines dropped\n";
     size_t nl = strlen(NOTE);
-    sbuf plain; sb_init(&plain);
-    for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
-        if (*p == 27) {   /* ESC [ params final, or ESC x */
-            if (!p[1]) break;
-            if (p[1] == '[') { p += 2; while (*p && (*p < 0x40 || *p > 0x7e)) p++; if (!*p) break; }
-            else p++;
-            continue;
-        }
-        if (*p == '\r' || *p == 0x7f || (*p < 0x20 && *p != '\n' && *p != '\t')) continue;
-        sb_append(&plain, (const char *)p, 1);
-    }
-    sb_append(log, plain.data ? plain.data : "", plain.len);
-    sb_free(&plain);
+    if (text) sb_put_sanitized(log, text, strlen(text));
     if (log->len <= cap) return;
     size_t keep = cap > nl ? cap - nl : 0;   /* what stays, the note included, is at most cap */
     size_t cut = log->len - keep;            /* at least one byte goes */
@@ -2823,7 +2967,14 @@ void ratelimit_header(ratelimit_info *rl, const char *line, size_t n) {
         if (!strcmp(what + 9, "limit")) slot = &rl->req_lim; else if (!strcmp(what + 9, "remaining")) slot = &rl->req_rem;
     } else if (!strncmp(what, "input-tokens-", 13)) {
         if (!strcmp(what + 13, "limit")) slot = &rl->in_lim; else if (!strcmp(what + 13, "remaining")) slot = &rl->in_rem;
-        else if (!strcmp(what + 13, "reset")) { snprintf(rl->reset, sizeof rl->reset, "%.39s", val); rl->have = true; return; }
+        else if (!strcmp(what + 13, "reset")) {
+            size_t o = 0;
+            for (const unsigned char *q = (const unsigned char *)val; *q && o + 1 < sizeof rl->reset; q++)
+                if (*q >= 0x20 && *q < 0x7f) rl->reset[o++] = (char)*q;
+            rl->reset[o] = 0;
+            rl->have = true;
+            return;
+        }
     } else if (!strncmp(what, "output-tokens-", 14)) {
         if (!strcmp(what + 14, "limit")) slot = &rl->out_lim; else if (!strcmp(what + 14, "remaining")) slot = &rl->out_rem;
     }
@@ -3001,4 +3152,73 @@ char *suggest_clean(const char *raw, bool cut) {
     }
     sb_free(&b);
     return out;
+}
+
+/* ---------- shared embedding helpers (ollama.c, provider.c) ---------- */
+char *embed_build_request(const char *model, const char *const *inputs, int n) {
+    cJSON *req = cJSON_CreateObject();
+    cJSON_AddStringToObject(req, "model", model ? model : "");
+    cJSON *arr = cJSON_AddArrayToObject(req, "input");
+    for (int i = 0; i < n; i++) cJSON_AddItemToArray(arr, cJSON_CreateString(inputs[i] ? inputs[i] : ""));
+    char *body = cJSON_PrintUnformatted(req);
+    cJSON_Delete(req);
+    return body;
+}
+
+int embed_normalize_rows(cJSON *rows, int expected, bool indexed, float **vecs_out, int *dim_out, char *err, size_t err_n) {
+    *vecs_out = NULL; *dim_out = 0;
+    if (!cJSON_IsArray(rows) || expected <= 0 || cJSON_GetArraySize(rows) != expected) {
+        if (err && err_n) snprintf(err, err_n, "expected %d embeddings, got %d", expected, cJSON_IsArray(rows) ? cJSON_GetArraySize(rows) : 0);
+        return -1;
+    }
+    cJSON *first = cJSON_GetArrayItem(rows, 0);
+    cJSON *femb = indexed ? (first ? cJSON_GetObjectItemCaseSensitive(first, "embedding") : NULL) : first;
+    int dim = cJSON_IsArray(femb) ? cJSON_GetArraySize(femb) : 0;
+    if (dim <= 0 || dim > 8192) {
+        if (err && err_n) snprintf(err, err_n, "invalid embedding dimension %d", dim);
+        return -1;
+    }
+    if ((size_t)expected > SIZE_MAX / (size_t)dim / sizeof(float)) {
+        if (err && err_n) snprintf(err, err_n, "embedding matrix too large");
+        return -1;
+    }
+    float *buf = xmalloc(sizeof(float) * (size_t)expected * (size_t)dim);
+    bool *seen = indexed ? xmalloc(sizeof(bool) * (size_t)expected) : NULL;
+    if (seen) memset(seen, 0, sizeof(bool) * (size_t)expected);
+    for (int i = 0; i < expected; i++) {
+        cJSON *item = cJSON_GetArrayItem(rows, i);
+        int slot = i;
+        cJSON *emb = item;
+        if (indexed) {
+            cJSON *idxv = item ? cJSON_GetObjectItemCaseSensitive(item, "index") : NULL;
+            if (idxv) {
+                if (!cJSON_IsNumber(idxv) || !isfinite(idxv->valuedouble) || idxv->valuedouble < 0 || idxv->valuedouble >= expected) slot = -1;
+                else slot = (int)idxv->valuedouble;
+            }
+            emb = item ? cJSON_GetObjectItemCaseSensitive(item, "embedding") : NULL;
+        }
+        if (slot < 0 || slot >= expected || (seen && seen[slot]) || !cJSON_IsArray(emb) || cJSON_GetArraySize(emb) != dim) {
+            if (err && err_n) snprintf(err, err_n, indexed ? "malformed embedding entry %d" : "embedding %d has mismatched dimension", i);
+            free(seen); free(buf);
+            return -1;
+        }
+        if (seen) seen[slot] = true;
+        float *dst = buf + (size_t)slot * (size_t)dim;
+        double norm2 = 0.0;
+        int k = 0;
+        cJSON *v;
+        cJSON_ArrayForEach(v, emb) {
+            float fv = cJSON_IsNumber(v) && isfinite(v->valuedouble) ? (float)v->valuedouble : 0.0f;
+            dst[k++] = fv;
+            norm2 += (double)fv * (double)fv;
+        }
+        if (norm2 > 1e-12) {
+            float inv = (float)(1.0 / sqrt(norm2));
+            for (k = 0; k < dim; k++) dst[k] *= inv;
+        }
+    }
+    free(seen);
+    *vecs_out = buf;
+    *dim_out = dim;
+    return 0;
 }

@@ -9,6 +9,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,8 +17,11 @@
 #include <time.h>
 #include <unistd.h>
 
+#define HTTP_DEFAULT_IDLE_MS (600 * 1000)
+#define HTTP_MAX_BODY (64u * 1024u * 1024u)
+
 int http_interrupt_fd = -1;
-int http_idle_timeout_ms = 600 * 1000;
+int http_idle_timeout_ms = HTTP_DEFAULT_IDLE_MS;
 int (*http_interrupt_check)(void) = NULL;
 http_idle_cb http_idle = NULL;
 void *http_idle_ud = NULL;
@@ -29,21 +33,31 @@ typedef struct {
     sbuf *out;
     sbuf linebuf;
     int abort;
+    int too_big;
 } body_sink;
 
 static void sink_deliver(body_sink *s, const char *p, size_t n) {
     if (s->abort) return;
-    if (!s->cb) { if (s->out) sb_append(s->out, p, n); return; }
+    if (!s->cb) {
+        if (s->out) {
+            if (n > HTTP_MAX_BODY || s->out->len > HTTP_MAX_BODY - n) { s->too_big = 1; s->abort = 1; return; }
+            sb_append(s->out, p, n);
+        }
+        return;
+    }
     for (size_t i = 0; i < n; i++) {
         if (p[i] == '\n') {
             if (s->cb(s->linebuf.data ? s->linebuf.data : "", s->linebuf.len, s->ud)) { s->abort = 1; return; }
             sb_clear(&s->linebuf);
-        } else sb_putc(&s->linebuf, p[i]);
+        } else {
+            if (s->linebuf.len >= HTTP_MAX_BODY) { s->too_big = 1; s->abort = 1; return; }
+            sb_putc(&s->linebuf, p[i]);
+        }
     }
 }
 static void sink_finish(body_sink *s) {
     if (!s->abort && s->cb && s->linebuf.len) {
-        s->cb(s->linebuf.data, s->linebuf.len, s->ud);
+        if (s->cb(s->linebuf.data, s->linebuf.len, s->ud)) s->abort = 1;
         sb_clear(&s->linebuf);
     }
 }
@@ -96,7 +110,9 @@ typedef struct {
 } xfer;
 
 static size_t on_body(char *p, size_t size, size_t n, void *ud) {
-    xfer *x = ud; size_t len = size * n;
+    xfer *x = ud;
+    if (size && n > SIZE_MAX / size) return 0;
+    size_t len = size * n;
     x->last_rx = now_ms();
     sink_deliver(&x->sink, p, len);
     return x->sink.abort ? 0 : len;   /* anything but len: libcurl stops the transfer */
@@ -113,26 +129,58 @@ static bool curl_ready(void) {
     return state > 0;
 }
 
-/* Ctrl-C among the keys typed, for callers that did not set http_interrupt_check */
-static int ctrl_c_pending(void) {
-    unsigned char kb[64]; ssize_t k = read(http_interrupt_fd, kb, sizeof kb);
-    for (ssize_t i = 0; i < k; i++) if (kb[i] == 3) return 1;
-    return 0;
+static bool header_has_crlf(const char *s) {
+    return s && (strchr(s, '\r') || strchr(s, '\n'));
+}
+
+static bool slist_push(struct curl_slist **list, const char *hdr) {
+    struct curl_slist *n = curl_slist_append(*list, hdr);
+    if (!n) return false;
+    *list = n;
+    return true;
+}
+
+static void curl_err_fmt(CURLcode cc, long code, const char *errbuf, char *out, size_t n) {
+    const char *why = (errbuf && errbuf[0]) ? errbuf : curl_easy_strerror(cc);
+    if (cc == CURLE_GOT_NOTHING) snprintf(out, n, "empty response from server");
+    else if (cc == CURLE_COULDNT_CONNECT || cc == CURLE_COULDNT_RESOLVE_HOST || cc == CURLE_COULDNT_RESOLVE_PROXY || (cc == CURLE_OPERATION_TIMEDOUT && !code))
+        snprintf(out, n, "%s%s", strcasestr(why, "connect") ? "" : "cannot connect: ", why);
+    else if (cc == CURLE_PEER_FAILED_VERIFICATION || cc == CURLE_SSL_CONNECT_ERROR || cc == CURLE_SSL_CACERT_BADFILE || cc == CURLE_SSL_CERTPROBLEM)
+        snprintf(out, n, "TLS: %s", why);
+    else snprintf(out, n, "%s", why);
 }
 
 /* What every request sets on its handle, whoever runs it: the URL, the headers (returned, to be
  * freed when the transfer is over), the protocols, the proxy and CA rules, the body. It reads the
- * environment, so it is called on the main thread — also for a request a thread then performs. */
-static struct curl_slist *easy_setup(CURL *h, const char *url, const char *method, const char *body, size_t body_len, bool gzipped,
-                                     const char *const *extra, char *errbuf) {
-    struct curl_slist *hdrs = curl_slist_append(NULL, "Accept: application/json");
-    if (body) hdrs = curl_slist_append(hdrs, "Content-Type: application/json");
-    if (body && gzipped) hdrs = curl_slist_append(hdrs, "Content-Encoding: gzip");
-    hdrs = curl_slist_append(hdrs, "Expect:");              /* no 100-continue round trip for a big brief */
-    /* a server that serves one connection at a time (a test's) is not held up; over TLS the
-     * connection may be HTTP/2, where the header is not allowed (FORBID_REUSE closes it anyway) */
-    if (strncasecmp(url, "https://", 8)) hdrs = curl_slist_append(hdrs, "Connection: close");
-    for (const char *const *e = extra; e && *e; e++) hdrs = curl_slist_append(hdrs, *e);
+ * environment, so it is called on the main thread — also for a request a thread then performs.
+ * Returns false on invalid headers (CRLF) or OOM, with errbuf filled. */
+static bool easy_setup(CURL *h, const char *url, const char *method, const char *body, size_t body_len, bool gzipped,
+                       const char *const *extra, char *errbuf, struct curl_slist **hdrs_out) {
+    *hdrs_out = NULL;
+    struct curl_slist *hdrs = NULL;
+    if (!slist_push(&hdrs, "Accept: application/json") ||
+        (body && !slist_push(&hdrs, "Content-Type: application/json")) ||
+        (body && gzipped && !slist_push(&hdrs, "Content-Encoding: gzip")) ||
+        !slist_push(&hdrs, "Expect:") ||
+        /* a server that serves one connection at a time (a test's) is not held up; over TLS the
+         * connection may be HTTP/2, where the header is not allowed (FORBID_REUSE closes it anyway) */
+        (strncasecmp(url, "https://", 8) && !slist_push(&hdrs, "Connection: close"))) {
+        curl_slist_free_all(hdrs);
+        snprintf(errbuf, CURL_ERROR_SIZE, "out of memory building HTTP headers");
+        return false;
+    }
+    for (const char *const *e = extra; e && *e; e++) {
+        if (header_has_crlf(*e)) {
+            curl_slist_free_all(hdrs);
+            snprintf(errbuf, CURL_ERROR_SIZE, "refused HTTP header containing CR/LF");
+            return false;
+        }
+        if (!slist_push(&hdrs, *e)) {
+            curl_slist_free_all(hdrs);
+            snprintf(errbuf, CURL_ERROR_SIZE, "out of memory building HTTP headers");
+            return false;
+        }
+    }
 
     char ua[64]; snprintf(ua, sizeof ua, "corbienest/%s", CORBIE_VERSION);
     curl_easy_setopt(h, CURLOPT_URL, url);
@@ -149,10 +197,13 @@ static struct curl_slist *easy_setup(CURL *h, const char *url, const char *metho
     curl_easy_setopt(h, CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
 #endif
     /* the proxy variables are honoured, but never for this machine: a local Ollama is not
-     * something to send through a corporate proxy */
+     * something to send through a corporate proxy (built dynamically so long NO_PROXY cannot drop localhost) */
     const char *np = getenv("no_proxy"); if (!np || !*np) np = getenv("NO_PROXY");
-    char noproxy[1024]; snprintf(noproxy, sizeof noproxy, "%s%slocalhost,127.0.0.1,::1", np && *np ? np : "", np && *np ? "," : "");
-    curl_easy_setopt(h, CURLOPT_NOPROXY, noproxy);
+    sbuf noproxy; sb_init(&noproxy);
+    if (np && *np) { sb_puts(&noproxy, np); sb_putc(&noproxy, ','); }
+    sb_puts(&noproxy, "localhost,127.0.0.1,::1");
+    curl_easy_setopt(h, CURLOPT_NOPROXY, noproxy.data);
+    sb_free(&noproxy);
     /* where the trusted certificates are, the way the curl program is told (a private CA, a test's own) */
     const char *ca = getenv("CURL_CA_BUNDLE"); if (!ca || !*ca) ca = getenv("SSL_CERT_FILE");
     if (ca && *ca) curl_easy_setopt(h, CURLOPT_CAINFO, ca);
@@ -163,7 +214,8 @@ static struct curl_slist *easy_setup(CURL *h, const char *url, const char *metho
     if (strcmp(method, "GET") && strcmp(method, "POST")) curl_easy_setopt(h, CURLOPT_CUSTOMREQUEST, method);
     else if (!strcmp(method, "GET") && !body) curl_easy_setopt(h, CURLOPT_HTTPGET, 1L);
 
-    return hdrs;
+    *hdrs_out = hdrs;
+    return true;
 }
 
 /* The settings of a request are globals (http_headers, http_idle, …), so one must not be started
@@ -172,17 +224,26 @@ static int g_http_depth = 0;
 bool http_busy(void) { return g_http_depth > 0; }
 void http_busy_hold(bool on) { g_http_depth += on ? 1 : -1; }
 
-int http_request(const char *base_url, const char *method, const char *path,
-                 const char *body, sbuf *out, http_line_cb line_cb, void *ud,
-                 http_result *res) {
-    return http_request_bytes(base_url, method, path, body, body ? strlen(body) : 0, false, out, line_cb, ud, res);
+int http_request_opts(const char *base_url, const char *method, const char *path,
+                      const char *body, sbuf *out, http_line_cb line_cb, void *ud,
+                      const http_opts *opts, http_result *res) {
+    return http_request_bytes_opts(base_url, method, path, body, body ? strlen(body) : 0, false, out, line_cb, ud, opts, res);
 }
 
-int http_request_bytes(const char *base_url, const char *method, const char *path,
-                       const char *body, size_t body_len, bool gzipped, sbuf *out, http_line_cb line_cb, void *ud,
-                       http_result *res) {
+int http_request_bytes_opts(const char *base_url, const char *method, const char *path,
+                            const char *body, size_t body_len, bool gzipped, sbuf *out,
+                            http_line_cb line_cb, void *ud, const http_opts *opts,
+                            http_result *res) {
     memset(res, 0, sizeof *res);
     if (!curl_ready()) { snprintf(res->err, sizeof res->err, "libcurl could not be initialised"); return -1; }
+    http_opts def = { .interrupt_fd = -1, .idle_timeout_ms = HTTP_DEFAULT_IDLE_MS };
+    const http_opts *o = opts ? opts : &def;
+    int int_fd = o->interrupt_fd;
+    int idle_ms = o->idle_timeout_ms > 0 ? o->idle_timeout_ms : HTTP_DEFAULT_IDLE_MS;
+    int (*int_check)(void) = o->interrupt_check;
+    http_idle_cb idle_fn = o->idle;
+    void *idle_ud = o->idle_ud;
+
     CURL *h = curl_easy_init();
     CURLM *m = curl_multi_init();
     if (!h || !m) { if (h) curl_easy_cleanup(h); if (m) curl_multi_cleanup(m); snprintf(res->err, sizeof res->err, "libcurl could not be initialised"); return -1; }
@@ -192,7 +253,14 @@ int http_request_bytes(const char *base_url, const char *method, const char *pat
     xfer x; memset(&x, 0, sizeof x);
     x.sink.cb = line_cb; x.sink.ud = ud; x.sink.out = out; sb_init(&x.sink.linebuf);
 
-    struct curl_slist *hdrs = easy_setup(h, url, method, body, body_len, gzipped, http_headers, errbuf);
+    struct curl_slist *hdrs = NULL;
+    if (!easy_setup(h, url, method, body, body_len, gzipped, o->headers, errbuf, &hdrs)) {
+        snprintf(res->err, sizeof res->err, "%s", errbuf);
+        curl_easy_cleanup(h); curl_multi_cleanup(m);
+        free(url); sb_free(&x.sink.linebuf);
+        g_http_depth--;
+        return -1;
+    }
     curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, on_body);
     curl_easy_setopt(h, CURLOPT_WRITEDATA, &x);
     curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, on_header);
@@ -208,16 +276,23 @@ int http_request_bytes(const char *base_url, const char *method, const char *pat
         CURLMcode mc = curl_multi_perform(m, &running);
         if (mc != CURLM_OK) { snprintf(res->err, sizeof res->err, "libcurl: %s", curl_multi_strerror(mc)); rv = -1; break; }
         if (!running || x.sink.abort) break;
-        struct curl_waitfd w = { http_interrupt_fd, CURL_WAIT_POLLIN, 0 };
-        bool watch = http_interrupt_fd >= 0;
+        struct curl_waitfd w = { int_fd, CURL_WAIT_POLLIN, 0 };
+        bool watch = int_fd >= 0;
         mc = curl_multi_poll(m, watch ? &w : NULL, watch ? 1u : 0u, 100, NULL);
         if (mc != CURLM_OK) { snprintf(res->err, sizeof res->err, "libcurl: %s", curl_multi_strerror(mc)); rv = -1; break; }
-        if (watch && (w.revents & CURL_WAIT_POLLIN) && (http_interrupt_check ? http_interrupt_check() : ctrl_c_pending())) { interrupted = true; break; }
+        if (watch && (w.revents & CURL_WAIT_POLLIN)) {
+            int hit = int_check ? int_check() : 0;
+            if (!int_check) {
+                unsigned char kb[64]; ssize_t k = read(int_fd, kb, sizeof kb);
+                for (ssize_t i = 0; i < k; i++) if (kb[i] == 3) { hit = 1; break; }
+            }
+            if (hit) { interrupted = true; break; }
+        }
         long long t = now_ms();
         /* the idle callback runs when the server has been quiet for 100 ms, as it always has:
          * while text streams in, the spinner is not drawn over it */
-        if (t - (x.last_rx > last_tick ? x.last_rx : last_tick) >= 100) { if (http_idle) http_idle(http_idle_ud); last_tick = t; }
-        if (t - x.last_rx >= http_idle_timeout_ms) { silent = true; break; }
+        if (t - (x.last_rx > last_tick ? x.last_rx : last_tick) >= 100) { if (idle_fn) idle_fn(idle_ud); last_tick = t; }
+        if (t - x.last_rx >= idle_ms) { silent = true; break; }
     }
     if (!running && rv == 0) {
         int left; CURLMsg *msg;
@@ -226,26 +301,38 @@ int http_request_bytes(const char *base_url, const char *method, const char *pat
     long code = 0; curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
     res->status = (int)code;
     res->rl = x.rl;
+    if (rv == 0 && !interrupted && !x.sink.abort && !silent && cc == CURLE_OK) sink_finish(&x.sink);
     if (rv != 0) {}
+    else if (x.sink.too_big) { snprintf(res->err, sizeof res->err, "response exceeded %u bytes", (unsigned)HTTP_MAX_BODY); rv = -1; }
     else if (interrupted || x.sink.abort) res->aborted = true;
-    else if (silent) { snprintf(res->err, sizeof res->err, "recv: timed out — the server sent nothing for %d s", http_idle_timeout_ms / 1000); rv = -1; }
-    else if (cc != CURLE_OK) {
-        const char *why = errbuf[0] ? errbuf : curl_easy_strerror(cc);
-        if (cc == CURLE_GOT_NOTHING) snprintf(res->err, sizeof res->err, "empty response from server");
-        else if (cc == CURLE_COULDNT_CONNECT || cc == CURLE_COULDNT_RESOLVE_HOST || cc == CURLE_COULDNT_RESOLVE_PROXY || (cc == CURLE_OPERATION_TIMEDOUT && !code))
-            snprintf(res->err, sizeof res->err, "%s%s", strcasestr(why, "connect") ? "" : "cannot connect: ", why);
-        else if (cc == CURLE_PEER_FAILED_VERIFICATION || cc == CURLE_SSL_CONNECT_ERROR || cc == CURLE_SSL_CACERT_BADFILE || cc == CURLE_SSL_CERTPROBLEM)
-            snprintf(res->err, sizeof res->err, "TLS: %s", why);
-        else snprintf(res->err, sizeof res->err, "%s", why);
-        rv = -1;
-    }
-    if (rv == 0 && !res->aborted) sink_finish(&x.sink);
+    else if (silent) { snprintf(res->err, sizeof res->err, "recv: timed out — the server sent nothing for %d s", idle_ms / 1000); rv = -1; }
+    else if (cc != CURLE_OK) { curl_err_fmt(cc, code, errbuf, res->err, sizeof res->err); rv = -1; }
     curl_multi_remove_handle(m, h);
     curl_easy_cleanup(h); curl_multi_cleanup(m);
     curl_slist_free_all(hdrs);
     free(url); sb_free(&x.sink.linebuf);
     g_http_depth--;
     return rv;
+}
+
+int http_request(const char *base_url, const char *method, const char *path,
+                 const char *body, sbuf *out, http_line_cb line_cb, void *ud,
+                 http_result *res) {
+    return http_request_bytes(base_url, method, path, body, body ? strlen(body) : 0, false, out, line_cb, ud, res);
+}
+
+int http_request_bytes(const char *base_url, const char *method, const char *path,
+                       const char *body, size_t body_len, bool gzipped, sbuf *out, http_line_cb line_cb, void *ud,
+                       http_result *res) {
+    http_opts o = {
+        .interrupt_fd = http_interrupt_fd,
+        .idle_timeout_ms = http_idle_timeout_ms,
+        .interrupt_check = http_interrupt_check,
+        .idle = http_idle,
+        .idle_ud = http_idle_ud,
+        .headers = http_headers,
+    };
+    return http_request_bytes_opts(base_url, method, path, body, body_len, gzipped, out, line_cb, ud, &o, res);
 }
 
 /* ---------- requests on a thread of their own ----------
@@ -276,9 +363,17 @@ static size_t job_header(char *p, size_t size, size_t n, void *ud) {
     return size * n;
 }
 static size_t job_body(char *p, size_t size, size_t n, void *ud) {
-    http_job *j = ud; size_t len = size * n;
-    if (j->len + len + 1 > j->cap) {
-        size_t cap = j->cap ? j->cap * 2 : 16384; while (cap < j->len + len + 1) cap *= 2;
+    http_job *j = ud;
+    if (size && n > SIZE_MAX / size) return 0;
+    size_t len = size * n;
+    if (len > HTTP_MAX_BODY || j->len > HTTP_MAX_BODY - len) return 0;
+    size_t need = j->len + len + 1;
+    if (need > j->cap) {
+        size_t cap = j->cap ? j->cap : 16384;
+        while (cap < need) {
+            if (cap > SIZE_MAX / 2) { cap = need; break; }
+            cap *= 2;
+        }
         char *d = realloc(j->data, cap);
         if (!d) return 0;
         j->data = d; j->cap = cap;
@@ -312,11 +407,7 @@ static void *job_run(void *ud) {
 }
 
 http_job *http_job_start(const char *base_url, const char *path, const char *body, const char *const *headers) {
-    return http_job_start_bytes(base_url, path, body, body ? strlen(body) : 0, false, headers);
-}
-
-http_job *http_job_start_bytes(const char *base_url, const char *path, const char *body, size_t body_len, bool gzipped, const char *const *headers) {
-    return http_job_start_retry(base_url, path, body, body_len, gzipped, headers, false);
+    return http_job_start_retry(base_url, path, body, body ? strlen(body) : 0, false, headers, false);
 }
 
 http_job *http_job_start_retry(const char *base_url, const char *path, const char *body, size_t body_len, bool gzipped, const char *const *headers, bool retry) {
@@ -332,7 +423,10 @@ http_job *http_job_start_retry(const char *base_url, const char *path, const cha
     if (!j->body) { curl_easy_cleanup(j->h); free(j->url); free(j); return NULL; }
     if (j->body_len) memcpy(j->body, body, j->body_len);
     j->body[j->body_len] = 0;
-    j->hdrs = easy_setup(j->h, j->url, "POST", j->body, j->body_len, gzipped, headers, j->errbuf);
+    if (!easy_setup(j->h, j->url, "POST", j->body, j->body_len, gzipped, headers, j->errbuf, &j->hdrs)) {
+        curl_easy_cleanup(j->h); free(j->url); free(j->body); free(j);
+        return NULL;
+    }
     curl_easy_setopt(j->h, CURLOPT_WRITEFUNCTION, job_body);
     curl_easy_setopt(j->h, CURLOPT_WRITEDATA, j);
     curl_easy_setopt(j->h, CURLOPT_HEADERFUNCTION, job_header);
@@ -362,13 +456,7 @@ int http_job_finish(http_job *j, sbuf *out, http_result *res) {
     res->status = (int)code;
     res->rl = j->rl;
     if (atomic_load(&j->cancel)) res->aborted = true;
-    else if (j->cc != CURLE_OK) {
-        const char *why = j->errbuf[0] ? j->errbuf : curl_easy_strerror(j->cc);
-        if (j->cc == CURLE_GOT_NOTHING) snprintf(res->err, sizeof res->err, "empty response from server");
-        else if (j->cc == CURLE_COULDNT_CONNECT || j->cc == CURLE_COULDNT_RESOLVE_HOST) snprintf(res->err, sizeof res->err, "%s%s", strcasestr(why, "connect") ? "" : "cannot connect: ", why);
-        else snprintf(res->err, sizeof res->err, "%s", why);
-        rv = -1;
-    } else if (out && j->data) sb_append(out, j->data, j->len);
+    else if (j->cc != CURLE_OK) { curl_err_fmt(j->cc, code, j->errbuf, res->err, sizeof res->err); rv = -1; } else if (out && j->data) sb_append(out, j->data, j->len);
     curl_slist_free_all(j->hdrs); curl_easy_cleanup(j->h);
     free(j->url); free(j->body); free(j->data); free(j);
     return rv;

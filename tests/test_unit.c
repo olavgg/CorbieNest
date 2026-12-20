@@ -4650,6 +4650,142 @@ static void test_tools_hardening(void) {
     CHECK(system(rmcmd) == 0);
 }
 
+static void test_net_util_fixes(void) {
+    char err[256] = "";
+    /* provider_host_url_ok: reject |, whitespace, control chars */
+    CHECK(!provider_host_url_ok("https://example.com/v1|ANTHROPIC_API_KEY", err, sizeof err));
+    CHECK(!provider_host_url_ok("https://example.com/v1\nmode=auto", err, sizeof err));
+    CHECK(!provider_host_url_ok("https://example.com/v1\rmode=auto", err, sizeof err));
+    CHECK(!provider_host_url_ok("https://example.com/v1\tfoo", err, sizeof err));
+    CHECK(!provider_host_url_ok("https://example.com/v1\x1b[31m", err, sizeof err));
+
+    /* error_detail redaction: multiple occurrences and vendor key formats */
+    chat_stats st; memset(&st, 0, sizeof st);
+    char *rep = provider_parse_reply("openai:gpt-5.2",
+        "{\"error\":{\"message\":\"Bad key provided: sk-proj-1234567890abcd. Also key provided: sk-ant-999999999999. Bearer abcdefgh12345678 and AIzaSyD1234567890123456789\"}}",
+        401, &st, err, sizeof err);
+    CHECK(!rep && !strstr(err, "1234567890abcd") && !strstr(err, "999999999999") && !strstr(err, "abcdefgh12345678") && !strstr(err, "AIzaSyD"));
+
+    /* provider_request_body NULL mi safety */
+    provider_request rq = { .system = "sys", .user = "hi", .max_tokens = 100, .effort = "high" };
+    char *b_cc = provider_request_body("openai:gpt-5.2", NULL, &rq);
+    CHECK(b_cc != NULL); free(b_cc);
+    char *b_an = provider_request_body("anthropic:claude-opus-5", NULL, &rq);
+    CHECK(b_an != NULL); free(b_an);
+
+    /* provider_parse_reply st == NULL safety + CC cache_write_tokens */
+    rep = provider_parse_reply("openai:gpt-5.2",
+        "{\"choices\":[{\"message\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":30,\"cache_write_tokens\":15}}}",
+        200, NULL, err, sizeof err);
+    CHECK(rep && !strcmp(rep, "ok")); free(rep);
+    memset(&st, 0, sizeof st);
+    rep = provider_parse_reply("openai:gpt-5.2",
+        "{\"choices\":[{\"message\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":30,\"cache_write_tokens\":15}}}",
+        200, &st, err, sizeof err);
+    CHECK(rep && st.prompt_tokens == 100 && st.eval_tokens == 20 && st.cache_read == 30 && st.cache_write == 15); free(rep);
+
+    /* Orphaned tool result demoted to user text in Chat Completions */
+    cJSON *msgs = cJSON_CreateArray();
+    cJSON *tm = cJSON_CreateObject();
+    cJSON_AddStringToObject(tm, "role", "tool");
+    cJSON_AddStringToObject(tm, "tool_name", "bash");
+    cJSON_AddStringToObject(tm, "content", "output");
+    cJSON_AddItemToArray(msgs, tm);
+    char *tb = provider_turn_body("openai:gpt-5.2", NULL, msgs, NULL, 100, NULL, false, -1, false);
+    CHECK(tb && strstr(tb, "\"role\":\"user\"") && !strstr(tb, "\"role\":\"tool\""));
+    free(tb);
+    cJSON_Delete(msgs);
+
+    /* Long tool call ID (>48 bytes) preserved without truncation */
+    const char *long_id = "call_0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    sbuf stream; sb_init(&stream);
+    sb_printf(&stream, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"%s\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\"}}]}}]}\n", long_id);
+    sb_puts(&stream, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"ls\\\"}\"}}]}}]}\n");
+    sb_puts(&stream, "data: [DONE]\n");
+    cJSON *smsg = provider_stream_parse(stream.data, &st, err, sizeof err);
+    sb_free(&stream);
+    CHECK(smsg != NULL);
+    cJSON *stcs = cJSON_GetObjectItemCaseSensitive(smsg, "tool_calls");
+    cJSON *stc0 = stcs ? cJSON_GetArrayItem(stcs, 0) : NULL;
+    CHECK(stc0 && !strcmp(json_str(stc0, "id", ""), long_id));
+    cJSON_Delete(smsg);
+
+    /* url_hostname stops at backslash */
+    char hn[128] = "";
+    CHECK(url_hostname("http://169.254.169.254\\@example.com/", hn, sizeof hn) && !strcmp(hn, "169.254.169.254"));
+    CHECK(!url_ok("http://169.254.169.254\\@example.com/"));
+
+    /* html_to_text / search_results_text: bounds, entities, protocol check, short engine_url */
+    const char raw_html[] = { '<', 'p', '>', 'a', '&', '#', 'x', '1', 'b', ';', 'b', '&', '#', 'x', 'D', '8', '0', '0', ';', 'c', '<', 'b', 'l' }; /* intentionally NOT NUL-terminated */
+    char *ht = html_to_text(raw_html, sizeof raw_html, "https://example.com");
+    CHECK(ht && !strchr(ht, 0x1b) && utf8_ok(ht, strlen(ht)));
+    free(ht);
+    static const char html2[] = "<html><head><meta></head><body><svg><title>WRONG</title></svg><a href=\"//evil.com/x\">go</a><a href=\"httpfoo:bar\">bad</a></body></html>";
+    ht = html_to_text(html2, sizeof html2 - 1, "https://ok.example");
+    CHECK(ht && !strstr(ht, "WRONG") && strstr(ht, "https://evil.com/x") && !strstr(ht, "ok.example//evil") && !strstr(ht, "httpfoo:bar"));
+    free(ht);
+    int scnt = 0;
+    char *sr = search_results_text("<a href=\"httpfoo:x\">bad</a>", 27, "http:", 5, &scnt);
+    CHECK(sr && scnt == 0);
+    free(sr);
+
+    /* shell_escape & sh_quote_single */
+    char *esc = shell_escape(NULL); CHECK_STR(esc, ""); free(esc);
+    esc = shell_escape("a\nb"); CHECK_STR(esc, "a'\n'b"); free(esc);
+    char *sq = sh_quote_single("it's a\ntest"); CHECK_STR(sq, "'it'\\''s a\ntest'"); free(sq);
+    sq = sh_quote_single(NULL); CHECK_STR(sq, "''"); free(sq);
+
+    /* sb_put_sanitized & agent_log_add: strip OSC/DCS/APC/C1 */
+    sbuf sb; sb_init(&sb);
+    const char dirty[] = "A\x1b]0;TITLE\x07B\x1b]52;c;abcd\x1b\\C\x1bP123\x1b\\D\xc2\x9b" "31mE\x9b" "32mF\x9d" "0;X\x07G\r\nH\tI";
+    sb_put_sanitized(&sb, dirty, sizeof dirty - 1);
+    CHECK(sb.data && !strstr(sb.data, "TITLE") && !strstr(sb.data, "abcd") && !strstr(sb.data, "123") && !strstr(sb.data, "0;X") && !strchr(sb.data, '\r') && strstr(sb.data, "\nH\tI"));
+    sb_free(&sb);
+    sb_init(&sb);
+    agent_log_add(&sb, "hi\x1b]0;evil\x07\x9b" "31m!\n", 1024);
+    CHECK(sb.data && !strstr(sb.data, "evil") && !strchr(sb.data, 0x1b) && !strchr(sb.data, 0x9b));
+    sb_free(&sb);
+
+    /* ratelimit_header strips control chars from reset */
+    ratelimit_info rl; memset(&rl, 0, sizeof rl);
+    const char rlh[] = "anthropic-ratelimit-input-tokens-reset: 2026-12-20T12:34:56\x1b[31mZ\r\n";
+    ratelimit_header(&rl, rlh, sizeof rlh - 1);
+    CHECK(rl.have && !strchr(rl.reset, 0x1b) && strstr(rl.reset, "2026-12-20T12:34:56"));
+
+    /* json_* helpers */
+    cJSON *jo = cJSON_Parse("{\"s\":\"hi\",\"n\":42,\"big\":1e30,\"sub\":{\"k\":1}}");
+    CHECK_STR(json_str(jo, "s", "d"), "hi");
+    CHECK_STR(json_str(jo, "n", "d"), "d");
+    CHECK(json_int(jo, "n", -1) == 42);
+    CHECK(json_int(jo, "big", -1) == -1);
+    CHECK(json_int(jo, "s", -1) == -1);
+    CHECK(json_obj(jo, "sub") != NULL && json_obj(jo, "s") == NULL);
+    cJSON_Delete(jo);
+
+    /* parse_text_tool_calls: unclosed <function> must not steal next function's params */
+    cJSON *tcs = parse_text_tool_calls("<function=first><function=second><parameter=x>1</parameter></function>");
+    CHECK(tcs && cJSON_GetArraySize(tcs) == 2);
+    cJSON *f0 = cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(tcs, 0), "function");
+    cJSON *f1 = cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(tcs, 1), "function");
+    CHECK(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(f0, "arguments")) == 0);
+    CHECK_STR(json_str(cJSON_GetObjectItemCaseSensitive(f1, "arguments"), "x", ""), "1");
+    cJSON_Delete(tcs);
+
+    /* parse_text_tool_calls keeps <function=NAME> inside a parameter value */
+    tcs = parse_text_tool_calls("<function=write_file><parameter=path>a.md</parameter><parameter=content>Use <function=NAME> syntax</parameter></function>");
+    CHECK(tcs && cJSON_GetArraySize(tcs) == 1);
+    cJSON *wf = cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(tcs, 0), "function");
+    CHECK_STR(json_str(wf, "name", ""), "write_file");
+    CHECK_STR(json_str(cJSON_GetObjectItemCaseSensitive(wf, "arguments"), "content", ""), "Use <function=NAME> syntax");
+    cJSON_Delete(tcs);
+
+    /* http_request_opts rejects CR/LF header injection */
+    const char *bad_hdrs[] = { "Authorization: Bearer abc\r\nX-Injected: 1", NULL };
+    http_opts ho = { .interrupt_fd = -1, .idle_timeout_ms = 1000, .headers = bad_hdrs };
+    http_result hres;
+    CHECK(http_request_opts("http://127.0.0.1:1", "GET", "/", NULL, NULL, NULL, NULL, &ho, &hres) != 0 && strstr(hres.err, "CR/LF"));
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     memset(&g_cfg, 0, sizeof g_cfg);
@@ -4659,7 +4795,7 @@ int main(void) {
         { "text_tool_calls", test_text_tool_calls }, { "tools", test_tools }, { "write preview", test_write_preview }, { "fold head", test_fold_head }, { "scrollback spill", test_sb_spill }, { "modes", test_modes },
         { "close button", test_close_x }, { "queue", test_queue }, { "skills", test_skills }, { "files", test_files }, { "http", test_http },
         { "web", test_web }, { "model_info", test_model_info }, { "transcript", test_transcript },
-        { "config merge", test_config_merge }, { "effort", test_effort }, { "suggest", test_suggest }, { "advisor", test_advisor }, { "provider", test_provider }, { "cc stream", test_cc_stream }, { "hosts", test_hosts }, { "base64", test_base64 }, { "gzip round trip", test_gzip_round_trip }, { "gzip verdicts", test_gzip_judge }, { "gzip setting", test_gzip_setting }, { "service tier", test_service_tier }, { "orchestrate", test_orchestrate }, { "workflow", test_workflow }, { "goal", test_goal }, { "agent log", test_agent_log }, { "strip", test_strip }, { "paste", test_paste }, { "paste more", test_paste_more }, { "wellformed", test_wellformed }, { "copy key", test_copy_key }, { "notcurses pure", test_nc_pure }, { "word wrap", test_wrap }, { "menu rows", test_menu_rows }, { "themes", test_theme }, { "title", test_title }, { "worktree", test_worktree }, { "repo index", test_repo_index }, { "codeindex lib", test_codeindex_lib }, { "tools hardening", test_tools_hardening },
+        { "config merge", test_config_merge }, { "effort", test_effort }, { "suggest", test_suggest }, { "advisor", test_advisor }, { "provider", test_provider }, { "cc stream", test_cc_stream }, { "hosts", test_hosts }, { "base64", test_base64 }, { "gzip round trip", test_gzip_round_trip }, { "gzip verdicts", test_gzip_judge }, { "gzip setting", test_gzip_setting }, { "service tier", test_service_tier }, { "orchestrate", test_orchestrate }, { "workflow", test_workflow }, { "goal", test_goal }, { "agent log", test_agent_log }, { "strip", test_strip }, { "paste", test_paste }, { "paste more", test_paste_more }, { "wellformed", test_wellformed }, { "copy key", test_copy_key }, { "notcurses pure", test_nc_pure }, { "word wrap", test_wrap }, { "menu rows", test_menu_rows }, { "themes", test_theme }, { "title", test_title }, { "worktree", test_worktree }, { "repo index", test_repo_index }, { "codeindex lib", test_codeindex_lib }, { "tools hardening", test_tools_hardening }, { "net util fixes", test_net_util_fixes },
     };
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
         int before = g_fail;

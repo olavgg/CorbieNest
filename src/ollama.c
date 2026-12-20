@@ -1,6 +1,7 @@
 /* Ollama /api/chat streaming client. */
 #define _GNU_SOURCE
 #include "common.h"
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,13 +27,6 @@ typedef struct {
     int spin_i;
 } chat_ctx;
 
-static double elapsed(struct timeval *t0) {
-    struct timeval t; gettimeofday(&t, NULL);
-    return (double)(t.tv_sec - t0->tv_sec) + (double)(t.tv_usec - t0->tv_usec) / 1e6;
-}
-
-static const char *SPIN[] = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
-
 bool ollama_quiet = false;
 char ollama_error[512];
 ollama_call_opts ollama_call = { .think = -1 };
@@ -53,10 +47,10 @@ static void on_idle(void *ud) {
     if (c->thinking_header && g_cfg.show_thinking) return;   /* thinking is being streamed visibly */
     c->spin_i = (c->spin_i + 1) % 10;
     if (c->think_tokens > 0)
-        printf("\r\x1b[2K" C_MAGENTA "%s" C_RESET C_DIM " thinking… (%d tokens, %.0fs)  " C_RESET "esc to interrupt", SPIN[c->spin_i], c->think_tokens, elapsed(&c->t0));
+        printf("\r\x1b[2K" C_MAGENTA "%s" C_RESET C_DIM " thinking… (%d tokens, %.0fs)  " C_RESET "esc to interrupt", spin_glyph(c->spin_i), c->think_tokens, timeval_elapsed(&c->t0));
     else
-        printf("\r\x1b[2K" C_ORANGE "%s" C_RESET C_DIM " %s… (%.0fs)  " C_RESET "esc to interrupt", SPIN[c->spin_i],
-               elapsed(&c->t0) > 8 ? "loading model / waiting" : "thinking", elapsed(&c->t0));
+        printf("\r\x1b[2K" C_ORANGE "%s" C_RESET C_DIM " %s… (%.0fs)  " C_RESET "esc to interrupt", spin_glyph(c->spin_i),
+               timeval_elapsed(&c->t0) > 8 ? "loading model / waiting" : "thinking", timeval_elapsed(&c->t0));
     fflush(stdout);
     c->spinner_shown = true;
 }
@@ -86,7 +80,7 @@ static int on_line(const char *line, size_t len, void *ud) {
         cJSON *ct = cJSON_GetObjectItemCaseSensitive(msg, "content");
         cJSON *tc0 = cJSON_GetObjectItemCaseSensitive(msg, "tool_calls");
         if (c->think_tokens && c->think_secs == 0 && ((cJSON_IsString(ct) && ct->valuestring[0]) || cJSON_IsArray(tc0)))
-            c->think_secs = elapsed(&c->t_think);   /* thinking is over: the first visible output arrived */
+            c->think_secs = timeval_elapsed(&c->t_think);   /* thinking is over: the first visible output arrived */
         if (cJSON_IsString(ct) && ct->valuestring[0]) {
             if (ollama_quiet) { sb_puts(&c->content, ct->valuestring); term_busy(busy_label()); }
             else if (!c->got_content) {
@@ -115,14 +109,14 @@ static int on_line(const char *line, size_t len, void *ud) {
     cJSON *done = cJSON_GetObjectItemCaseSensitive(j, "done");
     if (cJSON_IsTrue(done) && c->stats) {
         cJSON *v;
-        if ((v = cJSON_GetObjectItemCaseSensitive(j, "prompt_eval_count"))) c->stats->prompt_tokens = (int)v->valuedouble;
-        if ((v = cJSON_GetObjectItemCaseSensitive(j, "eval_count"))) c->stats->eval_tokens = (int)v->valuedouble;
-        if ((v = cJSON_GetObjectItemCaseSensitive(j, "eval_duration"))) c->stats->eval_seconds = v->valuedouble / 1e9;
-        if ((v = cJSON_GetObjectItemCaseSensitive(j, "prompt_eval_duration"))) c->stats->prompt_seconds = v->valuedouble / 1e9;
-        if ((v = cJSON_GetObjectItemCaseSensitive(j, "total_duration"))) c->stats->total_seconds = v->valuedouble / 1e9;
-        if ((v = cJSON_GetObjectItemCaseSensitive(j, "load_duration"))) c->stats->load_seconds = v->valuedouble / 1e9;
+        c->stats->prompt_tokens = json_int(j, "prompt_eval_count", c->stats->prompt_tokens);
+        c->stats->eval_tokens = json_int(j, "eval_count", c->stats->eval_tokens);
+        if (cJSON_IsNumber(v = cJSON_GetObjectItemCaseSensitive(j, "eval_duration")) && isfinite(v->valuedouble)) c->stats->eval_seconds = v->valuedouble / 1e9;
+        if (cJSON_IsNumber(v = cJSON_GetObjectItemCaseSensitive(j, "prompt_eval_duration")) && isfinite(v->valuedouble)) c->stats->prompt_seconds = v->valuedouble / 1e9;
+        if (cJSON_IsNumber(v = cJSON_GetObjectItemCaseSensitive(j, "total_duration")) && isfinite(v->valuedouble)) c->stats->total_seconds = v->valuedouble / 1e9;
+        if (cJSON_IsNumber(v = cJSON_GetObjectItemCaseSensitive(j, "load_duration")) && isfinite(v->valuedouble)) c->stats->load_seconds = v->valuedouble / 1e9;
         if ((v = cJSON_GetObjectItemCaseSensitive(j, "done_reason")) && cJSON_IsString(v)) snprintf(c->stats->done_reason, sizeof c->stats->done_reason, "%s", v->valuestring);
-        if (c->think_tokens) { c->stats->think_chunks = c->think_tokens; c->stats->think_seconds = c->think_secs > 0 ? c->think_secs : elapsed(&c->t_think); }
+        if (c->think_tokens) { c->stats->think_chunks = c->think_tokens; c->stats->think_seconds = c->think_secs > 0 ? c->think_secs : timeval_elapsed(&c->t_think); }
     }
     cJSON_Delete(j);
     return 0;
@@ -146,11 +140,14 @@ cJSON *parse_text_tool_calls(const char *content) {
         const char *ns = p + 10, *ne = strchr(ns, '>');
         if (!ne) break;
         char *name = trim_nl(ns, (size_t)(ne - ns));
-        const char *fend = strstr(ne, "</function>");
         const char *q = ne + 1;
         cJSON *args = cJSON_CreateObject();
-        while ((q = strstr(q, "<parameter=")) && (!fend || q < fend)) {
-            const char *ks = q + 11, *ke = strchr(ks, '>');
+        while (q) {
+            const char *np = strstr(q, "<parameter=");
+            const char *fend = strstr(q, "</function>");
+            const char *next_fn = strstr(q, "<function=");
+            if (!np || (fend && fend < np) || (next_fn && next_fn < np)) break;
+            const char *ks = np + 11, *ke = strchr(ks, '>');
             if (!ke) break;
             const char *ve = strstr(ke + 1, "</parameter>");
             if (!ve) break;
@@ -167,7 +164,9 @@ cJSON *parse_text_tool_calls(const char *content) {
             cJSON_AddItemToArray(arr, call);
         } else cJSON_Delete(args);
         free(name);
-        p = fend ? fend + 11 : ne + 1;
+        const char *fend = strstr(q, "</function>");
+        const char *next_fn = strstr(q, "<function=");
+        p = (fend && (!next_fn || fend < next_fn)) ? fend + 11 : (next_fn ? next_fn : q);
     }
     if (arr) return arr;
     p = content;
@@ -232,7 +231,7 @@ static void add_keep_alive(cJSON *req, const char *v) {
     char *end; double n = strtod(v, &end);
     /* only a plain decimal is a number: strtod also takes "inf", "nan" and "1e400", which cJSON
      * prints as null — "not set" to the server, in silence. As a string the server says what is wrong */
-    if (end != v && !*end && strspn(v, "+-.0123456789") == strlen(v)) cJSON_AddNumberToObject(req, "keep_alive", n);
+    if (end != v && !*end && isfinite(n) && strspn(v, "+-.0123456789") == strlen(v)) cJSON_AddNumberToObject(req, "keep_alive", n);
     else cJSON_AddStringToObject(req, "keep_alive", v);
 }
 
@@ -321,17 +320,17 @@ cJSON *ollama_chat(cJSON *messages, cJSON *tools, chat_stats *stats, bool *abort
     gettimeofday(&c.t0, NULL);
 
     term_raw(true);
-    http_interrupt_fd = g_cfg.interactive ? term_interrupt_fd() : -1;
-    http_interrupt_check = term_poll_interrupt;   /* a message queued meanwhile waits for the next request */
-    http_idle = on_idle; http_idle_ud = &c;
+    http_opts ho = {
+        .interrupt_fd = g_cfg.interactive ? term_interrupt_fd() : -1,
+        .idle_timeout_ms = ollama_call.idle_ms > 0 ? ollama_call.idle_ms : http_idle_timeout_ms,
+        .interrupt_check = term_poll_interrupt,   /* a message queued meanwhile waits for the next request */
+        .idle = on_idle,
+        .idle_ud = &c,
+    };
     term_busy(busy_or("waiting for model"));
     on_idle(&c);
     http_result res;
-    int idle_was = http_idle_timeout_ms;
-    if (ollama_call.idle_ms > 0) http_idle_timeout_ms = ollama_call.idle_ms;
-    int rc = http_request(g_cfg.host, "POST", "/api/chat", body, NULL, on_line, &c, &res);
-    http_idle_timeout_ms = idle_was;
-    http_idle = NULL; http_interrupt_fd = -1;
+    int rc = http_request_opts(g_cfg.host, "POST", "/api/chat", body, NULL, on_line, &c, &ho, &res);
     term_busy(NULL);
     free(body);
     term_status_live(0);   /* the caller adds the final counts and refreshes the bar */
@@ -385,17 +384,16 @@ static void wait_idle(void *ud) {
     term_busy_tick();
     if (!g_cfg.interactive) return;
     w->frame = (w->frame + 1) % 10;
-    printf("\r\x1b[2K" C_ORANGE "%s" C_RESET C_DIM " %s… (%.0fs)" C_RESET, SPIN[w->frame], w->what, elapsed(&w->t0));
+    printf("\r\x1b[2K" C_ORANGE "%s" C_RESET C_DIM " %s… (%.0fs)" C_RESET, spin_glyph(w->frame), w->what, timeval_elapsed(&w->t0));
     fflush(stdout);
     w->shown = true;
 }
 static int plain_request(const char *method, const char *path, const char *body, const char *what, sbuf *out, http_result *res) {
     wait_ctx w = { .frame = 0, .shown = false, .what = what };
     gettimeofday(&w.t0, NULL);
-    http_idle = wait_idle; http_idle_ud = &w;
+    http_opts ho = { .interrupt_fd = -1, .idle_timeout_ms = http_idle_timeout_ms, .idle = wait_idle, .idle_ud = &w };
     term_busy(what);
-    int rc = http_request(g_cfg.host, method, path, body, out, NULL, NULL, res);
-    http_idle = NULL; http_idle_ud = NULL;
+    int rc = http_request_opts(g_cfg.host, method, path, body, out, NULL, NULL, &ho, res);
     term_busy(NULL);
     if (w.shown) { fputs("\r\x1b[2K", stdout); fflush(stdout); }
     return rc;
@@ -420,10 +418,8 @@ cJSON *ollama_list_models(void) {
 cJSON *ollama_list_models_quiet(int wait_ms) {
     sbuf out; sb_init(&out);
     http_result res;
-    int idle_was = http_idle_timeout_ms, fd_was = http_interrupt_fd;
-    http_idle_timeout_ms = wait_ms; http_interrupt_fd = -1;
-    int rc = http_request(g_cfg.host, "GET", "/api/tags", NULL, &out, NULL, NULL, &res);
-    http_idle_timeout_ms = idle_was; http_interrupt_fd = fd_was;
+    http_opts ho = { .interrupt_fd = -1, .idle_timeout_ms = wait_ms };
+    int rc = http_request_opts(g_cfg.host, "GET", "/api/tags", NULL, &out, NULL, NULL, &ho, &res);
     cJSON *arr = rc == 0 && res.status == 200 ? models_from_tags(out.data) : NULL;
     sb_free(&out);
     return arr;
@@ -477,7 +473,7 @@ void model_info_parse(const char *json, model_info *mi) {
     cJSON *info = cJSON_GetObjectItemCaseSensitive(j, "model_info");
     cJSON *k; cJSON_ArrayForEach(k, info) {
         size_t l = k->string ? strlen(k->string) : 0;
-        if (l >= 15 && !strcmp(k->string + l - 15, ".context_length") && cJSON_IsNumber(k)) { mi->context_length = (int)k->valuedouble; break; }
+        if (l >= 15 && !strcmp(k->string + l - 15, ".context_length") && cJSON_IsNumber(k) && isfinite(k->valuedouble) && k->valuedouble >= 0 && k->valuedouble <= (double)INT_MAX) { mi->context_length = (int)k->valuedouble; break; }
     }
     cJSON *p = cJSON_GetObjectItemCaseSensitive(j, "parameters");
     const char *d = cJSON_IsString(p) ? strstr(p->valuestring, "draft_num_predict") : NULL;
@@ -560,7 +556,6 @@ int ollama_model_show(const char *model, model_info *mi) {
     return ok ? 0 : -1;
 }
 
-int ollama_model_context_length(const char *model) { model_info mi; ollama_model_show(model, &mi); return mi.context_length; }
 int ollama_model_draft(const char *model) { model_info mi; ollama_model_show(model, &mi); return mi.draft; }
 
 /* Where the model is loaded (from /api/ps): total size and the part in GPU memory. */
@@ -596,60 +591,20 @@ int ollama_embed_parse(const char *json, int expected, float **vecs_out, int *di
     if (!j) { snprintf(err, err_n, "invalid JSON from /api/embed"); return -1; }
     cJSON *e = cJSON_GetObjectItemCaseSensitive(j, "error");
     if (cJSON_IsString(e)) { snprintf(err, err_n, "%s", e->valuestring); cJSON_Delete(j); return -1; }
-    cJSON *embs = cJSON_GetObjectItemCaseSensitive(j, "embeddings");
-    if (!cJSON_IsArray(embs) || cJSON_GetArraySize(embs) != expected) {
-        snprintf(err, err_n, "expected %d embeddings, got %d", expected, cJSON_IsArray(embs) ? cJSON_GetArraySize(embs) : 0);
-        cJSON_Delete(j); return -1;
-    }
-    cJSON *first = cJSON_GetArrayItem(embs, 0);
-    int dim = cJSON_IsArray(first) ? cJSON_GetArraySize(first) : 0;
-    if (dim <= 0 || dim > 8192) {
-        snprintf(err, err_n, "invalid embedding dimension %d", dim);
-        cJSON_Delete(j); return -1;
-    }
-    float *buf = xmalloc(sizeof(float) * (size_t)expected * (size_t)dim);
-    for (int i = 0; i < expected; i++) {
-        cJSON *row = cJSON_GetArrayItem(embs, i);
-        if (!cJSON_IsArray(row) || cJSON_GetArraySize(row) != dim) {
-            snprintf(err, err_n, "embedding %d has mismatched dimension", i);
-            free(buf); cJSON_Delete(j); return -1;
-        }
-        float *dst = buf + (size_t)i * (size_t)dim;
-        double norm2 = 0.0;
-        int k = 0;
-        cJSON *v;
-        cJSON_ArrayForEach(v, row) {
-            float fv = cJSON_IsNumber(v) && isfinite(v->valuedouble) ? (float)v->valuedouble : 0.0f;
-            dst[k++] = fv;
-            norm2 += (double)fv * (double)fv;
-        }
-        if (norm2 > 1e-12) {
-            float inv = (float)(1.0 / sqrt(norm2));
-            for (k = 0; k < dim; k++) dst[k] *= inv;
-        }
-    }
+    int rc = embed_normalize_rows(cJSON_GetObjectItemCaseSensitive(j, "embeddings"), expected, false, vecs_out, dim_out, err, err_n);
     cJSON_Delete(j);
-    *vecs_out = buf;
-    *dim_out = dim;
-    return 0;
+    return rc;
 }
 
 int ollama_embed(const char *model, const char *const *inputs, int n, float **vecs_out, int *dim_out, char *err, size_t err_n) {
     *vecs_out = NULL; *dim_out = 0; if (err_n) err[0] = 0;
     if (!model || !*model || !inputs || n <= 0) { snprintf(err, err_n, "missing model or inputs"); return -1; }
     if (http_busy()) { snprintf(err, err_n, "HTTP client is busy"); return -1; }
-    cJSON *req = cJSON_CreateObject();
-    cJSON_AddStringToObject(req, "model", model);
-    cJSON *arr = cJSON_AddArrayToObject(req, "input");
-    for (int i = 0; i < n; i++) cJSON_AddItemToArray(arr, cJSON_CreateString(inputs[i] ? inputs[i] : ""));
-    char *body = cJSON_PrintUnformatted(req);
-    cJSON_Delete(req);
+    char *body = embed_build_request(model, inputs, n);
 
     sbuf out; sb_init(&out); http_result res;
-    int idle_was = http_idle_timeout_ms;
-    http_idle_timeout_ms = 60000;
-    int rc = http_request(g_cfg.host, "POST", "/api/embed", body, &out, NULL, NULL, &res);
-    http_idle_timeout_ms = idle_was;
+    http_opts ho = { .interrupt_fd = -1, .idle_timeout_ms = 60000 };
+    int rc = http_request_opts(g_cfg.host, "POST", "/api/embed", body, &out, NULL, NULL, &ho, &res);
     free(body);
 
     if (rc != 0) { snprintf(err, err_n, "%s", res.err[0] ? res.err : "request failed"); sb_free(&out); return -1; }

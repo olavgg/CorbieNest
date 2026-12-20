@@ -21,7 +21,7 @@
 #include <unistd.h>
 
 /* shared single-quote shell escaping (tools.c) */
-#define shq sh_quote_single
+#define shq sb_put_sh_quote
 
 /* a copy of s without its trailing newlines and blanks, malloc'd */
 static char *trim_end(const char *s) {

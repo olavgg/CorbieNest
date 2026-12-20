@@ -1,5 +1,9 @@
 CC      ?= cc
-CFLAGS  ?= -O2 -g -Wall -Wextra -std=gnu11
+STRIP   ?= strip
+UNAME_S := $(shell uname -s)
+HARDEN_CFLAGS  ?= -fstack-protector-strong
+HARDEN_LDFLAGS ?= $(if $(filter Darwin,$(UNAME_S)),,-Wl,-z,relro,-z,now)
+CFLAGS  ?= -O2 -g -Wall -Wextra -std=gnu11 -D_FORTIFY_SOURCE=2 $(HARDEN_CFLAGS)
 LDLIBS  += -lcjson -lcurl -pthread -lm
 PREFIX  ?= /usr/local
 
@@ -14,7 +18,7 @@ SAN_STAMP := .sanitize-$(or $(SAN),none)
 
 # Homebrew's cJSON sits outside the compiler's default search path. These stay
 # out of CFLAGS, so a command-line CFLAGS= (CI, `make release`) still finds it.
-ifeq ($(shell uname -s),Darwin)
+ifeq ($(UNAME_S),Darwin)
   BREW_PREFIX := $(shell brew --prefix 2>/dev/null)
   ifeq ($(BREW_PREFIX),)
     BREW_PREFIX := $(shell if [ -f /opt/homebrew/include/cjson/cJSON.h ]; then echo /opt/homebrew; elif [ -f /usr/local/include/cjson/cJSON.h ]; then echo /usr/local; fi)
@@ -33,32 +37,40 @@ endif
 # on them (fails without them), `make NOTCURSES=0` leaves them out.
 NC_DIR   := vendor/notcurses
 # terminfo is libtinfo on Linux; macOS has no libtinfo, its terminfo is in libncurses
-NC_TINFO := $(if $(filter Darwin,$(shell uname -s)),-lncurses,-ltinfo)
+NC_TINFO := $(if $(filter Darwin,$(UNAME_S)),-lncurses,-ltinfo)
 NC_LIBS  := -lunistring $(NC_TINFO) -lz -lm
 NC_PROBE := printf '%s\n' '\#include <curses.h>' '\#include <term.h>' '\#include <zlib.h>' '\#include <unigbrk.h>' 'int main(void) { return 0; }' | $(CC) $(BREW_CPPFLAGS) -x c - -o /dev/null $(BREW_LDFLAGS) $(NC_LIBS) >/dev/null 2>&1 && echo 1 || echo 0
 # zlib is optional too: gzip request bodies (util.c gzip_body, WITH_ZLIB) need it. ZLIB=auto (the default) builds
 # with it when zlib.h and -lz are there; ZLIB=0 leaves it out; ZLIB=1 insists on it.
 ZLIB_PROBE := printf '%s\n' '\#include <zlib.h>' 'int main(void) { return 0; }' | $(CC) $(BREW_CPPFLAGS) -x c - -o /dev/null $(BREW_LDFLAGS) -lz >/dev/null 2>&1 && echo 1 || echo 0
 ZLIB ?= auto
-ifeq ($(ZLIB),auto)
-ZLIB := $(shell $(ZLIB_PROBE))
+NOTCURSES ?= auto
+ifneq ($(MAKECMDGOALS),clean)
+  ifeq ($(ZLIB),auto)
+    ZLIB_OK := $(shell $(ZLIB_PROBE))
+    ZLIB := $(ZLIB_OK)
+  else ifeq ($(ZLIB),1)
+    ZLIB_OK := $(shell $(ZLIB_PROBE))
+    ifneq ($(ZLIB_OK),1)
+      $(error ZLIB=1 but zlib.h or -lz is missing: install zlib1g-dev)
+    endif
+  endif
+  ifeq ($(NOTCURSES),auto)
+    NC_OK := $(shell $(NC_PROBE))
+    NOTCURSES := $(NC_OK)
+  else ifeq ($(NOTCURSES),1)
+    NC_OK := $(shell $(NC_PROBE))
+    ifneq ($(NC_OK),1)
+      $(error NOTCURSES=1 but libunistring, zlib or terminfo is missing: install libunistring-dev zlib1g-dev libncurses-dev)
+    endif
+  endif
 endif
 ifeq ($(ZLIB),1)
-ifneq ($(shell $(ZLIB_PROBE)),1)
-$(error ZLIB=1 but zlib.h or -lz is missing: install zlib1g-dev)
-endif
 ZLIB_DEFS := -DWITH_ZLIB
 else
 ZLIB_DEFS :=
 endif
-NOTCURSES ?= auto
-ifeq ($(NOTCURSES),auto)
-NOTCURSES := $(shell $(NC_PROBE))
-endif
 ifeq ($(NOTCURSES),1)
-ifneq ($(shell $(NC_PROBE)),1)
-$(error NOTCURSES=1 but libunistring, zlib or terminfo is missing: install libunistring-dev zlib1g-dev libncurses-dev)
-endif
 NC_DEFS  := -DWITH_NOTCURSES -I$(NC_DIR)/include
 LDLIBS   += $(NC_LIBS)
 else
@@ -93,13 +105,13 @@ SRC := src/main.c src/util.c src/http.c src/term.c src/term_nc.c src/tools.c src
 OBJ := $(SRC:.c=.o)
 
 corbie: $(OBJ) $(CI_OBJ) $(NC_OBJ)
-	$(CC) $(CFLAGS) -o $@ $(OBJ) $(CI_OBJ) $(NC_OBJ) $(BREW_LDFLAGS) $(LDLIBS)
+	$(CC) $(CFLAGS) -o $@ $(OBJ) $(CI_OBJ) $(NC_OBJ) $(BREW_LDFLAGS) $(HARDEN_LDFLAGS) $(LDLIBS)
 
 libcodeindex.a: $(CI_OBJ)
 	$(AR) rcs $@ $(CI_OBJ)
 
 codeindex: $(CI_CLIOBJ) libcodeindex.a
-	$(CC) $(CFLAGS) -o $@ $(CI_CLIOBJ) libcodeindex.a $(BREW_LDFLAGS) -lcjson -lcurl -lm
+	$(CC) $(CFLAGS) -o $@ $(CI_CLIOBJ) libcodeindex.a $(BREW_LDFLAGS) $(HARDEN_LDFLAGS) -lcjson -lcurl -lm
 
 $(CI_OBJ): $(CI_DIR)/codeindex.c $(CI_HDR) $(SAN_STAMP)
 	$(CC) $(CFLAGS) -I$(CI_DIR) -c -o $@ $<
@@ -144,17 +156,19 @@ $(NC_DIR)/src/%.o: $(NC_DIR)/src/%.c $(NC_GEN) $(SAN_STAMP)
 	$(CC) $(BREW_CPPFLAGS) $(CFLAGS) $(NC_VFLAGS) -c -o $@ $<
 
 # Optimized, stripped binary without debug info (a clean rebuild so no -g objects sneak in).
-RELEASE_CFLAGS ?= -O2 -std=gnu11 -Wall -Wextra -DNDEBUG
+RELEASE_CFLAGS ?= -O2 -std=gnu11 -Wall -Wextra -DNDEBUG -D_FORTIFY_SOURCE=2 $(HARDEN_CFLAGS)
 release:
 	$(MAKE) clean
 	$(MAKE) corbie CFLAGS="$(RELEASE_CFLAGS)" NOTCURSES=$(NOTCURSES) ZLIB=$(ZLIB)
-	strip corbie
+	$(STRIP) corbie
 
 # The skills that ship with corbienest (skills/, read-only, source "bundled"): make install copies them to
 # $(PREFIX)/share/corbienest/skills, and the build also names the checkout's own skills/, so a run from the
 # checkout has them without installing. The paths go into skills.o only; a stamp rebuilds it when they change.
 BUNDLED_SKILLS_DIR := $(PREFIX)/share/corbienest/skills
-SKILLS_STAMP := .skills-$(shell printf '%s' '$(BUNDLED_SKILLS_DIR)$(CURDIR)' | cksum | cut -d' ' -f1)
+SKILLS_KEY_RAW     := $(BUNDLED_SKILLS_DIR)$(CURDIR)
+SKILLS_KEY_QUOTED  := $(subst ','\'',$(SKILLS_KEY_RAW))
+SKILLS_STAMP := .skills-$(if $(filter clean,$(MAKECMDGOALS)),clean,$(shell printf '%s' '$(SKILLS_KEY_QUOTED)' | cksum | cut -d' ' -f1))
 $(SKILLS_STAMP):
 	rm -f .skills-*
 	touch $@
@@ -163,20 +177,20 @@ src/skills.o: SKILL_DEFS := -DBUNDLED_SKILLS_DIR='"$(BUNDLED_SKILLS_DIR)"' -DBUN
 src/skills.o: $(SKILLS_STAMP)
 
 install: corbie
-	install -d $(DESTDIR)$(PREFIX)/bin
-	install -m 755 corbie $(DESTDIR)$(PREFIX)/bin/corbie
-	rm -rf $(DESTDIR)$(BUNDLED_SKILLS_DIR)
-	install -d $(DESTDIR)$(BUNDLED_SKILLS_DIR)
-	cp -R skills/. $(DESTDIR)$(BUNDLED_SKILLS_DIR)/
+	install -d "$(DESTDIR)$(PREFIX)/bin"
+	install -m 755 corbie "$(DESTDIR)$(PREFIX)/bin/corbie"
+	rm -rf "$(DESTDIR)$(BUNDLED_SKILLS_DIR)"
+	install -d "$(DESTDIR)$(BUNDLED_SKILLS_DIR)"
+	cp -R skills/. "$(DESTDIR)$(BUNDLED_SKILLS_DIR)/"
 
 install-codeindex: codeindex
-	install -d $(DESTDIR)$(PREFIX)/bin
-	install -m 755 codeindex $(DESTDIR)$(PREFIX)/bin/codeindex
+	install -d "$(DESTDIR)$(PREFIX)/bin"
+	install -m 755 codeindex "$(DESTDIR)$(PREFIX)/bin/codeindex"
 
 LIBOBJ := $(filter-out src/main.o,$(OBJ)) $(CI_OBJ) $(NC_OBJ)
 
 tests/test_unit: tests/test_unit.c $(LIBOBJ) src/common.h $(CI_HDR)
-	$(CC) $(BREW_CPPFLAGS) $(CFLAGS) $(NC_DEFS) $(ZLIB_DEFS) -o $@ tests/test_unit.c $(LIBOBJ) $(BREW_LDFLAGS) $(LDLIBS) -lm
+	$(CC) $(BREW_CPPFLAGS) $(CFLAGS) $(NC_DEFS) $(ZLIB_DEFS) -o $@ tests/test_unit.c $(LIBOBJ) $(BREW_LDFLAGS) $(HARDEN_LDFLAGS) $(LDLIBS) -lm
 
 # `make test` is the unit tests: what a change has to pass, and what needs nothing but the build.
 # The integration tests drive the program through a pty (and tmux), which is timing a hosted CI
@@ -206,6 +220,6 @@ test-tsan:
 
 clean:
 	rm -f $(OBJ) $(CI_OBJ) $(CI_CLIOBJ) $(NC_SRC:.c=.o) corbie codeindex libcodeindex.a tests/test_unit .notcurses-* .sanitize-* .zlib-* .skills-*
-	rm -rf build
+	rm -rf build tests/test_unit.dSYM
 
 .PHONY: install install-codeindex clean test test-unit test-integration test-asan test-ubsan test-tsan release

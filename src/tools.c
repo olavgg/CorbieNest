@@ -31,12 +31,6 @@ unsigned long long fnv1a_64(const char *s) {
     return h;
 }
 
-void sh_quote_single(sbuf *b, const char *s) {
-    sb_putc(b, '\'');
-    for (; s && *s; s++) { if (*s == '\'') sb_puts(b, "'\\''"); else sb_putc(b, *s); }
-    sb_putc(b, '\'');
-}
-
 bool cloexec_pipe(int p[2]) {
 #ifdef __linux__
     return pipe2(p, O_CLOEXEC) == 0;
@@ -757,13 +751,13 @@ static int ckpt_diff1(const ckpt_t *c, sbuf *out) {
     close(fd);
     sbuf cmd; sb_init(&cmd);
     sb_puts(&cmd, "diff -u -L ");
-    { sbuf la; sb_init(&la); sb_printf(&la, "a/%s", c->path); sh_quote_single(&cmd, la.data); sb_free(&la); }
+    { sbuf la; sb_init(&la); sb_printf(&la, "a/%s", c->path); sb_put_sh_quote(&cmd, la.data); sb_free(&la); }
     sb_puts(&cmd, " -L ");
-    { sbuf lb; sb_init(&lb); sb_printf(&lb, "b/%s", c->path); sh_quote_single(&cmd, lb.data); sb_free(&lb); }
+    { sbuf lb; sb_init(&lb); sb_printf(&lb, "b/%s", c->path); sb_put_sh_quote(&cmd, lb.data); sb_free(&lb); }
     sb_puts(&cmd, " -- ");
-    sh_quote_single(&cmd, tmp);
+    sb_put_sh_quote(&cmd, tmp);
     sb_putc(&cmd, ' ');
-    sh_quote_single(&cmd, is_file(c->path) ? c->path : "/dev/null");
+    sb_put_sh_quote(&cmd, is_file(c->path) ? c->path : "/dev/null");
     sb_puts(&cmd, " 2>&1");
     FILE *p = popen(cmd.data, "r");
     size_t before = out->len;
@@ -2031,9 +2025,9 @@ static tool_status t_mcp(const char *name, cJSON *args, sbuf *out) {
 char *sandbox_command(const char *cwd, const char *cmd) {
     sbuf b; sb_init(&b);
     sb_puts(&b, "bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --die-with-parent --new-session --bind ");
-    sh_quote_single(&b, cwd); sb_putc(&b, ' '); sh_quote_single(&b, cwd);
-    sb_puts(&b, " --chdir "); sh_quote_single(&b, cwd);
-    sb_puts(&b, " -- /bin/sh -c "); sh_quote_single(&b, cmd);
+    sb_put_sh_quote(&b, cwd); sb_putc(&b, ' '); sb_put_sh_quote(&b, cwd);
+    sb_puts(&b, " --chdir "); sb_put_sh_quote(&b, cwd);
+    sb_puts(&b, " -- /bin/sh -c "); sb_put_sh_quote(&b, cmd);
     return sb_detach(&b);
 }
 static int g_sandbox_state = 0;      /* 0 not asked, 1 usable, -1 not usable */
@@ -2117,7 +2111,7 @@ static tool_status t_bash(cJSON *args, sbuf *out) {
 }
 
 /* ---------- grep ---------- */
-#define sh_quote sh_quote_single
+#define sh_quote sb_put_sh_quote
 static void grep_append_excludes(sbuf *cmd, bool with_index) {
     for (int i = 0; GREP_EXCL_BASE[i]; i++) sb_printf(cmd, "--exclude-dir=%s ", GREP_EXCL_BASE[i]);
     if (with_index)
@@ -2708,7 +2702,7 @@ static int hook_run(const char *cmd, cJSON *ev, sbuf *out, bool *interrupted) {
     if (!wok) { unlink(tmp); *interrupted = false; return -1; }
     sbuf full; sb_init(&full);
     sb_printf(&full, "( %s\n) < ", cmd);   /* the newline keeps a comment at the end of cmd from eating the ) */
-    sh_quote_single(&full, tmp);
+    sb_put_sh_quote(&full, tmp);
     int rc = run_shell(full.data, HOOK_TIMEOUT, out, interrupted, OUT_CAP * 2, "running a hook", "hook");
     sb_free(&full);
     unlink(tmp);

@@ -84,13 +84,18 @@ void  sb_append(sbuf *b, const char *s, size_t n);
 void  sb_puts(sbuf *b, const char *s);
 void  sb_putc(sbuf *b, char c);
 void  sb_printf(sbuf *b, const char *fmt, ...);
+void  sb_put_sanitized(sbuf *b, const char *s, size_t n);   /* appends s[0..n) stripping ESC/CSI/OSC/DCS/APC/PM, C0 (except \n/\t), DEL, and C1 controls */
 char *sb_detach(sbuf *b);            /* returns malloc'd string, resets buffer */
 
 void *xmalloc(size_t n);
 void *xrealloc(void *p, size_t n);
 char *xstrdup(const char *s);
 char *xstrndup(const char *s, size_t n);
-void  die(const char *fmt, ...);
+
+/* Safe cJSON field accessors (util.c): return default when missing or wrong type. */
+const char *json_str(const cJSON *obj, const char *key, const char *def);
+int         json_int(const cJSON *obj, const char *key, int def);
+cJSON      *json_obj(const cJSON *obj, const char *key);
 
 /* file helpers */
 char *read_whole_file(const char *path, size_t *len_out, size_t cap);   /* NULL on error */
@@ -133,6 +138,8 @@ char *file_find_named(const char *name, int *count, sbuf *names);
 long  shell_word(const char *buf, size_t cur, bool *command);
 int   command_complete(const char *typed, int max, file_match **out);
 char *shell_escape(const char *s);
+void  sb_put_sh_quote(sbuf *b, const char *s);   /* append POSIX single-quoted copy ('foo'\''bar') */
+char *sh_quote_single(const char *s);   /* POSIX single-quoted copy ('foo'\''bar'), malloc'd */
 
 /* A pasted block the editor shows as a token, "[Pasted text #K +N lines]" (term.c): K numbers the
  * paste within the prompt, N is its line count. paste_tokens() finds the tokens in a line of
@@ -403,9 +410,26 @@ extern http_idle_cb http_idle;
 extern void *http_idle_ud;
 extern const char *const *http_headers;   /* extra request headers ("Name: value"), NULL-terminated; set around one call */
 
+/* Per-request options for http_request_opts() / http_request_bytes_opts(). */
+typedef struct {
+    int  interrupt_fd;                 /* fd to watch for user input while waiting; -1 to disable */
+    int  idle_timeout_ms;              /* silence timeout in ms; <=0 uses default (10 minutes) */
+    int  (*interrupt_check)(void);     /* called when interrupt_fd is readable; nonzero = abort */
+    http_idle_cb idle;
+    void *idle_ud;
+    const char *const *headers;        /* extra request headers ("Name: value"), NULL-terminated */
+} http_opts;
+
 /* Performs request (libcurl: http:// and https://). If line_cb != NULL body is delivered line by
  * line to it, otherwise appended to `out` (may be NULL to discard). Returns 0 ok, <0 error; an
  * interrupt or a callback abort returns 0 with res->aborted set. */
+int http_request_opts(const char *base_url, const char *method, const char *path,
+                      const char *body, sbuf *out, http_line_cb line_cb, void *ud,
+                      const http_opts *opts, http_result *res);
+int http_request_bytes_opts(const char *base_url, const char *method, const char *path,
+                            const char *body, size_t body_len, bool gzipped, sbuf *out,
+                            http_line_cb line_cb, void *ud, const http_opts *opts,
+                            http_result *res);
 int http_request(const char *base_url, const char *method, const char *path,
                  const char *body, sbuf *out, http_line_cb line_cb, void *ud,
                  http_result *res);
@@ -418,7 +442,6 @@ int http_request_bytes(const char *base_url, const char *method, const char *pat
  * and collected on the main thread; see http.c for what the thread may touch (its own handle). */
 typedef struct http_job http_job;
 http_job *http_job_start(const char *base_url, const char *path, const char *body, const char *const *headers);   /* headers NULL = none; NULL return = it could not be started */
-http_job *http_job_start_bytes(const char *base_url, const char *path, const char *body, size_t body_len, bool gzipped, const char *const *headers);   /* the body is copied */
 /* the same, and the thread calls again on a 503 or 429 after retry_delay_s() (at most FLEX_TRIES calls) when `retry` is set */
 http_job *http_job_start_retry(const char *base_url, const char *path, const char *body, size_t body_len, bool gzipped, const char *const *headers, bool retry);
 bool      http_job_done(http_job *j);
@@ -746,7 +769,6 @@ bool  mcp_config_remove(const char *name, bool global);
 
 /* shared low-level helpers implemented in tools.c (used by mcp.c and worktree.c) */
 unsigned long long fnv1a_64(const char *s);
-void  sh_quote_single(sbuf *b, const char *s);
 bool  cloexec_pipe(int p[2]);
 int   fd_close_limit(void);
 void  close_fds_from(int min_fd, int max_fd);
@@ -1068,8 +1090,6 @@ cJSON *ollama_chat_reply(const char *json, int status, bool tools, chat_stats *s
 cJSON *ollama_list_models(void);
 cJSON *ollama_list_models_quiet(int wait_ms);   /* the same, silently: for the suggestions */
 int    ollama_ping(char *ver, size_t verlen);
-/* Context length the model was trained for (from /api/show), 0 if unknown. */
-int    ollama_model_context_length(const char *model);
 /* The model's own draft_num_predict (speculative decoding / MTP draft head), from /api/show
  * parameters; -1 when the model has none. */
 int    ollama_model_draft(const char *model);
@@ -1079,8 +1099,14 @@ int    ollama_model_placement(const char *model, double *size, double *size_vram
 /* Recover tool calls that a model emitted as text (exposed for tests). */
 cJSON *parse_text_tool_calls(const char *content);
 /* Embeddings via Ollama POST /api/embed: returns 0 on success with *vecs_out malloc'd (n * *dim_out floats, L2-normalized). */
+char  *embed_build_request(const char *model, const char *const *inputs, int n);
+int    embed_normalize_rows(cJSON *rows, int expected, bool indexed, float **vecs_out, int *dim_out, char *err, size_t err_n);
 int    ollama_embed_parse(const char *json, int expected, float **vecs_out, int *dim_out, char *err, size_t err_n);
 int    ollama_embed(const char *model, const char *const *inputs, int n, float **vecs_out, int *dim_out, char *err, size_t err_n);
+/* Shared spinner glyph (frame i % 10) and elapsed seconds helper for ollama.c / provider.c. */
+struct timeval;
+const char *spin_glyph(int frame);
+double timeval_elapsed(const struct timeval *t0);
 
 /* ---------- provider.c: hosted model APIs ----------
  * A hosted model, named PROVIDER:MODEL — "xai:grok-4.7", "openai:gpt-5.2", "google:gemini-4-neon", "anthropic:claude-opus-5"
