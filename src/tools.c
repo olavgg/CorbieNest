@@ -2354,10 +2354,40 @@ static int grep_format_count(const char *raw, size_t len, const char *single_fil
     return n;
 }
 
+typedef struct {
+    const char *dir;   /* includes trailing '/', or NULL/len 0 for root */
+    size_t      dir_len;
+    const char *base;
+    size_t      base_len;
+} grep_file_ent;
+
+static int cmp_grep_file_ent(const void *a, const void *b) {
+    const grep_file_ent *ea = a, *eb = b;
+    size_t dm = ea->dir_len < eb->dir_len ? ea->dir_len : eb->dir_len;
+    int c = dm ? memcmp(ea->dir, eb->dir, dm) : 0;
+    if (c != 0) return c;
+    if (ea->dir_len != eb->dir_len) return ea->dir_len < eb->dir_len ? -1 : 1;
+    size_t bm = ea->base_len < eb->base_len ? ea->base_len : eb->base_len;
+    c = bm ? memcmp(ea->base, eb->base, bm) : 0;
+    if (c != 0) return c;
+    return (ea->base_len > eb->base_len) - (ea->base_len < eb->base_len);
+}
+
+static bool grep_file_same_dir(const grep_file_ent *a, const grep_file_ent *b) {
+    return a->dir_len == b->dir_len && (a->dir_len == 0 || memcmp(a->dir, b->dir, a->dir_len) == 0);
+}
+
+static bool grep_file_same_base(const grep_file_ent *a, const grep_file_ent *b) {
+    return a->base_len == b->base_len && (a->base_len == 0 || memcmp(a->base, b->base, a->base_len) == 0);
+}
+
 static void grep_format_files(const char *raw, size_t len, const char *cwd, size_t cwd_len,
                               size_t max_bytes, sbuf *out) {
+    enum { MAX_FILES_OUT = 300, WRAP_COL = 120 };
+    grep_file_ent ents[MAX_FILES_OUT];
+    int n = 0;
+    bool capped = false;
     const char *p = raw, *end = raw + len;
-    int emitted = 0;
     while (p < end) {
         const char *nl = memchr(p, '\n', (size_t)(end - p));
         size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
@@ -2365,16 +2395,82 @@ static void grep_format_files(const char *raw, size_t len, const char *cwd, size
         if (ll > 0) {
             const char *fp; size_t fl;
             grep_strip_prefix(p, ll, cwd, cwd_len, &fp, &fl);
-            if (emitted >= 300 || (emitted > 0 && out->len + fl + 2 > max_bytes)) {
-                sb_puts(out, "... (output capped; narrow pattern, path, or include glob)\n");
-                break;
-            }
-            sb_append(out, fp, fl);
-            sb_putc(out, '\n');
-            emitted++;
+            if (n >= MAX_FILES_OUT) { capped = true; break; }
+            size_t sl = fl;
+            while (sl > 0 && fp[sl - 1] != '/') sl--;
+            ents[n].dir = sl > 0 ? fp : NULL;
+            ents[n].dir_len = sl;
+            ents[n].base = fp + sl;
+            ents[n].base_len = fl - sl;
+            n++;
         }
         p = nl ? nl + 1 : end;
     }
+    if (n == 0) return;
+    if (n > 1) qsort(ents, (size_t)n, sizeof(ents[0]), cmp_grep_file_ent);
+
+    size_t start_len = out->len;
+    for (int i = 0; i < n; ) {
+        int j = i + 1;
+        while (j < n && grep_file_same_dir(&ents[i], &ents[j])) j++;
+
+        /* Count unique basenames in this directory run */
+        int uniq = 0;
+        for (int k = i; k < j; k++) {
+            if (k > i && grep_file_same_base(&ents[k - 1], &ents[k])) continue;
+            uniq++;
+        }
+
+        if (ents[i].dir_len == 0 || uniq == 1) {
+            for (int k = i; k < j; k++) {
+                if (k > i && grep_file_same_base(&ents[k - 1], &ents[k])) continue;
+                size_t need = ents[k].dir_len + ents[k].base_len + 1;
+                if (out->len > start_len && out->len + need > max_bytes) { capped = true; goto done; }
+                if (ents[k].dir_len) sb_append(out, ents[k].dir, ents[k].dir_len);
+                sb_append(out, ents[k].base, ents[k].base_len);
+                sb_putc(out, '\n');
+            }
+        } else {
+            size_t hdr_need = ents[i].dir_len + 2;
+            if (out->len > start_len && out->len + hdr_need + ents[i].base_len + 3 > max_bytes) {
+                capped = true;
+                goto done;
+            }
+            sb_append(out, ents[i].dir, ents[i].dir_len);
+            sb_puts(out, ":\n");
+            size_t col = 0;
+            bool first_on_run = true;
+            for (int k = i; k < j; k++) {
+                if (k > i && grep_file_same_base(&ents[k - 1], &ents[k])) continue;
+                size_t bl = ents[k].base_len;
+                size_t need = first_on_run ? (2 + bl) : ((col + 2 + bl > WRAP_COL) ? (3 + bl) : (2 + bl));
+                if (out->len + need + 1 > max_bytes) {
+                    if (!first_on_run) sb_putc(out, '\n');
+                    capped = true;
+                    goto done;
+                }
+                if (first_on_run) {
+                    sb_puts(out, "  ");
+                    sb_append(out, ents[k].base, bl);
+                    col = 2 + bl;
+                    first_on_run = false;
+                } else if (col + 2 + bl > WRAP_COL) {
+                    sb_puts(out, ",\n  ");
+                    sb_append(out, ents[k].base, bl);
+                    col = 2 + bl;
+                } else {
+                    sb_puts(out, ", ");
+                    sb_append(out, ents[k].base, bl);
+                    col += 2 + bl;
+                }
+            }
+            sb_putc(out, '\n');
+        }
+        i = j;
+    }
+done:
+    if (capped)
+        sb_puts(out, "... (output capped; narrow pattern, path, or include glob)\n");
 }
 
 static repo_index *active_index(bool *owned);
@@ -2449,6 +2545,12 @@ static tool_status t_grep(cJSON *args, sbuf *out) {
     }
     if (!*path) path = ".";
     char *p = tool_path(path);
+    struct stat p_st;
+    if (lstat(p, &p_st) != 0 && errno == ENOENT && (strchr(path, ' ') || strchr(path, '\t'))) {
+        sb_printf(out, "error: path '%s' does not exist (grep 'path' takes a single file or directory, not space-separated paths; run separate calls or use 'include')", path);
+        free(p);
+        return TOOL_ERROR;
+    }
     bool p_is_file = is_file(p);
     sbuf cmd; sb_init(&cmd);
 

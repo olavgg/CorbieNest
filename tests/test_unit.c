@@ -6054,6 +6054,54 @@ static void test_phase_a_tools(void) {
     CHECK(strstr(out.data, "one.c") && strstr(out.data, "many.c") && !strstr(out.data, "zero.c") && !strstr(out.data, ":1:"));
     sb_free(&out); cJSON_Delete(a);
 
+    /* mode="files" groups files sharing a directory prefix compactly and keeps single/root files flat */
+    {
+        char d_deep[PATH_MAX], d_solo[PATH_MAX], d_sp[PATH_MAX], gf[PATH_MAX];
+        CHECK(snprintf(d_deep, sizeof d_deep, "%s/a/b/c/d", dir) < (int)sizeof d_deep);
+        CHECK(snprintf(d_solo, sizeof d_solo, "%s/a/b/solo", dir) < (int)sizeof d_solo);
+        CHECK(snprintf(d_sp, sizeof d_sp, "%s/dir with space", dir) < (int)sizeof d_sp);
+        mkdir_p(d_deep); mkdir_p(d_solo); mkdir_p(d_sp);
+        const char *hit = "GROUPED_NEEDLE_TOK\n";
+        CHECK(snprintf(gf, sizeof gf, "%s/Beta.java", d_deep) < (int)sizeof gf && write_whole_file(gf, hit, strlen(hit)) == 0);
+        CHECK(snprintf(gf, sizeof gf, "%s/Alpha.java", d_deep) < (int)sizeof gf && write_whole_file(gf, hit, strlen(hit)) == 0);
+        CHECK(snprintf(gf, sizeof gf, "%s/Gamma.java", d_deep) < (int)sizeof gf && write_whole_file(gf, hit, strlen(hit)) == 0);
+        CHECK(snprintf(gf, sizeof gf, "%s/Only.java", d_solo) < (int)sizeof gf && write_whole_file(gf, hit, strlen(hit)) == 0);
+        CHECK(snprintf(gf, sizeof gf, "%s/top.txt", dir) < (int)sizeof gf && write_whole_file(gf, hit, strlen(hit)) == 0);
+        CHECK(snprintf(gf, sizeof gf, "%s/hit.c", d_sp) < (int)sizeof gf && write_whole_file(gf, hit, strlen(hit)) == 0);
+
+        a = cJSON_CreateObject();
+        cJSON_AddStringToObject(a, "pattern", "GROUPED_NEEDLE_TOK");
+        cJSON_AddStringToObject(a, "path", dir);
+        cJSON_AddStringToObject(a, "mode", "files");
+        sb_init(&out);
+        CHECK(tools_execute("grep", a, &out) == TOOL_OK);
+        CHECK(strstr(out.data, "a/b/c/d/:\n  Alpha.java, Beta.java, Gamma.java\n") != NULL);
+        CHECK(strstr(out.data, "a/b/solo/Only.java\n") != NULL);
+        CHECK(strstr(out.data, "top.txt\n") != NULL);
+        sb_free(&out); cJSON_Delete(a);
+
+        /* Multi-path guard: non-existent path with whitespace returns clear single-path error */
+        char bad_multi[PATH_MAX];
+        CHECK(snprintf(bad_multi, sizeof bad_multi, "%s/a %s/b", dir, dir) < (int)sizeof bad_multi);
+        a = cJSON_CreateObject();
+        cJSON_AddStringToObject(a, "pattern", "GROUPED_NEEDLE_TOK");
+        cJSON_AddStringToObject(a, "path", bad_multi);
+        sb_init(&out);
+        CHECK(tools_execute("grep", a, &out) == TOOL_ERROR);
+        CHECK(strstr(out.data, "single file or directory") != NULL);
+        sb_free(&out); cJSON_Delete(a);
+
+        /* Existing directory containing spaces still searches normally */
+        a = cJSON_CreateObject();
+        cJSON_AddStringToObject(a, "pattern", "GROUPED_NEEDLE_TOK");
+        cJSON_AddStringToObject(a, "path", d_sp);
+        cJSON_AddStringToObject(a, "mode", "files");
+        sb_init(&out);
+        CHECK(tools_execute("grep", a, &out) == TOOL_OK);
+        CHECK(strstr(out.data, "hit.c") != NULL);
+        sb_free(&out); cJSON_Delete(a);
+    }
+
     /* mode="count" sorted descending, zero excluded */
     a = cJSON_CreateObject();
     cJSON_AddStringToObject(a, "pattern", "NEEDLE_TOK");
