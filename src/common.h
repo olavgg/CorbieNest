@@ -14,11 +14,9 @@
 #define C_RESET   "\x1b[0m"
 #define C_BOLD    "\x1b[1m"
 #define C_DIM     "\x1b[2m"
-#define C_ITALIC  "\x1b[3m"
 #define C_RED     "\x1b[31m"
 #define C_GREEN   "\x1b[32m"
 #define C_YELLOW  "\x1b[33m"
-#define C_BLUE    "\x1b[34m"
 #define C_MAGENTA "\x1b[35m"
 #define C_CYAN    "\x1b[36m"
 #define C_GRAY    "\x1b[90m"
@@ -84,13 +82,24 @@ void  sb_append(sbuf *b, const char *s, size_t n);
 void  sb_puts(sbuf *b, const char *s);
 void  sb_putc(sbuf *b, char c);
 void  sb_printf(sbuf *b, const char *fmt, ...);
-void  sb_put_sanitized(sbuf *b, const char *s, size_t n);   /* appends s[0..n) stripping ESC/CSI/OSC/DCS/APC/PM, C0 (except \n/\t), DEL, and C1 controls */
-char *sb_detach(sbuf *b);            /* returns malloc'd string, resets buffer */
+/* Canonical UTF-8-preserving escape/control sanitizer (util.c). */
+enum {
+    SAN_KEEP_NL    = 1u << 0,   /* keep '\n' */
+    SAN_KEEP_TAB   = 1u << 1,   /* keep '\t' (ignored when SAN_CTRL_SPACE is set) */
+    SAN_CTRL_SPACE = 1u << 2,   /* plain mode: '\t' -> "    ", other dropped C0/DEL -> ' ' */
+    SAN_KEEP_SGR   = 1u << 3,   /* preserve valid CSI SGR (\x1b[[0-9;:]*m) sequences */
+    SAN_SHOW_CTRL  = 1u << 4,   /* render controls/ESC/C1 visibly (^[ / ^X / \xNN) without skipping following text */
+};
+size_t term_esc_skip(const char *s, size_t n);
+void   sb_put_clean(sbuf *b, const char *s, size_t n, unsigned flags);
+void   sb_put_xml_attr(sbuf *b, const char *s);
+char  *sb_detach(sbuf *b);            /* returns malloc'd string, resets buffer */
 
 void *xmalloc(size_t n);
 void *xrealloc(void *p, size_t n);
 char *xstrdup(const char *s);
 char *xstrndup(const char *s, size_t n);
+void  util_set_fatal_hook(void (*fn)(void));   /* registered by term_init() so die() restores the tty without util->term link dep */
 
 /* Safe cJSON field accessors (util.c): return default when missing or wrong type. */
 const char *json_str(const cJSON *obj, const char *key, const char *def);
@@ -463,8 +472,6 @@ size_t u8_char_len(unsigned char c);
 size_t u8_prev_pos(const char *s, size_t pos);
 size_t u8_next_pos(const char *s, size_t pos, size_t len);
 int    u8_encode(unsigned cp, char *out);
-size_t term_esc_skip(const char *s, size_t n);
-void   term_sanitize_str(sbuf *out, const char *s, size_t len, bool keep_nl, bool keep_tab);
 void   term_copy_clipboard(const char *text, size_t len);
 int    term_confirm_opts(const char *always_label, const char *project_label, const char *labels[4], const char *keys[4], int *no_i);
 int    term_sug_clamp(int n, int sel, int top, int show);
@@ -777,7 +784,6 @@ void  close_fds_from(int min_fd, int max_fd);
 long  waitpid_retry(long pid, int *status, int flags);
 double mono_seconds(void);
 char *find_executable(const char *cmd);
-void  sb_put_plain(sbuf *b, const char *s, size_t n, bool allow_nl);
 char *perm_path_norm(const char *path);   /* exposed for unit tests */
 char *perm_path_lex(const char *path);    /* exposed for unit tests */
 

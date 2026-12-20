@@ -173,6 +173,7 @@ static void term_fatal_guard(void) {
 
 void term_init(void) {
     trace_open();
+    util_set_fatal_hook(term_restore);
     term_fatal_guard();   /* before the notcurses branch: a crash restores the terminal in either UI */
     if (g_ui_nc) { atexit(term_restore); return; }   /* notcurses sets up its own signals and terminal */
     if (tcgetattr(STDIN_FILENO, &g_orig) == 0) g_have_orig = true;
@@ -3214,92 +3215,8 @@ int u8_encode(unsigned cp, char *b) {
     b[0] = (char)(0xF0 | (cp >> 18)); b[1] = (char)(0x80 | ((cp >> 12) & 0x3F)); b[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); b[3] = (char)(0x80 | (cp & 0x3F));
     return 4;
 }
-static size_t esc_skip_string(const char *s, size_t i, size_t n) {
-    while (i < n) {
-        unsigned char c = (unsigned char)s[i];
-        if (c == 0x07) return i + 1;
-        if (c == 0x9c && (i == 0 || (unsigned char)s[i - 1] < 0xc2 || (unsigned char)s[i - 1] > 0xf4)) return i + 1;
-        if (c == 0x1b && i + 1 < n && s[i + 1] == '\\') return i + 2;
-        if (c == 0xc2 && i + 1 < n && (unsigned char)s[i + 1] == 0x9c) return i + 2;
-        i++;
-    }
-    return n;
-}
-size_t term_esc_skip(const char *s, size_t n) {
-    if (n == 0) return 0;
-    unsigned char c0 = (unsigned char)s[0];
-    if (c0 == 0x1b) {
-        if (n < 2) return 1;
-        unsigned char c1 = (unsigned char)s[1];
-        if (c1 == '[') {
-            size_t i = 2;
-            while (i < n && ((unsigned char)s[i] < 0x40 || (unsigned char)s[i] > 0x7e)) i++;
-            return i < n ? i + 1 : n;
-        }
-        if (c1 == ']' || c1 == 'P' || c1 == '_' || c1 == '^' || c1 == 'X')
-            return esc_skip_string(s, 2, n);
-        return 2;
-    }
-    if (c0 == 0x9b) {
-        size_t i = 1;
-        while (i < n && ((unsigned char)s[i] < 0x40 || (unsigned char)s[i] > 0x7e)) i++;
-        return i < n ? i + 1 : n;
-    }
-    if (c0 == 0x9d || c0 == 0x90 || c0 == 0x9e || c0 == 0x9f || c0 == 0x98)
-        return esc_skip_string(s, 1, n);
-    if (c0 == 0xc2 && n >= 2) {
-        unsigned char c1 = (unsigned char)s[1];
-        if (c1 == 0x9b) {
-            size_t i = 2;
-            while (i < n && ((unsigned char)s[i] < 0x40 || (unsigned char)s[i] > 0x7e)) i++;
-            return i < n ? i + 1 : n;
-        }
-        if (c1 == 0x9d || c1 == 0x90 || c1 == 0x9e || c1 == 0x9f || c1 == 0x98)
-            return esc_skip_string(s, 2, n);
-        if (c1 >= 0x80 && c1 <= 0x9f) return 2;
-    }
-    return 0;
-}
-static bool is_sgr_seq(const char *s, size_t n) {
-    return n >= 3 && (unsigned char)s[0] == 0x1b && s[1] == '[' && s[n - 1] == 'm';
-}
-static void sanitize_impl(sbuf *out, const char *s, size_t len, bool keep_nl, bool keep_tab, bool keep_sgr) {
-    if (!s || !len) { sb_append(out, "", 0); return; }
-    for (size_t i = 0; i < len; ) {
-        unsigned char c = (unsigned char)s[i];
-        if (c == 0x1b) {
-            size_t sk = term_esc_skip(s + i, len - i);
-            if (!sk) sk = 1;
-            if (keep_sgr && is_sgr_seq(s + i, sk)) sb_append(out, s + i, sk);
-            i += sk; continue;
-        }
-        if (c == '\n') { if (keep_nl) sb_putc(out, '\n'); i++; continue; }
-        if (c == '\t') { if (keep_tab) sb_putc(out, '\t'); i++; continue; }
-        if (c < 0x20 || c == 0x7f) { i++; continue; }
-        if (c < 0x80) { sb_putc(out, (char)c); i++; continue; }
-        if (c >= 0x80 && c <= 0x9f) {
-            size_t sk = term_esc_skip(s + i, len - i);
-            i += sk ? sk : 1; continue;
-        }
-        if (c == 0xc2 && i + 1 < len && (unsigned char)s[i + 1] >= 0x80 && (unsigned char)s[i + 1] <= 0x9f) {
-            size_t sk = term_esc_skip(s + i, len - i);
-            i += sk ? sk : 2; continue;
-        }
-        size_t cl = u8_char_len(c);
-        if (cl > 1 && i + cl <= len) {
-            bool ok = true;
-            for (size_t j = 1; j < cl; j++) if (((unsigned char)s[i + j] & 0xC0) != 0x80) { ok = false; break; }
-            if (ok) { sb_append(out, s + i, cl); i += cl; continue; }
-        }
-        i++;
-    }
-    sb_append(out, "", 0);
-}
-void term_sanitize_str(sbuf *out, const char *s, size_t len, bool keep_nl, bool keep_tab) {
-    sanitize_impl(out, s, len, keep_nl, keep_tab, false);
-}
 static void term_sanitize_keep_sgr(sbuf *out, const char *s, size_t len) {
-    sanitize_impl(out, s, len, true, true, true);
+    sb_put_clean(out, s, len, SAN_KEEP_NL | SAN_KEEP_TAB | SAN_KEEP_SGR);
 }
 int term_sug_clamp(int n, int sel, int top, int show) {
     if (sel >= 0 && sel < top) top = sel;
@@ -4161,7 +4078,7 @@ char *term_user_band(const char *lead, const char *text) {
         const char *nl = strchr(p, '\n');
         size_t raw_len = nl ? (size_t)(nl - p) : strlen(p);
         sbuf clean; sb_init(&clean);
-        term_sanitize_str(&clean, p, raw_len, false, true);
+        sb_put_clean(&clean, p, raw_len, SAN_KEEP_TAB);
         const char *line = clean.data ? clean.data : "";
         int used = nc_text_width(line);
         sb_puts(&o, bg);
@@ -4225,7 +4142,7 @@ static int confirm_impl(const char *question, const char *always_label, const ch
     int nopt = term_confirm_opts(always_label, project_label, labels, keys, &no_i);
     int sel = 0, drawn = 0, choice = -1;
     sbuf qclean; sb_init(&qclean);
-    term_sanitize_str(&qclean, question ? question : "", question ? strlen(question) : 0, false, false);
+    sb_put_clean(&qclean, question ? question : "", question ? strlen(question) : 0, 0);
     const char *qtext = qclean.data ? qclean.data : "";
     /* on the full-screen ANSI screen the question is held in rows under the input field (the band); anywhere else it is
      * printed where the output stands and drawn again over itself */
@@ -4244,7 +4161,7 @@ static int confirm_impl(const char *question, const char *always_label, const ch
         sb_printf(&o, "  " C_YELLOW C_BOLD "%s" C_RESET "\n", qtext); lines++;
         for (int i = 0; i < nopt; i++) {
             sbuf lclean, line; sb_init(&lclean); sb_init(&line);
-            term_sanitize_str(&lclean, labels[i], strlen(labels[i]), false, false);
+            sb_put_clean(&lclean, labels[i], strlen(labels[i]), 0);
             sb_printf(&line, "%d. %s", i + 1, lclean.data ? lclean.data : "");
             int room = width - 4 - 5 - 1;   /* "  ❯ " prefix, "  (x)" suffix, never touch the last column */
             if (room < 8) room = 8;
@@ -4637,7 +4554,7 @@ static int select_impl(const char *title, const char **items, const char **descs
         int mw = (g_fs_cols > 0 ? g_fs_cols : w) - 3;   /* a menu's lines fit the width it is drawn in */
         /* one row, whatever the width: a title that wraps is still counted as one */
         sbuf tclean; sb_init(&tclean);
-        term_sanitize_str(&tclean, title ? title : "", title ? strlen(title) : 0, false, false);
+        sb_put_clean(&tclean, title ? title : "", title ? strlen(title) : 0, 0);
         const char *ctitle = tclean.data ? tclean.data : "";
         int tw = vis_width(ctitle);
         if (modal) { sbuf t; sb_init(&t); cells_cut(&t, ctitle, mw); sb_printf(&o, C_BOLD "%s" C_RESET "\n", t.data ? t.data : ""); sb_free(&t); }
@@ -4658,7 +4575,7 @@ static int select_impl(const char *title, const char **items, const char **descs
             int nk = nr < MENU_LINES_MAX ? nr : MENU_LINES_MAX;
             for (int r = 0; r < nk && rows < max_show; r++) {
                 sbuf rclean; sb_init(&rclean);
-                term_sanitize_str(&rclean, rw[r].data ? rw[r].data : "", rw[r].len, false, true);
+                sb_put_clean(&rclean, rw[r].data ? rw[r].data : "", rw[r].len, SAN_KEEP_TAB);
                 if (kind[r] == 0) {   /* a title: the selection marker on its first row, the title in bold while selected */
                     sb_puts(&o, is_sel && r == 0 ? C_ORANGE "❯" C_RESET " " : "  ");
                     if (mark >= 0) sb_puts(&o, r == 0 && idx == mark ? "* " : "  ");

@@ -85,7 +85,7 @@ char *stream_input_text(const char *line) {
     cJSON *o = cJSON_Parse(line);
     if (!o) {
         sbuf clean; sb_init(&clean);
-        term_sanitize_str(&clean, line ? line : "", line ? strlen(line) : 0, false, false);
+        sb_put_clean(&clean, line ? line : "", line ? strlen(line) : 0, 0);
         fprintf(stderr, "corbienest: a stream-json input line is not JSON: %.80s\n", clean.data ? clean.data : "");
         sb_free(&clean);
         return NULL;

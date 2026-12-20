@@ -178,17 +178,6 @@ const skill_t *skill_find(const char *name) {
     return NULL;
 }
 
-/* Escape attribute quotes / angle brackets in <skill ...> attributes. */
-static void sb_put_xml_attr(sbuf *b, const char *s) {
-    for (; s && *s; s++) {
-        if (*s == '&') sb_puts(b, "&amp;");
-        else if (*s == '"') sb_puts(b, "&quot;");
-        else if (*s == '<') sb_puts(b, "&lt;");
-        else if (*s == '>') sb_puts(b, "&gt;");
-        else sb_putc(b, *s);
-    }
-}
-
 /* Neutralize closing/opening <skill> wrapper tags inside untrusted skill body or arguments. */
 static void sb_put_skill_text(sbuf *b, const char *s, size_t len) {
     for (size_t i = 0; i < len; i++) {

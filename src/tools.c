@@ -90,53 +90,6 @@ char *find_executable(const char *cmd) {
     return NULL;
 }
 
-/* Append untrusted text stripped of ESC/CSI/OSC/C1 sequences and C0/DEL control bytes while preserving valid UTF-8. */
-void sb_put_plain(sbuf *b, const char *s, size_t n, bool allow_nl) {
-    for (size_t i = 0; i < n; ) {
-        unsigned char c = (unsigned char)s[i];
-        if (c == 0x1b) {   /* ESC sequence */
-            i++;
-            if (i < n && s[i] == '[') {   /* CSI */
-                i++;
-                while (i < n && (unsigned char)s[i] >= 0x20 && (unsigned char)s[i] <= 0x3f) i++;
-                if (i < n && (unsigned char)s[i] >= 0x40 && (unsigned char)s[i] <= 0x7e) i++;
-            } else if (i < n && s[i] == ']') {   /* OSC */
-                i++;
-                while (i < n) {
-                    if ((unsigned char)s[i] == 0x07) { i++; break; }
-                    if ((unsigned char)s[i] == 0x1b && i + 1 < n && s[i + 1] == '\\') { i += 2; break; }
-                    i++;
-                }
-            } else if (i < n) {
-                i++;
-            }
-            continue;
-        }
-        /* Valid multi-byte UTF-8: copy intact, except U+0080..U+009F (C2 80..9F) which are C1 controls */
-        if (c >= 0xc2 && c <= 0xf4) {
-            size_t len = (c < 0xe0) ? 2 : (c < 0xf0) ? 3 : 4;
-            bool ok = (i + len <= n);
-            for (size_t k = 1; ok && k < len; k++)
-                if (((unsigned char)s[i + k] & 0xc0) != 0x80) ok = false;
-            if (ok) {
-                if (len == 2 && c == 0xc2 && (unsigned char)s[i + 1] >= 0x80 && (unsigned char)s[i + 1] <= 0x9f) {
-                    i += 2;   /* drop UTF-8 encoded C1 control */
-                } else {
-                    sb_append(b, s + i, len);
-                    i += len;
-                }
-                continue;
-            }
-        }
-        if (c >= 0x80 && c <= 0x9f) { i++; continue; }   /* drop lone/raw C1 control byte */
-        if (c == '\n' && allow_nl) { sb_putc(b, '\n'); i++; continue; }
-        if (c == '\t') { sb_puts(b, "    "); i++; continue; }
-        if (c < 0x20 || c == 0x7f) { sb_putc(b, ' '); i++; continue; }
-        sb_putc(b, (char)c);
-        i++;
-    }
-}
-
 static bool write_all_eintr(int fd, const char *buf, size_t len) {
     size_t off = 0;
     while (off < len) {
@@ -1016,7 +969,7 @@ static void preview_lines(const char *text, int max_lines, const char *color, co
         const char *e = strchr(p, '\n');
         size_t n = e ? (size_t)(e - p) : strlen(p);
         sbuf pl; sb_init(&pl);
-        sb_put_plain(&pl, p, n, false);
+        sb_put_clean(&pl, p, n, SAN_CTRL_SPACE | SAN_SHOW_CTRL);
         const char *ps = pl.data ? pl.data : "";
         size_t pn = pl.len;
         if (lang && pn <= w) {
@@ -1042,7 +995,7 @@ static void preview_folded(const char *text, const char *lang) {
     if (total <= 1) { preview_lines(text, 12, C_GREEN, lang); return; }
     size_t first = strcspn(text, "\n");
     sbuf hp; sb_init(&hp);
-    sb_put_plain(&hp, text, first > 200 ? 200 : first, false);
+    sb_put_clean(&hp, text, first > 200 ? 200 : first, SAN_CTRL_SPACE);
     char line[512]; snprintf(line, sizeof line, "  " C_DIM TERM_FOLD_CLOSED " %s" C_RESET C_DIM "  (+%d lines)" C_RESET, hp.data ? hp.data : "", total - 1);
     sb_free(&hp);
     if (term_fold_begin(line)) { preview_lines(text, total, C_GREEN, lang); term_fold_end(); }
@@ -1821,7 +1774,15 @@ int tools_shell_in(const char *dir, const char *cmd, int timeout_s, sbuf *out, b
     return rc;
 }
 
-static bool cmd_in_question(const char *cmd) { return !strchr(cmd, '\n') && strlen(cmd) <= 160; }
+static bool cmd_in_question(const char *cmd) {
+    size_t len = strlen(cmd);
+    if (len > 160) return false;
+    sbuf c; sb_init(&c);
+    sb_put_clean(&c, cmd, len, SAN_CTRL_SPACE | SAN_SHOW_CTRL);
+    bool same = c.len == len && c.data && !memcmp(c.data, cmd, len);
+    sb_free(&c);
+    return same;
+}
 static void print_command(const char *cmd, bool will_ask) {
     char first[320];
     int w = term_width() - 6 - 16; if (w < 12) w = 12;   /* "  ▸ $ " and "  (+NNNN lines)" */
@@ -1845,7 +1806,7 @@ static void print_command(const char *cmd, bool will_ask) {
         }
     }
     sbuf clean; sb_init(&clean);
-    sb_put_plain(&clean, cmd, strlen(cmd), true);
+    sb_put_clean(&clean, cmd, strlen(cmd), SAN_CTRL_SPACE | SAN_SHOW_CTRL | SAN_KEEP_NL);
     printf("  " C_DIM "$ " C_RESET C_BOLD "%s" C_RESET "\n", clean.data ? clean.data : "");
     sb_free(&clean);
 }
@@ -2050,7 +2011,7 @@ bool sandbox_available(void) {
         return true;
     }
     sbuf err; sb_init(&err);
-    if (o.len) sb_put_plain(&err, o.data, o.len > 400 ? 400 : o.len, false);
+    if (o.len) sb_put_clean(&err, o.data, o.len > 400 ? 400 : o.len, SAN_CTRL_SPACE);
     sb_free(&o);
     snprintf(g_sandbox_why, sizeof g_sandbox_why, "bwrap cannot start here (%s; user namespaces may be disabled)", err.len ? err.data : "exit status not 0");
     sb_free(&err);
@@ -2072,7 +2033,7 @@ static tool_status t_bash(cJSON *args, sbuf *out) {
     char q[256];   /* the question carries a short command in full: the approval is of what is shown */
     if (asked && cmd_in_question(cmd)) {
         sbuf qc; sb_init(&qc);
-        sb_put_plain(&qc, cmd, strlen(cmd), false);
+        sb_put_clean(&qc, cmd, strlen(cmd), SAN_CTRL_SPACE | SAN_SHOW_CTRL);
         snprintf(q, sizeof q, bg ? "Run this command in the background?  %s" : "Run this command?  %s", qc.data ? qc.data : "");
         sb_free(&qc);
     } else snprintf(q, sizeof q, bg ? "Run this command in the background?" : "Run this command?");
@@ -2299,7 +2260,7 @@ static bool web_get(const char *url, int timeout, const char *busy, const char *
             const char *sp = memchr(q, ' ', nl ? (size_t)(nl - q) : qlen);
             if (ctype_n && sp && nl && sp < nl) {
                 sbuf cc; sb_init(&cc);
-                sb_put_plain(&cc, sp + 1, (size_t)(nl - sp - 1), false);
+                sb_put_clean(&cc, sp + 1, (size_t)(nl - sp - 1), SAN_CTRL_SPACE);
                 snprintf(ctype, ctype_n, "%s", cc.data ? cc.data : "");
                 sb_free(&cc);
             }
@@ -2354,7 +2315,7 @@ static tool_status t_web_fetch(cJSON *args, sbuf *out) {
     int offset = jint(args, "offset", 1);
     if (offset < 1) offset = 1;
 
-    { sbuf su; sb_init(&su); sb_put_plain(&su, url, strlen(url), false); printf("  " C_DIM "⇣ " C_RESET C_BOLD "%s" C_RESET "\n", su.data ? su.data : ""); sb_free(&su); }
+    { sbuf su; sb_init(&su); sb_put_clean(&su, url, strlen(url), SAN_CTRL_SPACE); printf("  " C_DIM "⇣ " C_RESET C_BOLD "%s" C_RESET "\n", su.data ? su.data : ""); sb_free(&su); }
     char *reason = NULL;
     if (!confirm("Fetch this page?", CONF_FETCH, &g_always_fetch, url, &reason)) {
         sb_printf(out, "User denied fetching the page.%s%s", reason ? " Reason: " : "", reason ? reason : "");
@@ -2429,7 +2390,7 @@ static tool_status t_web_search(cJSON *args, sbuf *out) {
     if (!url_ok(url)) { sb_printf(out, "error: the search engine URL '%s' is not usable (see /web engine)", url); free(url); return TOOL_ERROR; }
     char ehost[512] = ""; url_host(url, ehost, sizeof ehost);
 
-    { sbuf sq; sb_init(&sq); sb_put_plain(&sq, q, strlen(q), false); printf("  " C_DIM "⌕ " C_RESET C_BOLD "%s" C_RESET C_DIM " · %s" C_RESET "\n", sq.data ? sq.data : "", ehost); sb_free(&sq); }
+    { sbuf sq; sb_init(&sq); sb_put_clean(&sq, q, strlen(q), SAN_CTRL_SPACE); printf("  " C_DIM "⌕ " C_RESET C_BOLD "%s" C_RESET C_DIM " · %s" C_RESET "\n", sq.data ? sq.data : "", ehost); sb_free(&sq); }
     char *reason = NULL;
     if (!confirm("Search the web?", CONF_FETCH, &g_always_fetch, url, &reason)) {
         sb_printf(out, "User denied the search.%s%s", reason ? " Reason: " : "", reason ? reason : "");
@@ -2723,7 +2684,7 @@ static void hook_say(const char *text, const char *color) {
     const char *nl = strchr(text, '\n');
     size_t len = nl ? (size_t)(nl - text) : strlen(text);
     sbuf clean; sb_init(&clean);
-    sb_put_plain(&clean, text, len, false);
+    sb_put_clean(&clean, text, len, SAN_CTRL_SPACE);
     printf("  %s%s" C_RESET "\n", color, clean.data ? clean.data : "");
     sb_free(&clean);
 }

@@ -311,13 +311,13 @@ static bool send_line(mcp_server *m, const char *json, int timeout_s) {
         if (w > 0) { off += (size_t)w; continue; }
         if (w < 0 && errno == EINTR) continue;
         if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            if (mono_seconds() > until) { m->dead = true; break; }
+            if (mono_seconds() > until) { stop_one(m); m->dead = true; break; }
             struct pollfd pf = { .fd = m->wfd, .events = POLLOUT };
             poll(&pf, 1, 100);
-            if (pf.revents & (POLLERR | POLLHUP)) { m->dead = true; break; }
+            if (pf.revents & (POLLERR | POLLHUP)) { stop_one(m); m->dead = true; break; }
             continue;
         }
-        m->dead = true; break;   /* EPIPE and the rest: the server has gone */
+        stop_one(m); m->dead = true; break;   /* EPIPE and the rest: the server has gone */
     }
     ok = off == len;
     free(buf);
@@ -552,7 +552,7 @@ void mcp_list(void) {
         reap(m);
         const char *st = m->running ? (m->status ? m->status : "running") : (m->status ? m->status : "not running");
         sbuf clean; sb_init(&clean);
-        sb_put_plain(&clean, st, strlen(st), false);
+        sb_put_clean(&clean, st, strlen(st), SAN_CTRL_SPACE);
         printf("  %d. " C_BOLD "%s" C_RESET " %s  " C_DIM "%s · %s" C_RESET "\n", i + 1, m->name, m->command, m->origin, clean.data ? clean.data : "");
         sb_free(&clean);
     }

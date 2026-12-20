@@ -50,71 +50,15 @@ static int    g_compact_tried_at = -1;           /* last context estimate at whi
 static bool   g_in_mem_worker = false;           /* true inside --memory-worker child process */
 
 /* ---------- small core helpers ---------- */
-static const char *jstr_or(const cJSON *obj, const char *key, const char *fallback) {
-    const cJSON *v = obj ? cJSON_GetObjectItemCaseSensitive(obj, key) : NULL;
-    return cJSON_IsString(v) ? v->valuestring : fallback;
-}
-
 static bool in_git_repo(void) {
     char br[16];
     return git_branch(".", br, sizeof br) != 0;
 }
 
-static void sb_put_shq(sbuf *b, const char *s) {   /* a string as one POSIX shell word */
-    sb_putc(b, '\'');
-    for (; s && *s; s++) { if (*s == '\'') sb_puts(b, "'\\''"); else sb_putc(b, *s); }
-    sb_putc(b, '\'');
-}
-
-/* UTF-8-aware terminal control/escape sequence stripper for untrusted text. */
-static void sb_put_clean(sbuf *b, const char *s, size_t n, bool keep_nl) {
-    size_t i = 0;
-    while (i < n) {
-        unsigned char c = (unsigned char)s[i];
-        if (c == 0x1b) {   /* ESC sequence: CSI, OSC, DCS/APC/PM/SOS, or 2-byte escape */
-            i++;
-            if (i >= n) break;
-            unsigned char t = (unsigned char)s[i];
-            if (t == '[') {
-                i++;
-                while (i < n) {
-                    unsigned char p = (unsigned char)s[i++];
-                    if (p >= 0x40 && p <= 0x7e) break;
-                }
-            } else if (t == ']' || t == 'P' || t == 'X' || t == '^' || t == '_') {
-                i++;
-                while (i < n) {
-                    unsigned char p = (unsigned char)s[i++];
-                    if (p == 0x07) break;
-                    if (p == 0x1b && i < n && s[i] == '\\') { i++; break; }
-                }
-            } else {
-                i++;
-            }
-            continue;
-        }
-        if (c == '\t') { sb_putc(b, '\t'); i++; continue; }
-        if (c == '\n' && keep_nl) { sb_putc(b, '\n'); i++; continue; }
-        if (c < 0x20 || c == 0x7f) { i++; continue; }
-        if (c == 0xc2 && i + 1 < n && (unsigned char)s[i + 1] >= 0x80 && (unsigned char)s[i + 1] <= 0x9f) { i += 2; continue; }
-        if (c >= 0x80 && c <= 0x9f) { i++; continue; }   /* lone C1 / invalid continuation byte */
-        if (c >= 0xc0) {   /* preserve valid multibyte UTF-8 sequences whole */
-            size_t need = (c & 0xe0) == 0xc0 ? 2 : (c & 0xf0) == 0xe0 ? 3 : (c & 0xf8) == 0xf0 ? 4 : 1;
-            if (need > 1 && i + need <= n) {
-                bool ok = true;
-                for (size_t k = 1; k < need; k++) if (((unsigned char)s[i + k] & 0xc0) != 0x80) ok = false;
-                if (ok) { sb_append(b, s + i, need); i += need; continue; }
-            }
-        }
-        sb_putc(b, (char)c);
-        i++;
-    }
-}
-
 static void fputs_clean(const char *s, FILE *f, bool keep_nl) {
     if (!s || !*s) return;
     sbuf b; sb_init(&b);
-    sb_put_clean(&b, s, strlen(s), keep_nl);
+    sb_put_clean(&b, s, strlen(s), SAN_KEEP_TAB | (keep_nl ? SAN_KEEP_NL : 0));
     if (b.len) fputs(b.data, f);
     sb_free(&b);
 }
@@ -674,11 +618,11 @@ static cJSON *memory_call(cJSON *msgs, chat_stats *st, bool *aborted) {
         const char *hdrs[4]; sbuf keep;
         bool ok = body && provider_call_headers(model, hdrs, &keep, err, sizeof err);
         if (ok) {
-            http_headers = hdrs;
+            http_opts ho = { .interrupt_fd = -1, .idle_timeout_ms = 0, .headers = hdrs };
             int rc = 0; bool dropped = false;
             const char *mid = model; provider_find(model, &mid);
             for (int calls = 1;; calls++) {   /* a Flex call (Gemini) is made again after a 503/429, or at Standard when the model has no Flex: no terminal here to say so (the worker prints nothing: the note is quiet) */
-                rc = http_request(provider_base_url(p), "POST", provider_chat_path(p), body, &out, NULL, NULL, &res);
+                rc = http_request_opts(provider_base_url(p), "POST", provider_chat_path(p), body, &out, NULL, NULL, &ho, &res);
                 if (rc != 0 || res.aborted || !provider_body_flex(body)) break;
                 if (!dropped && flex_refused(res.status, out.data)) {
                     char *plain = provider_flex_refuse(p, mid, true) ? provider_without_tier(body) : NULL;
@@ -691,7 +635,6 @@ static cJSON *memory_call(cJSON *msgs, chat_stats *st, bool *aborted) {
                 }
                 sb_free(&out); sb_init(&out);
             }
-            http_headers = NULL;
             if (rc == 0) { *aborted = res.aborted; if (!*aborted) reply = provider_turn_reply(model, out.data, res.status, st, err, sizeof err); }
             else snprintf(err, sizeof err, "%s", res.err);
             sb_free(&keep);
@@ -700,7 +643,8 @@ static cJSON *memory_call(cJSON *msgs, chat_stats *st, bool *aborted) {
     } else {
         char *body = ollama_chat_request(msgs, NULL);
         if (body) {
-            int rc = http_request(g_cfg.host, "POST", "/api/chat", body, &out, NULL, NULL, &res);
+            http_opts ho = { .interrupt_fd = -1, .idle_timeout_ms = 0 };
+            int rc = http_request_opts(g_cfg.host, "POST", "/api/chat", body, &out, NULL, NULL, &ho, &res);
             if (rc == 0) { *aborted = res.aborted; if (!*aborted) reply = ollama_chat_reply(out.data, res.status, true, st, err, sizeof err); }
             else snprintf(err, sizeof err, "%s", res.err);
         } else snprintf(err, sizeof err, "the request could not be built");
@@ -1385,8 +1329,8 @@ static void typed_trim_to_messages(int nmsg) {
     int tp = 0;
     for (int i = 0; i < nmsg; i++) {
         cJSON *m = cJSON_GetArrayItem(g_messages, i);
-        if (strcmp(jstr_or(m, "role", ""), "user")) continue;
-        const char *text = jstr_or(m, "content", NULL);
+        if (strcmp(json_str(m, "role", ""), "user")) continue;
+        const char *text = json_str(m, "content", NULL);
         if (!text) continue;
         int k = tp;
         while (k < g_typed_n && strcmp(g_typed[k].msg, text)) k++;
@@ -1674,8 +1618,8 @@ static void print_diff_text(const char *text, int w, int *n, int *hidden, bool *
         *any = true;
         if (++(*n) > DIFF_MAX_LINES) { (*hidden)++; if (!nl) break; p = nl + 1; continue; }
         sbuf clean; sb_init(&clean);
-        if (prefix) { sb_puts(&clean, prefix); sb_put_clean(&clean, p + 3, l - 3, false); }
-        else sb_put_clean(&clean, p, l, false);
+        if (prefix) { sb_puts(&clean, prefix); sb_put_clean(&clean, p + 3, l - 3, SAN_KEEP_TAB); }
+        else sb_put_clean(&clean, p, l, SAN_KEEP_TAB);
         const char *line = clean.data ? clean.data : "";
         const char *col = "";
         if (!strncmp(line, "+++", 3) || !strncmp(line, "---", 3)) col = C_BOLD;
@@ -1731,7 +1675,7 @@ static void cmd_diff(const char *arg) {
     if (!any) printf(C_DIM "no changes%s" C_RESET "\n", arg && *arg ? "" : " (working tree clean)");
     if (hidden) {
         sbuf clean_arg; sb_init(&clean_arg);
-        if (arg && *arg) sb_put_clean(&clean_arg, arg, strlen(arg), false);
+        if (arg && *arg) sb_put_clean(&clean_arg, arg, strlen(arg), SAN_KEEP_TAB);
         printf(C_DIM "… %d more lines (run !git diff %s for everything)" C_RESET "\n", hidden, clean_arg.data ? clean_arg.data : "");
         sb_free(&clean_arg);
     }
@@ -2310,18 +2254,18 @@ static void refresh_model_caps(bool quiet) {
     cJSON *m;
     if (!g_cfg.model) {   /* pick a default: first tool-capable model */
         cJSON_ArrayForEach(m, list) {
-            const char *mn = jstr_or(m, "name", NULL);
+            const char *mn = json_str(m, "name", NULL);
             if (mn && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "tools"))) { g_cfg.model = xstrdup(mn); break; }
         }
         if (!g_cfg.model && cJSON_GetArraySize(list) > 0) {
-            const char *mn = jstr_or(cJSON_GetArrayItem(list, 0), "name", NULL);
+            const char *mn = json_str(cJSON_GetArrayItem(list, 0), "name", NULL);
             if (mn) g_cfg.model = xstrdup(mn);
         }
     }
     if (!g_cfg.model) { cJSON_Delete(list); return; }
     bool tag_tools = false, tag_think = false;
     cJSON_ArrayForEach(m, list) {
-        const char *n = jstr_or(m, "name", NULL);
+        const char *n = json_str(m, "name", NULL);
         if (!n) continue;
         char withtag[512]; snprintf(withtag, sizeof withtag, "%s:latest", g_cfg.model);
         if (!strcmp(n, g_cfg.model) || !strcmp(n, withtag)) {
@@ -2535,7 +2479,7 @@ static void print_task_line(const char *p, size_t l) {
     int done = 0, n = 0, used = 0;
     if (l > 7 && !strncmp(p, "Tasks (", 7) && sscanf(p, "Tasks (%d of %d done)%n", &done, &n, &used) == 2 && used > 0 && (size_t)used <= l) {
         sbuf tail; sb_init(&tail);
-        sb_put_clean(&tail, p + used, l - (size_t)used, false);
+        sb_put_clean(&tail, p + used, l - (size_t)used, SAN_KEEP_TAB);
         printf(C_BOLD "Tasks " C_RESET "(%s%d of %d done" C_RESET ")%s", n > 0 && done == n ? C_GREEN : C_BOLD, done, n, tail.data ? tail.data : "");
         sb_free(&tail);
         return;
@@ -2545,14 +2489,14 @@ static void print_task_line(const char *p, size_t l) {
         size_t ml = strlen(K[i].mark);
         if (l >= ml && !strncmp(p, K[i].mark, ml)) {
             sbuf body; sb_init(&body);
-            sb_put_clean(&body, p + ml, l - ml, false);
+            sb_put_clean(&body, p + ml, l - ml, SAN_KEEP_TAB);
             printf("  %s%.*s" C_RESET " %s%s", K[i].mark_col, (int)(ml - 3), p + 2, K[i].text_col, body.data ? body.data : "");   /* (the caller ends the line with a reset) */
             sb_free(&body);
             return;
         }
     }
     sbuf raw; sb_init(&raw);
-    sb_put_clean(&raw, p, l, false);
+    sb_put_clean(&raw, p, l, SAN_KEEP_TAB);
     if (raw.len) fputs(raw.data, stdout);
     sb_free(&raw);
 }
@@ -2645,7 +2589,7 @@ static void tool_arg_summary(const char *name, cJSON *args, char *out, size_t n)
         size_t vl = strcspn(v, "\n");
         bool multi = v[vl] != 0;
         sbuf clean; sb_init(&clean);
-        sb_put_clean(&clean, v, vl, false);
+        sb_put_clean(&clean, v, vl, SAN_KEEP_TAB);
         const char *cv = clean.data ? clean.data : "";
         size_t cl = clean.len;
         bool trunc = cl > (size_t)room;
@@ -2667,7 +2611,7 @@ static void tool_arg_summary(const char *name, cJSON *args, char *out, size_t n)
         char *j = cJSON_PrintUnformatted(args);
         if (j) {
             sbuf clean; sb_init(&clean);
-            sb_put_clean(&clean, j, strlen(j), false);
+            sb_put_clean(&clean, j, strlen(j), SAN_KEEP_TAB);
             size_t maxb = n > 1 ? n - 1 : 0;
             if (maxb > 80) maxb = 80;
             size_t cut = utf8_cut(clean.data ? clean.data : "", clean.len, maxb);
@@ -2681,7 +2625,7 @@ static void tool_arg_summary(const char *name, cJSON *args, char *out, size_t n)
         cJSON *p = cJSON_GetObjectItemCaseSensitive(args, "path");
         if (cJSON_IsString(p)) {
             sbuf cp; sb_init(&cp);
-            sb_put_clean(&cp, p->valuestring, strlen(p->valuestring), false);
+            sb_put_clean(&cp, p->valuestring, strlen(p->valuestring), SAN_KEEP_TAB);
             size_t l = strlen(out);
             if (l < n - 1) snprintf(out + l, n - l, " in %s", cp.data ? cp.data : "");
             sb_free(&cp);
@@ -3160,7 +3104,7 @@ static void copies_sweep(const char *folder, const char *top) {
             }
             if (cd) closedir(cd);
             sbuf c, o; sb_init(&c); sb_init(&o); bool intr = false;
-            sb_puts(&c, "rm -rf "); sb_put_shq(&c, p.data);
+            sb_puts(&c, "rm -rf "); sb_put_sh_quote(&c, p.data);
             tools_shell_hold(true);
             tools_shell_in(NULL, c.data, 300, &o, &intr, "cleaning up", "worktree");
             tools_shell_hold(false);
@@ -3307,7 +3251,7 @@ static void copy_merge(sub_copies *cs, sub_copy *c, const char *held, sbuf *note
 static void copies_end(sub_copies *cs) {
     if (cs->base && !cs->kept) {
         sbuf c, o; sb_init(&c); sb_init(&o); bool intr = false;
-        sb_puts(&c, "rm -rf "); sb_put_shq(&c, cs->base);
+        sb_puts(&c, "rm -rf "); sb_put_sh_quote(&c, cs->base);
         tools_shell_hold(true);
         tools_shell_in(NULL, c.data, 120, &o, &intr, "cleaning up", "worktree");
         tools_shell_hold(false);
@@ -4474,12 +4418,12 @@ static void cmd_advisor(const char *arg) {
     int current = 0;
     for (int i = 0; i < n; i++) {
         cJSON *mo = cJSON_GetArrayItem(list, i);
-        const char *nm = jstr_or(mo, "name", NULL);
+        const char *nm = json_str(mo, "name", NULL);
         if (!nm) { names[i + 1] = ""; own[i + 1] = NULL; descs[i + 1] = ""; continue; }
         names[i + 1] = nm;
         bool cur = g_cfg.advisor && !strcmp(names[i + 1], g_cfg.advisor);
         sbuf d; sb_init(&d);
-        sb_printf(&d, "%-7s%s%s%s", jstr_or(mo, "size", ""),
+        sb_printf(&d, "%-7s%s%s%s", json_str(mo, "size", ""),
                   cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(mo, "thinking")) ? " · thinking" : "",
                   g_cfg.model && !strcmp(names[i + 1], g_cfg.model) ? " · the model doing the work" : "", cur ? " · current" : "");
         own[i + 1] = sb_detach(&d); descs[i + 1] = own[i + 1];
@@ -4802,17 +4746,6 @@ static bool run_turn_body(void) {
 }
 
 /* ---------- @file mentions ---------- */
-static void sb_put_xml_attr(sbuf *b, const char *s) {
-    for (; s && *s; s++) {
-        if (*s == '"') sb_puts(b, "&quot;");
-        else if (*s == '&') sb_puts(b, "&amp;");
-        else if (*s == '<') sb_puts(b, "&lt;");
-        else if (*s == '>') sb_puts(b, "&gt;");
-        else if ((unsigned char)*s < 0x20 || *s == 0x7f) sb_putc(b, ' ');
-        else sb_putc(b, *s);
-    }
-}
-
 /* Append file/directory body while replacing embedded NULs with U+FFFD and neutralizing closing tag. */
 static void sb_put_xml_body(sbuf *b, const char *s, size_t n, const char *close_tag) {
     size_t tl = strlen(close_tag);
@@ -6010,7 +5943,7 @@ static int cmd_goal(const char *arg) {
     { sbuf raw; sb_init(&raw); sb_printf(&raw, "/goal %s", arg); typed_note(raw.data, spec.task); sb_free(&raw); }
     add_message("user", spec.task);
     sbuf o, c; sb_init(&o); sb_init(&c); bool intr = false;
-    sb_puts(&c, "mkdir -p "); sb_put_shq(&c, root);
+    sb_puts(&c, "mkdir -p "); sb_put_sh_quote(&c, root);
     tools_shell_in(NULL, c.data, 30, &o, &intr, "preparing the goal", "goal");
     sb_clear(&c); sb_clear(&o);
 
@@ -6020,7 +5953,7 @@ static int cmd_goal(const char *arg) {
     sb_clear(&c); sb_clear(&o);
     if (!snapped) {
         printf(C_RED "✗ cannot snapshot the working tree of this repository" C_RESET "\n");
-        sb_puts(&c, "rm -rf "); sb_put_shq(&c, root); tools_shell_in(NULL, c.data, 60, &o, &intr, "cleaning up", "goal");
+        sb_puts(&c, "rm -rf "); sb_put_sh_quote(&c, root); tools_shell_in(NULL, c.data, 60, &o, &intr, "cleaning up", "goal");
         sb_free(&c); sb_free(&o); free(top); free(root); goal_spec_free(&spec);
         add_message("assistant", "[/goal: the working tree could not be snapshotted; nothing was run.]");
         session_save();
@@ -6165,7 +6098,7 @@ static int cmd_goal(const char *arg) {
 
     /* cleanup on every way out: the copies, the snapshot's worktrees, the folder */
     sb_clear(&c); sb_clear(&o);
-    sb_puts(&c, "git -C "); sb_put_shq(&c, top); sb_puts(&c, " worktree prune >/dev/null 2>&1; rm -rf "); sb_put_shq(&c, root);
+    sb_puts(&c, "git -C "); sb_put_sh_quote(&c, top); sb_puts(&c, " worktree prune >/dev/null 2>&1; rm -rf "); sb_put_sh_quote(&c, root);
     tools_shell_in(NULL, c.data, 120, &o, &intr, "cleaning up", "goal");
     sb_free(&c); sb_free(&o); sb_free(&prior);
     free(top); free(root); goal_spec_free(&spec);
@@ -6439,11 +6372,11 @@ static void cmd_models(void) {
     cJSON *m;
     printf(C_BOLD "%-52s %-8s %s" C_RESET "\n", "model", "size", "capabilities");
     cJSON_ArrayForEach(m, list) {
-        const char *n = jstr_or(m, "name", NULL);
+        const char *n = json_str(m, "name", NULL);
         if (!n) continue;
         bool cur = g_cfg.model && (!strcmp(n, g_cfg.model));
         printf("%s%-52s" C_RESET " %-8s %s%s\n", cur ? C_GREEN "▸ " : "  ", n,
-               jstr_or(m, "size", ""),
+               json_str(m, "size", ""),
                cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "tools")) ? C_CYAN "tools " C_RESET : C_DIM "chat-only " C_RESET,
                cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "thinking")) ? C_MAGENTA "thinking" C_RESET : "");
     }
@@ -6662,12 +6595,12 @@ static void cmd_model_picker(void) {
     int k = 0;
     for (int i = 0; i < nl; i++) {
         cJSON *m = cJSON_GetArrayItem(list, i);
-        const char *mn = jstr_or(m, "name", NULL);
+        const char *mn = json_str(m, "name", NULL);
         if (!mn) continue;
         names[k] = mn;
         bool tools = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "tools"));
         bool think = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "thinking"));
-        const char *size = jstr_or(m, "size", "");
+        const char *size = json_str(m, "size", "");
         sbuf d; sb_init(&d);
         sb_printf(&d, "%-7s %s%s", size, tools ? "tools" : "chat-only", think ? " · thinking" : "");
         char *dt = sb_detach(&d); own[nown++] = dt; descs[k] = dt;
@@ -6990,7 +6923,7 @@ static void cmd_save(const char *arg) {
     sbuf b; sb_init(&b);
     sb_printf(&b, "# corbienest transcript (%s)\n\n", g_cfg.model);
     cJSON *m; cJSON_ArrayForEach(m, g_messages) {
-        const char *role = jstr_or(m, "role", "?");
+        const char *role = json_str(m, "role", "?");
         cJSON *c = cJSON_GetObjectItemCaseSensitive(m, "content");
         if (!strcmp(role, "tool")) { cJSON *tn = cJSON_GetObjectItemCaseSensitive(m, "tool_name"); sb_printf(&b, "<details><summary>tool result: %s</summary>\n\n```\n%s\n```\n</details>\n\n", cJSON_IsString(tn) ? tn->valuestring : "?", c && cJSON_IsString(c) ? c->valuestring : ""); continue; }
         sb_printf(&b, "## %s\n\n%s\n\n", role, c && cJSON_IsString(c) ? c->valuestring : "");
@@ -7900,7 +7833,7 @@ static void suggest_advisor(const char *word, term_sug **items, int *n, bool wor
             return;
         }
         for (int pass = 0; pass < 2; pass++) cJSON_ArrayForEach(m, list) {
-            const char *id_s = jstr_or(m, "id", NULL), *name_s = jstr_or(m, "name", NULL);
+            const char *id_s = json_str(m, "id", NULL), *name_s = json_str(m, "name", NULL);
             if (!id_s) continue;
             bool starts = !strncasecmp(id_s, rest, rl);
             if (working && !provider_model_chat(pv, id_s)) continue;
@@ -7938,7 +7871,7 @@ static void suggest_advisor(const char *word, term_sug **items, int *n, bool wor
     }
     cJSON *list = model_list_get(0, NULL, NULL);
     for (int pass = 0; pass < 2; pass++) cJSON_ArrayForEach(m, list) {
-        const char *name = jstr_or(m, "name", NULL), *size = jstr_or(m, "size", "");
+        const char *name = json_str(m, "name", NULL), *size = json_str(m, "size", "");
         if (!name) continue;
         bool starts = !strncasecmp(name, word, wl);
         if (*n >= MODEL_SUG_MAX || (pass == 0 ? !starts : starts || wl < 2 || !strcasestr(name, word))) continue;

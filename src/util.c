@@ -28,8 +28,11 @@ config_t g_cfg;
 static int g_mode_saved = MODE_MANUAL;
 session_stats g_session;
 
+static void (*g_fatal_hook)(void) = NULL;
+void util_set_fatal_hook(void (*fn)(void)) { g_fatal_hook = fn; }
+
 static void die(const char *fmt, ...) {
-    term_restore();
+    if (g_fatal_hook) g_fatal_hook();
     va_list ap; va_start(ap, fmt);
     fprintf(stderr, "corbienest: ");
     vfprintf(stderr, fmt, ap);
@@ -43,7 +46,20 @@ void *xrealloc(void *p, size_t n) { p = realloc(p, n ? n : 1); if (!p) die("out 
 char *xstrdup(const char *s) { if (!s) return NULL; char *d = strdup(s); if (!d) die("out of memory"); return d; }
 char *xstrndup(const char *s, size_t n) { char *d = xmalloc(n + 1); memcpy(d, s, n); d[n] = 0; return d; }
 
-/* ---------- safe cJSON field accessors ---------- */
+/* Escape XML attribute quotes/angle brackets and flatten C0/DEL control bytes to spaces. */
+void sb_put_xml_attr(sbuf *b, const char *s) {
+    for (; s && *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '&') sb_puts(b, "&amp;");
+        else if (c == '"') sb_puts(b, "&quot;");
+        else if (c == '<') sb_puts(b, "&lt;");
+        else if (c == '>') sb_puts(b, "&gt;");
+        else if (c < 0x20 || c == 0x7f) sb_putc(b, ' ');
+        else sb_putc(b, (char)c);
+    }
+}
+
+/* Safe cJSON field accessors (util.c): return default when missing or wrong type. */
 const char *json_str(const cJSON *obj, const char *key, const char *def) {
     const cJSON *v = cJSON_IsObject(obj) ? cJSON_GetObjectItemCaseSensitive(obj, key) : NULL;
     return cJSON_IsString(v) ? v->valuestring : def;
@@ -2770,70 +2786,151 @@ int git_branch(const char *dir, char *out, size_t n) {
     return 1;
 }
 
-/* The text goes on the end of a sub-agent's log, as plain text: escape sequences and control
- * bytes other than tab and newline are dropped (a fold body is written into the model, where a
- * CR or an ESC would move the cursor). Past `cap` bytes the front goes, cut after a line break,
- * with a note that lines were dropped. */
-/* Append s[0..n) stripping ESC sequences (CSI, OSC, DCS, APC, PM, SOS, 2-byte ESC x),
- * C0 controls except \n and \t, DEL (0x7f), and C1 controls (both UTF-8 U+0080..U+009F
- * and raw bytes 0x80..0x9F). Valid multibyte UTF-8 is preserved. */
-void sb_put_sanitized(sbuf *b, const char *s, size_t n) {
-    if (!b || !s || !n) return;
+/* Skip an OSC/DCS/APC/PM/SOS string payload starting at byte i until BEL, ST (ESC \), UTF-8 ST (C2 9C),
+ * or raw 8-bit ST (0x9C) — advancing cleanly over valid multibyte UTF-8 so embedded 0x9C bytes inside
+ * valid characters (e.g. U+201C "\xe2\x80\x9c" or U+00DC "\xc3\x9c") never terminate the sequence early. */
+static size_t esc_skip_string(const unsigned char *p, size_t i, size_t n) {
+    while (i < n) {
+        unsigned char c = p[i];
+        if (c == 0x07) return i + 1;
+        if (c == 0x1b && i + 1 < n && p[i + 1] == '\\') return i + 2;
+        if (c == 0xc2 && i + 1 < n && p[i + 1] == 0x9c) return i + 2;
+        if (c >= 0xc2 && c <= 0xf4) {
+            size_t ulen = utf8_seq_len(p + i, n - i);
+            if (ulen > 1) { i += ulen; continue; }
+        }
+        if (c == 0x9c) return i + 1;
+        i++;
+    }
+    return n;
+}
+
+/* Return bytes consumed if s[0..n) starts with an ESC, raw C1, or UTF-8 C1 sequence; 0 otherwise. */
+size_t term_esc_skip(const char *s, size_t n) {
+    if (!s || n == 0) return 0;
+    const unsigned char *p = (const unsigned char *)s;
+    unsigned char c0 = p[0];
+    if (c0 == 0x1b) {
+        if (n < 2) return 1;
+        unsigned char c1 = p[1];
+        if (c1 == '[') {   /* CSI: params + intermediate bytes, final 0x40..0x7e */
+            size_t i = 2;
+            while (i < n && (p[i] < 0x40 || p[i] > 0x7e)) i++;
+            return i < n ? i + 1 : n;
+        }
+        if (c1 == ']' || c1 == 'P' || c1 == '_' || c1 == '^' || c1 == 'X')
+            return esc_skip_string(p, 2, n);
+        if (c1 >= 0x80) return 1;   /* do not slice a following multibyte UTF-8 character */
+        return 2;
+    }
+    if (c0 == 0x9b) {
+        size_t i = 1;
+        while (i < n && (p[i] < 0x40 || p[i] > 0x7e)) i++;
+        return i < n ? i + 1 : n;
+    }
+    if (c0 == 0x9d || c0 == 0x90 || c0 == 0x9e || c0 == 0x9f || c0 == 0x98)
+        return esc_skip_string(p, 1, n);
+    if (c0 == 0xc2 && n >= 2) {
+        unsigned char c1 = p[1];
+        if (c1 == 0x9b) {
+            size_t i = 2;
+            while (i < n && (p[i] < 0x40 || p[i] > 0x7e)) i++;
+            return i < n ? i + 1 : n;
+        }
+        if (c1 == 0x9d || c1 == 0x90 || c1 == 0x9e || c1 == 0x9f || c1 == 0x98)
+            return esc_skip_string(p, 2, n);
+        if (c1 >= 0x80 && c1 <= 0x9f) return 2;
+    }
+    return 0;
+}
+
+static bool is_sgr_seq(const char *s, size_t n) {
+    if (n < 3 || (unsigned char)s[0] != 0x1b || s[1] != '[' || s[n - 1] != 'm') return false;
+    for (size_t i = 2; i < n - 1; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!((c >= '0' && c <= '9') || c == ';' || c == ':')) return false;
+    }
+    return true;
+}
+
+/* Canonical UTF-8-preserving sanitizer for untrusted text. Always NUL-terminates `b`.
+ * Strips ESC/CSI/OSC/DCS/APC/PM/SOS, raw & UTF-8 C1 controls, C0/DEL (subject to `flags`),
+ * and any invalid/stray UTF-8 bytes (including 0xA0..0xBF after a truncated ESC sequence).
+ * With SAN_SHOW_CTRL, control/escape/C1 bytes are rendered visibly without swallowing what follows. */
+void sb_put_clean(sbuf *b, const char *s, size_t n, unsigned flags) {
+    if (!b) return;
+    if (!s || !n) { sb_append(b, "", 0); return; }
+    bool keep_nl = (flags & SAN_KEEP_NL) != 0;
+    bool keep_tab = (flags & SAN_KEEP_TAB) != 0;
+    bool ctrl_space = (flags & SAN_CTRL_SPACE) != 0;
+    bool keep_sgr = (flags & SAN_KEEP_SGR) != 0;
+    bool show_ctrl = (flags & SAN_SHOW_CTRL) != 0;
     const unsigned char *p = (const unsigned char *)s;
     for (size_t i = 0; i < n; ) {
         unsigned char c = p[i];
-        if (c == 0x1b) {   /* ESC sequence */
-            if (i + 1 >= n) break;
-            unsigned char nx = p[i + 1];
-            i += 2;
-            if (nx == '[') {   /* CSI: params + intermediate bytes, final 0x40..0x7e */
-                while (i < n && (p[i] < 0x40 || p[i] > 0x7e)) i++;
-                if (i < n) i++;
-            } else if (nx == ']' || nx == 'P' || nx == '_' || nx == '^' || nx == 'X') {   /* OSC/DCS/APC/PM/SOS: ends at BEL or ST (ESC \) */
-                while (i < n) {
-                    if (p[i] == 0x07) { i++; break; }
-                    if (p[i] == 0x1b && i + 1 < n && p[i + 1] == '\\') { i += 2; break; }
-                    if (p[i] == 0x9c) { i++; break; }
-                    i++;
-                }
-            }
+        if (c == 0x1b) {
+            if (show_ctrl && !keep_sgr) { sb_puts(b, "^["); i++; continue; }
+            size_t sk = term_esc_skip(s + i, n - i);
+            if (!sk) sk = 1;
+            if (keep_sgr && is_sgr_seq(s + i, sk)) sb_append(b, s + i, sk);
+            else if (show_ctrl) { sb_puts(b, "^["); sk = 1; }
+            i += sk;
             continue;
         }
         if (c < 0x80) {
-            if (c == '\r' || c == 0x7f || (c < 0x20 && c != '\n' && c != '\t')) { i++; continue; }
+            if (c == '\n') {
+                if (keep_nl) sb_putc(b, '\n');
+                else if (show_ctrl) sb_puts(b, "^J");
+                else if (ctrl_space) sb_putc(b, ' ');
+                i++; continue;
+            }
+            if (c == '\t') {
+                if (ctrl_space) sb_puts(b, "    ");
+                else if (keep_tab) sb_putc(b, '\t');
+                else if (show_ctrl) sb_puts(b, "^I");
+                i++; continue;
+            }
+            if (c < 0x20 || c == 0x7f) {
+                if (show_ctrl) { sb_putc(b, '^'); sb_putc(b, c == 0x7f ? '?' : (char)('@' + c)); }
+                else if (ctrl_space) sb_putc(b, ' ');
+                i++; continue;
+            }
             sb_putc(b, (char)c);
             i++;
             continue;
         }
-        size_t len = utf8_seq_len(p + i, n - i);
-        if (len == 2 && c == 0xC2 && p[i + 1] >= 0x80 && p[i + 1] <= 0x9F) { i += 2; continue; }   /* UTF-8 C1 control */
-        if (len > 0) {
-            sb_append(b, s + i, len);
-            i += len;
+        if (c == 0xc2 && i + 1 < n && p[i + 1] >= 0x80 && p[i + 1] <= 0x9f) {
+            if (show_ctrl) { sb_printf(b, "\\x%02x", p[i + 1]); i += 2; continue; }
+            size_t sk = term_esc_skip(s + i, n - i);
+            i += sk ? sk : 2;
             continue;
         }
-        /* invalid UTF-8 byte: skip raw 8-bit C1 sequence bodies too */
-        if (c == 0x9B) {   /* C1 CSI */
-            i++;
-            while (i < n && (p[i] < 0x40 || p[i] > 0x7e)) i++;
-            if (i < n) i++;
-        } else if (c == 0x9D || c == 0x90 || c == 0x9E || c == 0x9F || c == 0x98) {   /* C1 OSC/DCS/PM/APC/SOS */
-            i++;
-            while (i < n) {
-                if (p[i] == 0x07 || p[i] == 0x9c) { i++; break; }
-                if (p[i] == 0x1b && i + 1 < n && p[i + 1] == '\\') { i += 2; break; }
-                i++;
-            }
-        } else {
-            i++;
+        size_t ulen = utf8_seq_len(p + i, n - i);
+        if (ulen > 1) {
+            sb_append(b, s + i, ulen);
+            i += ulen;
+            continue;
         }
+        if (c >= 0x80 && c <= 0x9f) {
+            if (show_ctrl) { sb_printf(b, "\\x%02x", c); i++; continue; }
+            size_t sk = term_esc_skip(s + i, n - i);
+            i += sk ? sk : 1;
+            continue;
+        }
+        if (show_ctrl) sb_printf(b, "\\x%02x", c);
+        i++;   /* drop invalid lead or stray UTF-8 continuation byte (0xA0..0xBF) */
     }
+    sb_append(b, "", 0);
 }
 
+/* The text goes on the end of a sub-agent's log, as plain text: escape sequences and control
+ * bytes other than tab and newline are dropped (a fold body is written into the model, where a
+ * CR or an ESC would move the cursor). Past `cap` bytes the front goes, cut after a line break,
+ * with a note that lines were dropped. */
 void agent_log_add(sbuf *log, const char *text, size_t cap) {
     static const char NOTE[] = "… earlier lines dropped\n";
     size_t nl = strlen(NOTE);
-    if (text) sb_put_sanitized(log, text, strlen(text));
+    if (text) sb_put_clean(log, text, strlen(text), SAN_KEEP_NL | SAN_KEEP_TAB);
     if (log->len <= cap) return;
     size_t keep = cap > nl ? cap - nl : 0;   /* what stays, the note included, is at most cap */
     size_t cut = log->len - keep;            /* at least one byte goes */
