@@ -1254,6 +1254,8 @@ void        repo_index_symbol_at(repo_index *idx, const char *path, int line, sb
 void        repo_index_stats(const repo_index *idx, idx_stats *st);
 int         repo_index_embed_sync(repo_index *idx, const char *model, int *embedded_new, int *reused, char *err, size_t err_n);
 void        repo_index_embed_clear(repo_index *idx);   /* drops in-memory vectors */
+typedef repo_index *(*tools_index_ensure_fn)(void);
+extern tools_index_ensure_fn tools_index_ensure;
 void        tools_index_set(repo_index *idx);   /* the live index tools.c queries and marks dirty (NULL = none) */
 
 /* Pure helpers exposed for unit tests (tests/test_unit.c) */

@@ -2956,6 +2956,8 @@ char *ci_read_symbols(const char *rel_path, const char *src, size_t len, const c
             sb_putc(&out, '\n');
             continue;
         }
+        bool batch_cap = (n_items >= 3);
+        enum { BATCH_LINE_CAP = 55, BATCH_BYTE_CAP = 2560 };
         for (int mi = 0; mi < nm && out.len < max_bytes; mi++) {
             const idx_sym *s = &f->syms[matches[mi]];
             if (emitted_syms++ > 0) sb_putc(&out, '\n');
@@ -2964,17 +2966,22 @@ char *ci_read_symbols(const char *rel_path, const char *src, size_t len, const c
             sb_printf(&out, "[%s %s%s%s L%d-%d]\n",
                       sym_kind_name(s->kind), s->parent ? s->parent : "", s->parent ? "." : "",
                       s->name, s->line_start, s->line_end);
+            size_t sym_start = out.len;
+            int sym_lines = 0;
             for (int ln = ls; ln <= le; ln++) {
                 size_t bs, be; line_span(&lt, ln, &bs, &be);
                 size_t ll = be - bs;
                 while (ll > 0 && (src[bs + ll - 1] == '\n' || src[bs + ll - 1] == '\r')) ll--;
-                if (out.len + ll + 16 > max_bytes && ln > ls) {
-                    sb_printf(&out, "[showing L%d-%d of L%d-%d; capped]\n", ls, ln - 1, ls, le);
+                if (ln > ls && (out.len + ll + 16 > max_bytes ||
+                    (batch_cap && (sym_lines >= BATCH_LINE_CAP || out.len - sym_start + ll + 16 > BATCH_BYTE_CAP)))) {
+                    sb_printf(&out, "[showing L%d-%d of L%d-%d; read_file offset=%d to continue]\n",
+                              ls, ln - 1, ls, le, ln);
                     break;
                 }
                 sb_printf(&out, "%6d| ", ln);
                 sb_append(&out, src + bs, ll);
                 sb_putc(&out, '\n');
+                sym_lines++;
             }
         }
     }

@@ -108,6 +108,7 @@ char       *ci_scan_summary(const char *rel_path, const char *src, size_t len, i
 /* Fast single-file structural helpers (zero upfront repo walk, <1 ms per file):
  * - ci_file_outline: compact symbol outline of one file buffer (returns NULL if <3 symbols or unsupported lang)
  * - ci_read_symbols: slice requested comma-separated symbols (supports Parent.name) from one file buffer
+ *   (when 3+ symbols are requested, each body is capped at 55 lines / 2560 bytes)
  * - ci_annotate_grep: annotate `path:line:text` (or single-file `line:text`) grep lines with `[enclosing_sym Lstart-Lend]` */
 char       *ci_file_outline(const char *rel_path, const char *src, size_t len, int max_syms, int *sym_count_out);
 char       *ci_read_symbols(const char *rel_path, const char *src, size_t len, const char *symbols_csv, int ctx_lines, size_t max_bytes);

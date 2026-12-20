@@ -49,9 +49,9 @@ To share one warm cache across multiple agents (e.g. Corbie Nest, Claude Code, A
 | `code_trace` | Trace shortest call path(s) from `from` to `to`, or print a BFS call tree from `from` |
 | `code_impact` | Transitive caller blast radius, subtype/trait implementors, affected files (`rdeps`), and affected tests |
 
-In Corbie Nest itself, `libcodeindex` also upgrades the built-in tools in place without adding extra tool schemas:
-- `read_file(path, symbol="...")` slices comma-separated symbols (supports `Parent.name`) directly from a file without scanning line offsets; un-ranged reads on `>800`-line code files return lines 1–80 plus a compact symbol outline.
-- `grep` adds `mode="files"` (matching paths only), `mode="count"` (`path:count` sorted descending), and `context=0..3` (lines of surrounding context for `mode="matches"`).
+In Corbie Nest itself, `libcodeindex` also upgrades the built-in tools in place (gated under `g_cfg.index`, so `--no-index` stays a pure baseline with zero extra schema tokens):
+- `read_file(path, symbol="...")` slices comma-separated symbols (supports `Parent.name`) directly from a file without scanning line offsets (8 KB total cap; when 3+ symbols are batched, each body is capped at 55 lines / 2.5 KB); un-ranged reads on `>800`-line code files return lines 1–80 plus a compact symbol outline.
+- `grep` adds `mode="count"` (`path:count` sorted descending, for broad frequency sweeps), `mode="files"` (matching paths only, when matches would be huge), `mode="impact"` (transitive callers and affected files for a symbol name in `pattern`), and `mode="trace"` (multi-hop call path for `from->to` in `pattern`). Call-graph modes open the index lazily on first use.
 
 The index is opened lazily on the first tool call (so MCP `initialize` responds in <1 ms) and refreshed incrementally before each query. By default, `codeindex mcp` is strictly local, offline, read-only, skips symlinks, respects `.gitignore`, and confines all `root` arguments to `--root` (default: cwd). For global plugin installs where the host launches the MCP server in the plugin directory (such as Antigravity's `plugins/codeindex/mcp_config.json`), `--allow-project-roots` permits project directories passed via `root` while still blocking system directories (`/`, `/etc`, `/proc`, `/sys`, `/usr`, `/var`, bare `$HOME`) and sensitive dot-directories (`/.ssh`, `/.gnupg`, `/.aws`, `/.config`, etc.).
 

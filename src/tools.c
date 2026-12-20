@@ -208,7 +208,14 @@ void tools_reset_permissions(void) {
     tools_read_cache_clear();
 }
 static repo_index *g_tools_idx = NULL;
-void tools_index_set(repo_index *idx) { g_tools_idx = idx; }
+static bool g_tools_idx_owned = false;
+tools_index_ensure_fn tools_index_ensure = NULL;
+void tools_index_set(repo_index *idx) {
+    if (idx == g_tools_idx) return;
+    if (g_tools_idx_owned && g_tools_idx) repo_index_free(g_tools_idx);
+    g_tools_idx = idx;
+    g_tools_idx_owned = false;
+}
 
 const char *tools_summary_line(void) {
     static char b[256];
@@ -829,10 +836,16 @@ cJSON *tools_definitions(void) {
     prop(p, "path", "string", "Path to the file (relative to the working directory or absolute).");
     prop(p, "offset", "integer", "Optional 1-based line number to start reading from.");
     prop(p, "limit", "integer", "Optional maximum number of lines to return.");
-    prop(p, "symbol", "string", "Optional comma-separated symbol name(s) (or Parent.name) to read directly instead of scanning line offsets.");
-    cJSON_AddItemToArray(arr, mk_tool("read_file",
-        "Read a text file. Returns content with line numbers (by default up to 2000 lines / 64 KB; when index is on, code files over 800 lines return lines 1-80 plus a symbol outline, and non-code files over 800 lines return the first 160 lines / 12 KB). Pass symbol (comma-separated names or Parent.name; takes precedence over offset/limit) to read specific symbol bodies directly, or use offset/limit. Outlines are for navigation only — read the symbol body before asserting behavior.",
-        p, (const char*[]){"path", NULL}));
+    if (g_cfg.index) {
+        prop(p, "symbol", "string", "Optional comma-separated symbol name(s) (or Parent.name) to read directly instead of scanning line offsets.");
+        cJSON_AddItemToArray(arr, mk_tool("read_file",
+            "Read a text file. Returns content with line numbers (by default up to 2000 lines / 64 KB; code files over 800 lines return lines 1-80 plus a symbol outline, and non-code files over 800 lines return the first 160 lines / 12 KB). Pass symbol (comma-separated names or Parent.name; takes precedence over offset/limit; symbol reads cap at 8 KB total, and with 3+ symbols each body caps at 55 lines / 2.5 KB) to read specific symbol bodies directly, or use offset/limit. Outlines are for navigation only — read the symbol body before asserting behavior.",
+            p, (const char*[]){"path", NULL}));
+    } else {
+        cJSON_AddItemToArray(arr, mk_tool("read_file",
+            "Read a text file. Returns content with line numbers (up to 2000 lines / 64 KB). Use offset/limit to page through large files.",
+            p, (const char*[]){"path", NULL}));
+    }
 
     p = cJSON_CreateObject();
     prop(p, "path", "string", "Path of the file to create or overwrite.");
@@ -857,20 +870,27 @@ cJSON *tools_definitions(void) {
         p, (const char*[]){NULL}));
 
     p = cJSON_CreateObject();
-    prop(p, "pattern", "string", "Regular expression (grep -E syntax) to search for.");
+    prop(p, "pattern", "string", g_cfg.index
+        ? "Regular expression (grep -E syntax), or symbol name for mode=\"impact\", or \"from->to\" for mode=\"trace\"."
+        : "Regular expression (grep -E syntax) to search for.");
     prop(p, "path", "string", "File or directory to search recursively. Defaults to the current working directory.");
     prop(p, "include", "string", "Optional glob to restrict files, e.g. \"*.c\" or \"*.py\".");
-    {
-        cJSON *gm = prop(p, "mode", "string", "Output mode: \"matches\" (default, path:line:text), \"files\" (matching file paths only), or \"count\" (path:count sorted by count descending).");
+    if (g_cfg.index) {
+        cJSON *gm = prop(p, "mode", "string", "Output mode: \"matches\" (default — use for normal/symbol lookups), \"count\" (only for broad frequency sweeps), \"files\" (only when matches would be huge), \"impact\" (transitive callers & affected files for a symbol name in pattern via call graph; ignores path/include), or \"trace\" (multi-hop call path for \"from->to\" in pattern via call graph; ignores path/include).");
         cJSON *gme = cJSON_AddArrayToObject(gm, "enum");
         cJSON_AddItemToArray(gme, cJSON_CreateString("matches"));
-        cJSON_AddItemToArray(gme, cJSON_CreateString("files"));
         cJSON_AddItemToArray(gme, cJSON_CreateString("count"));
+        cJSON_AddItemToArray(gme, cJSON_CreateString("files"));
+        cJSON_AddItemToArray(gme, cJSON_CreateString("impact"));
+        cJSON_AddItemToArray(gme, cJSON_CreateString("trace"));
+        cJSON_AddItemToArray(arr, mk_tool("grep",
+            "Search file contents recursively with a regular expression, or query the call graph. Use mode=\"matches\" (default, path:line:text with symbol annotations) for normal/symbol lookups, mode=\"count\" only for broad frequency sweeps, mode=\"files\" only when matches would be huge, mode=\"impact\" (pattern=\"sym\") for transitive callers & affected files, or mode=\"trace\" (pattern=\"from->to\") for multi-hop call paths. Output is capped at 300 lines / 32 KB, so narrow the pattern, path or include glob rather than grepping broadly.",
+            p, (const char*[]){"pattern", NULL}));
+    } else {
+        cJSON_AddItemToArray(arr, mk_tool("grep",
+            "Search file contents recursively with a regular expression. Output is capped at 300 lines / 32 KB, so narrow the pattern, path or include glob rather than grepping broadly.",
+            p, (const char*[]){"pattern", NULL}));
     }
-    prop(p, "context", "integer", "Optional lines of surrounding context (0-3) around each match when mode is \"matches\". Default 0.");
-    cJSON_AddItemToArray(arr, mk_tool("grep",
-        "Search file contents recursively with a regular expression. Use mode=\"files\" for matching paths only, mode=\"count\" for per-file match counts, or mode=\"matches\" (default, path:line:text with symbol annotations at context=0, or plain context lines with context=1..3). Output is capped at 300 lines / 32 KB, so narrow the pattern, path or include glob rather than grepping broadly.",
-        p, (const char*[]){"pattern", NULL}));
 
     p = cJSON_CreateObject();
     prop(p, "command", "string", "The shell command to run (executed with /bin/sh -c). Use it for git, build tools, tests, package managers, find, etc.");
@@ -1225,13 +1245,19 @@ static tool_status t_read_file(cJSON *args, sbuf *out) {
     int offset = jint(args, "offset", 1), limit = jint(args, "limit", 0);
     if (offset < 1) offset = 1;
 
-    /* Symbol-filtered reads bypass rf_cache so they never alias whole-file/offset entries. */
+    /* Symbol-filtered reads require the repository index and bypass rf_cache so they never alias whole-file/offset entries. */
     if (has_symbol) {
+        if (!g_cfg.index) {
+            sb_puts(out, "error: read_file 'symbol' requires the repository index (/index on to enable)");
+            free(p);
+            return TOOL_ERROR;
+        }
         size_t len = 0;
         char *d = read_whole_file(p, &len, READ_FILE_MAX);
         if (!d) { sb_printf(out, "error: cannot read %s: %s", path, strerror(errno)); free(p); return TOOL_ERROR; }
         if (memchr(d, 0, len)) { sb_printf(out, "error: %s appears to be a binary file", path); free(d); free(p); return TOOL_ERROR; }
-        char *slices = idx_read_symbols(path, d, len, symbol, 0, READ_CAP);
+        enum { READ_SYMBOL_CAP = 8192 };
+        char *slices = idx_read_symbols(path, d, len, symbol, 0, READ_SYMBOL_CAP);
         free(d); free(p);
         if (slices) {
             sb_puts(out, slices);
@@ -2351,33 +2377,8 @@ static void grep_format_files(const char *raw, size_t len, const char *cwd, size
     }
 }
 
-static void grep_format_context(const char *raw, size_t len, const char *cwd, size_t cwd_len,
-                                size_t max_bytes, sbuf *out) {
-    enum { LINE_CAP = 220 };
-    const char *p = raw, *end = raw + len;
-    int emitted = 0;
-    while (p < end) {
-        const char *nl = memchr(p, '\n', (size_t)(end - p));
-        size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
-        while (ll > 0 && p[ll - 1] == '\r') ll--;
-        const char *lp; size_t fl;
-        grep_strip_prefix(p, ll, cwd, cwd_len, &lp, &fl);
-        size_t show = fl;
-        if (show > LINE_CAP) {
-            show = LINE_CAP;
-            while (show > 0 && ((unsigned char)lp[show] & 0xC0) == 0x80) show--;
-        }
-        if (emitted > 0 && out->len + show + 32 > max_bytes) {
-            sb_puts(out, "... (output capped; narrow pattern, path, or include glob)\n");
-            break;
-        }
-        sb_append(out, lp, show);
-        if (show < fl) sb_printf(out, " ...[+%zu chars]", fl - show);
-        sb_putc(out, '\n');
-        emitted++;
-        p = nl ? nl + 1 : end;
-    }
-}
+static repo_index *active_index(bool *owned);
+static void release_index(repo_index *idx, bool owned);
 
 static tool_status t_grep(cJSON *args, sbuf *out) {
     const char *pat = jstr(args, "pattern", NULL);
@@ -2385,15 +2386,67 @@ static tool_status t_grep(cJSON *args, sbuf *out) {
     const char *inc = jstr(args, "include", NULL);
     const char *mode_s = jstr(args, "mode", "matches");
     if (!pat || !*pat) { sb_puts(out, "error: missing 'pattern'"); return TOOL_ERROR; }
-    enum { GM_MATCHES = 0, GM_FILES, GM_COUNT } mode = GM_MATCHES;
+    if (!g_cfg.index) {
+        if (mode_s && *mode_s && strcmp(mode_s, "matches") != 0) {
+            sb_printf(out, "error: grep mode '%s' requires the repository index (/index on to enable)", mode_s);
+            return TOOL_ERROR;
+        }
+        mode_s = "matches";
+    }
+    enum { GM_MATCHES = 0, GM_FILES, GM_COUNT, GM_IMPACT, GM_TRACE } mode = GM_MATCHES;
     if (!mode_s || !*mode_s || !strcmp(mode_s, "matches")) mode = GM_MATCHES;
     else if (!strcmp(mode_s, "files")) mode = GM_FILES;
     else if (!strcmp(mode_s, "count")) mode = GM_COUNT;
-    else { sb_printf(out, "error: invalid grep mode '%s' (expected matches, files, or count)", mode_s); return TOOL_ERROR; }
-    int ctx = jint(args, "context", 0);
-    if (ctx < 0) ctx = 0;
-    if (ctx > 3) ctx = 3;
-    if (mode != GM_MATCHES) ctx = 0;
+    else if (!strcmp(mode_s, "impact")) mode = GM_IMPACT;
+    else if (!strcmp(mode_s, "trace")) mode = GM_TRACE;
+    else { sb_printf(out, "error: invalid grep mode '%s' (expected matches, files, count, impact, or trace)", mode_s); return TOOL_ERROR; }
+    if (mode == GM_IMPACT) {
+        while (*pat == ' ' || *pat == '\t' || *pat == '\r' || *pat == '\n') pat++;
+        size_t sl = strlen(pat);
+        while (sl > 0 && (pat[sl - 1] == ' ' || pat[sl - 1] == '\t' || pat[sl - 1] == '\r' || pat[sl - 1] == '\n')) sl--;
+        if (!sl) { sb_puts(out, "error: missing symbol name in 'pattern' for mode=\"impact\""); return TOOL_ERROR; }
+        if (sl >= 256) { sb_puts(out, "error: symbol name too long"); return TOOL_ERROR; }
+        char sym[256];
+        memcpy(sym, pat, sl); sym[sl] = '\0';
+        bool owned = false;
+        repo_index *idx = active_index(&owned);
+        if (!idx) { sb_puts(out, "error: could not open repository index"); return TOOL_ERROR; }
+        repo_index_impact(idx, sym, 4, 40, false, out);
+        release_index(idx, owned);
+        return TOOL_OK;
+    }
+    if (mode == GM_TRACE) {
+        const char *arrow = strstr(pat, "->");
+        if (!arrow) {
+            sb_puts(out, "error: mode=\"trace\" requires 'from->to' in pattern (e.g. \"main->parse_args\")");
+            return TOOL_ERROR;
+        }
+        const char *f = pat, *fe = arrow;
+        while (f < fe && (*f == ' ' || *f == '\t' || *f == '\r' || *f == '\n')) f++;
+        while (fe > f && (fe[-1] == ' ' || fe[-1] == '\t' || fe[-1] == '\r' || fe[-1] == '\n')) fe--;
+        const char *t = arrow + 2, *te = t + strlen(t);
+        while (t < te && (*t == ' ' || *t == '\t' || *t == '\r' || *t == '\n')) t++;
+        while (te > t && (te[-1] == ' ' || te[-1] == '\t' || te[-1] == '\r' || te[-1] == '\n')) te--;
+        if (strstr(t, "->")) {
+            sb_puts(out, "error: mode=\"trace\" takes a single 'from->to' pair (only one '->')");
+            return TOOL_ERROR;
+        }
+        size_t fl = (size_t)(fe - f), tl = (size_t)(te - t);
+        if (!fl || !tl) {
+            sb_puts(out, "error: mode=\"trace\" requires non-empty 'from->to' in pattern (e.g. \"main->parse_args\")");
+            return TOOL_ERROR;
+        }
+        if (fl >= 256 || tl >= 256) { sb_puts(out, "error: symbol name too long"); return TOOL_ERROR; }
+        char from[256], to[256];
+        memcpy(from, f, fl); from[fl] = '\0';
+        memcpy(to, t, tl); to[tl] = '\0';
+        bool owned = false;
+        repo_index *idx = active_index(&owned);
+        if (!idx) { sb_puts(out, "error: could not open repository index"); return TOOL_ERROR; }
+        repo_index_trace(idx, from, to, 6, 40, false, out);
+        release_index(idx, owned);
+        return TOOL_OK;
+    }
     if (!*path) path = ".";
     char *p = tool_path(path);
     bool p_is_file = is_file(p);
@@ -2431,7 +2484,6 @@ static tool_status t_grep(cJSON *args, sbuf *out) {
 
     if (use_git_grep) {
         sb_printf(&cmd, "{ git grep --untracked %s --no-color ", gg_flags);
-        if (ctx > 0) sb_printf(&cmd, "-C %d ", ctx);
         sb_puts(&cmd, "-e ");
         sh_quote(&cmd, pat);
         sb_puts(&cmd, " -- ");
@@ -2455,7 +2507,6 @@ static tool_status t_grep(cJSON *args, sbuf *out) {
         }
         /* Safety net: if git grep errors (exit >= 2, e.g. unsupported glob), fall back to GNU grep. */
         sb_printf(&cmd, " 2>/dev/null; if [ $? -ge 2 ]; then grep %s ", gr_flags);
-        if (ctx > 0) sb_printf(&cmd, "-C %d ", ctx);
         grep_append_excludes(&cmd, true);
         if (inc && *inc) { sb_puts(&cmd, "--include="); sh_quote(&cmd, inc); sb_putc(&cmd, ' '); }
         sb_puts(&cmd, "-e "); sh_quote(&cmd, pat); sb_puts(&cmd, " -- ");
@@ -2464,7 +2515,6 @@ static tool_status t_grep(cJSON *args, sbuf *out) {
         else sb_puts(&cmd, " 2>/dev/null; fi; } | head -n 300");
     } else {
         sb_printf(&cmd, "grep %s ", gr_flags);
-        if (ctx > 0) sb_printf(&cmd, "-C %d ", ctx);
         grep_append_excludes(&cmd, g_cfg.index);
         if (inc && *inc) { sb_puts(&cmd, "--include="); sh_quote(&cmd, inc); sb_putc(&cmd, ' '); }
         sb_puts(&cmd, "-e "); sh_quote(&cmd, pat); sb_puts(&cmd, " -- ");
@@ -2486,9 +2536,6 @@ static tool_status t_grep(cJSON *args, sbuf *out) {
         if (!found) sb_printf(out, "No matches for /%s/ in %s", pat, path);
     } else if (mode == GM_FILES) {
         grep_format_files(o.data, o.len, cwd, cwd_len, OUT_CAP, out);
-    } else if (ctx > 0) {
-        if (g_cfg.index) grep_format_context(o.data, o.len, cwd, cwd_len, OUT_CAP, out);
-        else { cap_output(&o, OUT_CAP); sb_append(out, o.data, o.len); }
     } else if (g_cfg.index) {
         /* Format BEFORE cap_output so one huge minified JS/JSON line gets line-capped to 220 chars
          * instead of truncating all subsequent matches, and multi-match files share one header. */
@@ -2828,7 +2875,11 @@ static repo_index *active_index(bool *owned) {
         if (tmp) *owned = true;
         return tmp;
     }
-    if (!g_tools_idx) g_tools_idx = repo_index_open(".");
+    if (tools_index_ensure) return tools_index_ensure();
+    if (!g_tools_idx) {
+        g_tools_idx = repo_index_open(".");
+        g_tools_idx_owned = (g_tools_idx != NULL);
+    }
     return g_tools_idx;
 }
 static void release_index(repo_index *idx, bool owned) {

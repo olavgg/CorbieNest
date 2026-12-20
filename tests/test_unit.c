@@ -5433,14 +5433,24 @@ static void test_phase_a_tools(void) {
     g_cfg.interactive = false;
     tools_read_cache_clear();
 
-    /* 1. Tool schemas accurately advertise read_file(symbol) and grep(mode, context) with zero code_* bloat */
+    /* 1. Tool schemas: when index is on, advertise read_file(symbol) and grep(mode=matches|count|files|impact|trace) with no context and zero code_* bloat; when index is off, hide symbol and mode. */
     cJSON *defs = tools_definitions();
     char *dtxt = cJSON_PrintUnformatted(defs);
     CHECK(dtxt != NULL);
     CHECK(!strstr(dtxt, "\"code_outline\"") && !strstr(dtxt, "\"code_search\"") && !strstr(dtxt, "\"code_symbol\""));
     CHECK(strstr(dtxt, "\"symbol\"") && strstr(dtxt, "800 lines") && strstr(dtxt, "Outlines are for navigation only"));
-    CHECK(strstr(dtxt, "\"mode\"") && strstr(dtxt, "\"files\"") && strstr(dtxt, "\"count\"") && strstr(dtxt, "\"context\""));
+    CHECK(strstr(dtxt, "\"mode\"") && strstr(dtxt, "\"files\"") && strstr(dtxt, "\"count\"") &&
+          strstr(dtxt, "\"impact\"") && strstr(dtxt, "\"trace\"") && !strstr(dtxt, "\"context\""));
     free(dtxt); cJSON_Delete(defs);
+
+    g_cfg.index = false;
+    defs = tools_definitions();
+    dtxt = cJSON_PrintUnformatted(defs);
+    CHECK(dtxt != NULL);
+    CHECK(!strstr(dtxt, "\"symbol\"") && !strstr(dtxt, "\"mode\"") && !strstr(dtxt, "\"context\"") &&
+          !strstr(dtxt, "\"impact\"") && !strstr(dtxt, "\"trace\"") && !strstr(dtxt, "800 lines"));
+    free(dtxt); cJSON_Delete(defs);
+    g_cfg.index = true;
 
     /* 2. read_file(path, symbol=...) — single, comma-separated, Parent.name, missing hint, binary, unsupported, no rf_cache aliasing */
     char py_p[PATH_MAX], txt_p[PATH_MAX], bin_p[PATH_MAX];
@@ -5677,7 +5687,63 @@ static void test_phase_a_tools(void) {
     sb_init(&out); CHECK(tools_execute("read_file", a, &out) == TOOL_OK && strstr(out.data, "already read earlier")); sb_free(&out);
     cJSON_Delete(a);
 
-    /* 5. grep mode="files", mode="count", context=1, invalid mode */
+    /* When index is off, read_file(symbol) and non-default grep(mode) are rejected */
+    g_cfg.index = false;
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "path", py_p);
+    cJSON_AddStringToObject(a, "symbol", "alpha");
+    sb_init(&out);
+    CHECK(tools_execute("read_file", a, &out) == TOOL_ERROR && strstr(out.data, "requires the repository index"));
+    sb_free(&out); cJSON_Delete(a);
+
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "pattern", "alpha");
+    cJSON_AddStringToObject(a, "path", py_p);
+    cJSON_AddStringToObject(a, "mode", "count");
+    sb_init(&out);
+    CHECK(tools_execute("grep", a, &out) == TOOL_ERROR && strstr(out.data, "requires the repository index"));
+    sb_free(&out); cJSON_Delete(a);
+
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "pattern", "alpha");
+    cJSON_AddStringToObject(a, "path", py_p);
+    cJSON_AddStringToObject(a, "mode", "impact");
+    sb_init(&out);
+    CHECK(tools_execute("grep", a, &out) == TOOL_ERROR && strstr(out.data, "requires the repository index"));
+    sb_free(&out); cJSON_Delete(a);
+
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "pattern", "alpha");
+    cJSON_AddStringToObject(a, "path", py_p);
+    cJSON_AddStringToObject(a, "mode", "matches");
+    sb_init(&out);
+    CHECK(tools_execute("grep", a, &out) == TOOL_OK && strstr(out.data, "alpha"));
+    sb_free(&out); cJSON_Delete(a);
+    g_cfg.index = true;
+
+    /* Batched read_file(symbol) with 3+ symbols caps each body at 55 lines / 2.5 KB and total at ~8 KB */
+    char batch_p[PATH_MAX];
+    CHECK(snprintf(batch_p, sizeof batch_p, "%s/batch.c", dir) < (int)sizeof batch_p);
+    sbuf bb; sb_init(&bb);
+    for (int sidx = 0; sidx < 4; sidx++) {
+        sb_printf(&bb, "int big_fn_%d(int x) {\n", sidx);
+        for (int li = 0; li < 80; li++)
+            sb_printf(&bb, "    x += %d; /* body line %02d for padding to verify per-symbol cap */\n", li, li);
+        sb_puts(&bb, "    return x;\n}\n\n");
+    }
+    CHECK(write_whole_file(batch_p, bb.data, bb.len) == 0);
+    sb_free(&bb);
+
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "path", batch_p);
+    cJSON_AddStringToObject(a, "symbol", "big_fn_0, big_fn_1, big_fn_2, big_fn_3");
+    sb_init(&out);
+    CHECK(tools_execute("read_file", a, &out) == TOOL_OK);
+    CHECK(strstr(out.data, "[showing L") && strstr(out.data, "read_file offset="));
+    CHECK(out.len <= 8192 + 128);
+    sb_free(&out); cJSON_Delete(a);
+
+    /* 5. grep mode="files", mode="count", mode="impact", mode="trace", invalid mode */
     char g1[PATH_MAX], g2[PATH_MAX], g3[PATH_MAX];
     CHECK(snprintf(g1, sizeof g1, "%s/one.c", dir) < (int)sizeof g1);
     CHECK(snprintf(g2, sizeof g2, "%s/many.c", dir) < (int)sizeof g2);
@@ -5729,28 +5795,6 @@ static void test_phase_a_tools(void) {
     CHECK(tools_execute("grep", a, &out) == TOOL_OK && strstr(out.data, "many.c:4"));
     sb_free(&out); cJSON_Delete(a);
 
-    /* context=1 preserves surrounding lines and -- hunk separator */
-    a = cJSON_CreateObject();
-    cJSON_AddStringToObject(a, "pattern", "NEEDLE_TOK");
-    cJSON_AddStringToObject(a, "path", g1);
-    cJSON_AddNumberToObject(a, "context", 1);
-    sb_init(&out);
-    CHECK(tools_execute("grep", a, &out) == TOOL_OK);
-    CHECK(strstr(out.data, "1-before") && strstr(out.data, "2:NEEDLE_TOK 1") && strstr(out.data, "3-after") &&
-          strstr(out.data, "--") && strstr(out.data, "10:NEEDLE_TOK 2") && strstr(out.data, "11-end"));
-    sb_free(&out); cJSON_Delete(a);
-
-    /* context=1 on directory preserves path-line-text (both GNU and BSD grep use path-N-text) */
-    a = cJSON_CreateObject();
-    cJSON_AddStringToObject(a, "pattern", "NEEDLE_TOK");
-    cJSON_AddStringToObject(a, "path", dir);
-    cJSON_AddStringToObject(a, "include", "one.c");
-    cJSON_AddNumberToObject(a, "context", 1);
-    sb_init(&out);
-    CHECK(tools_execute("grep", a, &out) == TOOL_OK);
-    CHECK(strstr(out.data, "one.c-1-before") && strstr(out.data, "one.c:2:NEEDLE_TOK 1") && strstr(out.data, "one.c-3-after"));
-    sb_free(&out); cJSON_Delete(a);
-
     /* invalid mode errors cleanly */
     a = cJSON_CreateObject();
     cJSON_AddStringToObject(a, "pattern", "NEEDLE_TOK");
@@ -5759,14 +5803,36 @@ static void test_phase_a_tools(void) {
     CHECK(tools_execute("grep", a, &out) == TOOL_ERROR && strstr(out.data, "invalid grep mode"));
     sb_free(&out); cJSON_Delete(a);
 
-    /* Isolated git-repo grep with mode="count" (chdir into dir so git grep actually runs) */
-    char gr_colon[PATH_MAX], gcmd[PATH_MAX + 64], old_cwd[PATH_MAX];
+    /* mode="trace" validation errors */
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "pattern", "no_arrow_here");
+    cJSON_AddStringToObject(a, "mode", "trace");
+    sb_init(&out);
+    CHECK(tools_execute("grep", a, &out) == TOOL_ERROR && strstr(out.data, "from->to"));
+    sb_free(&out); cJSON_Delete(a);
+
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "pattern", "entry->   ");
+    cJSON_AddStringToObject(a, "mode", "trace");
+    sb_init(&out);
+    CHECK(tools_execute("grep", a, &out) == TOOL_ERROR && strstr(out.data, "non-empty"));
+    sb_free(&out); cJSON_Delete(a);
+
+    /* Isolated git-repo grep with mode="count", mode="impact", and mode="trace" */
+    char gr_colon[PATH_MAX], gr_graph[PATH_MAX], gcmd[PATH_MAX + 64], old_cwd[PATH_MAX];
     CHECK(getcwd(old_cwd, sizeof old_cwd) != NULL);
     CHECK(snprintf(gr_colon, sizeof gr_colon, "%s/foo:12.c", dir) < (int)sizeof gr_colon);
+    CHECK(snprintf(gr_graph, sizeof gr_graph, "%s/graph.c", dir) < (int)sizeof gr_graph);
     CHECK(write_whole_file(gr_colon, "NEEDLE_TOK x\nNEEDLE_TOK y\nNEEDLE_TOK z\n", 39) == 0);
+    const char *graph_src =
+        "int leaf_fn(int v) { return v + 1; }\n"
+        "int mid_fn(int v) { return leaf_fn(v) * 2; }\n"
+        "int top_fn(int v) { return mid_fn(v) - 3; }\n";
+    CHECK(write_whole_file(gr_graph, graph_src, strlen(graph_src)) == 0);
     CHECK(snprintf(gcmd, sizeof gcmd, "git -C '%s' init -q", dir) < (int)sizeof gcmd);
     CHECK(system(gcmd) == 0);
     CHECK(chdir(dir) == 0);
+    tools_index_set(NULL);
     a = cJSON_CreateObject();
     cJSON_AddStringToObject(a, "pattern", "NEEDLE_TOK");
     cJSON_AddStringToObject(a, "path", ".");
@@ -5774,19 +5840,40 @@ static void test_phase_a_tools(void) {
     cJSON_AddStringToObject(a, "mode", "count");
     sb_init(&out);
     CHECK(tools_execute("grep", a, &out) == TOOL_OK);
-    CHECK(chdir(old_cwd) == 0);
     const char *pm2 = strstr(out.data, "many.c:4");
     const char *pc2 = strstr(out.data, "foo:12.c:3");
     const char *po2 = strstr(out.data, "one.c:2");
     CHECK(pm2 && pc2 && po2 && pm2 < pc2 && pc2 < po2);
     sb_free(&out); cJSON_Delete(a);
 
+    /* mode="impact" traverses callers via lazy codeindex */
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "pattern", "  leaf_fn  ");
+    cJSON_AddStringToObject(a, "mode", "impact");
+    sb_init(&out);
+    CHECK(tools_execute("grep", a, &out) == TOOL_OK);
+    CHECK(strstr(out.data, "Impact of leaf_fn") && strstr(out.data, "mid_fn") && strstr(out.data, "top_fn"));
+    sb_free(&out); cJSON_Delete(a);
+
+    /* mode="trace" finds multi-hop path top_fn -> mid_fn -> leaf_fn */
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "pattern", "  top_fn -> leaf_fn  ");
+    cJSON_AddStringToObject(a, "mode", "trace");
+    sb_init(&out);
+    CHECK(tools_execute("grep", a, &out) == TOOL_OK);
+    CHECK(strstr(out.data, "top_fn") && strstr(out.data, "mid_fn") && strstr(out.data, "leaf_fn"));
+    sb_free(&out); cJSON_Delete(a);
+
+    tools_index_set(NULL);
+    repo_index_clear_cache(".");
+    CHECK(chdir(old_cwd) == 0);
+
     tools_read_cache_clear();
     g_cfg.index = prev_idx;
     g_cfg.mode = prev_mode;
     g_cfg.interactive = prev_inter;
-    unlink(py_p); unlink(txt_p); unlink(bin_p); unlink(big_p);
-    unlink(fa); unlink(fb); unlink(g1); unlink(g2); unlink(g3); unlink(gr_colon);
+    unlink(py_p); unlink(txt_p); unlink(bin_p); unlink(big_p); unlink(batch_p);
+    unlink(fa); unlink(fb); unlink(g1); unlink(g2); unlink(g3); unlink(gr_colon); unlink(gr_graph);
     CHECK(snprintf(gcmd, sizeof gcmd, "rm -rf '%s/.git'", dir) < (int)sizeof gcmd);
     CHECK(system(gcmd) == 0);
     rmdir(dir);

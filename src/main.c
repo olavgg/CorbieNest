@@ -775,6 +775,11 @@ static void load_repo_index(bool reopen, bool force, bool ensure) {
     tools_index_set(g_repo_index);
 }
 
+static repo_index *main_index_ensure(void) {
+    if (!g_repo_index) load_repo_index(false, false, true);
+    return g_repo_index;
+}
+
 static bool parallel_runs_here(void);
 static bool batch_can_call(const char *name);
 static char *build_system_prompt(void) {
@@ -5685,6 +5690,7 @@ int main(int argc, char **argv) {
     if (!bench_runs) { mcp_init(); mcp_load(); mcp_add_tools(g_tools); }   /* the servers' tools, before the first request */
     tools_subagent = run_subagent;
     tools_advisor = run_advisor;
+    tools_index_ensure = main_index_ensure;
     term_run_while_busy = run_slash_while_busy;
     load_project_instructions();
     if (!bench_runs) {
