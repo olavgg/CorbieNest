@@ -101,8 +101,12 @@ CI_HDR   := $(CI_DIR)/codeindex.h
 CI_OBJ   := $(CI_DIR)/codeindex.o
 CI_CLIOBJ:= $(CI_DIR)/codeindex_cli.o
 
-SRC := src/main.c src/util.c src/config.c src/web_util.c src/complete.c src/plan.c src/http.c src/term.c src/term_nc.c src/tools.c src/ollama.c src/provider.c src/skills.c src/theme.c src/mcp.c src/agents.c src/stream.c src/worktree.c src/repo_index.c
-OBJ := $(SRC:.c=.o)
+APP_SRC := src/main.c src/memory.c src/session.c src/orchestrate.c src/banner.c
+APP_OBJ := $(APP_SRC:.c=.o)
+LIB_SRC := src/util.c src/config.c src/web_util.c src/complete.c src/plan.c src/http.c src/term.c src/term_nc.c src/tools.c src/ollama.c src/provider.c src/skills.c src/theme.c src/mcp.c src/agents.c src/stream.c src/worktree.c src/repo_index.c
+LIB_OBJ := $(LIB_SRC:.c=.o)
+SRC := $(APP_SRC) $(LIB_SRC)
+OBJ := $(APP_OBJ) $(LIB_OBJ)
 
 corbie: $(OBJ) $(CI_OBJ) $(NC_OBJ)
 	$(CC) $(CFLAGS) -o $@ $(OBJ) $(CI_OBJ) $(NC_OBJ) $(BREW_LDFLAGS) $(HARDEN_LDFLAGS) $(LDLIBS)
@@ -136,6 +140,8 @@ ZLIB_STAMP := .zlib-$(ZLIB)
 $(ZLIB_STAMP):
 	rm -f .zlib-*
 	touch $@
+
+$(APP_OBJ): src/app.h
 
 src/%.o: src/%.c src/common.h $(NC_STAMP) $(SAN_STAMP) $(ZLIB_STAMP)
 	$(CC) $(BREW_CPPFLAGS) $(CFLAGS) $(NC_DEFS) $(ZLIB_DEFS) $(SKILL_DEFS) -c -o $@ $<
@@ -187,7 +193,7 @@ install-codeindex: codeindex
 	install -d "$(DESTDIR)$(PREFIX)/bin"
 	install -m 755 codeindex "$(DESTDIR)$(PREFIX)/bin/codeindex"
 
-LIBOBJ := $(filter-out src/main.o,$(OBJ)) $(CI_OBJ) $(NC_OBJ)
+LIBOBJ := $(LIB_OBJ) $(CI_OBJ) $(NC_OBJ)
 
 tests/test_unit: tests/test_unit.c $(LIBOBJ) src/common.h $(CI_HDR)
 	$(CC) $(BREW_CPPFLAGS) $(CFLAGS) $(NC_DEFS) $(ZLIB_DEFS) -o $@ tests/test_unit.c $(LIBOBJ) $(BREW_LDFLAGS) $(HARDEN_LDFLAGS) $(LDLIBS) -lm
