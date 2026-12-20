@@ -231,7 +231,7 @@ static void resolve_cache_dir(const char *override, char *out, size_t n) {
 }
 
 #define IDX_MAGIC           "CNIX"
-#define IDX_VERSION         7u
+#define IDX_VERSION         8u
 #define IDX_EMB_MAGIC       "CNEB"
 #define IDX_EMB_VERSION     1u
 #define IDX_EMBED_BATCH     32
@@ -252,6 +252,7 @@ static void resolve_cache_dir(const char *override, char *out, size_t n) {
 #define IDX_MAX_BODY_BYTES  (6 * 1024)
 #define IDX_SYM_TOTAL_CAP   (14 * 1024)
 #define IDX_SEARCH_CAP      (5 * 1024)
+#define IDX_INLINE_BODY_BYTES 1200
 #define FBUF_CACHE_SLOTS    16
 #define SCAN_CACHE_SLOTS    32
 
@@ -436,6 +437,40 @@ static int detect_lang(const char *rel) {
     if (!strcasecmp(e, "mk")) return LANG_MAKE;
     if (!strcasecmp(e, "md") || !strcasecmp(e, "markdown")) return LANG_MD;
     return LANG_OTHER;
+}
+
+static bool ends_with_ci(const char *s, const char *suf) {
+    if (!s || !suf) return false;
+    size_t ls = strlen(s), lf = strlen(suf);
+    return ls >= lf && !strcasecmp(s + ls - lf, suf);
+}
+
+static bool is_minified_js_path(const char *rel) {
+    return ends_with_ci(rel, ".min.js") ||
+           ends_with_ci(rel, ".min.mjs") ||
+           ends_with_ci(rel, ".min.cjs") ||
+           ends_with_ci(rel, ".bundle.js") ||
+           ends_with_ci(rel, ".standalone.js");
+}
+
+static bool is_minified_js_buf(const char *buf, size_t len) {
+    if (!buf || len <= 4096) return false;
+    size_t sample = len < 8192 ? len : 8192;
+    size_t line_len = 0, lines = 0, long_bytes = 0;
+    for (size_t i = 0; i < sample; i++) {
+        if (buf[i] == '\n') {
+            if (line_len > 2000) long_bytes += line_len;
+            lines++;
+            line_len = 0;
+        } else {
+            line_len++;
+        }
+    }
+    if (line_len > 2000) long_bytes += line_len;
+    if (line_len > 0 || lines == 0) lines++;
+    if (long_bytes * 2 > sample) return true;
+    if (lines <= 3 && sample > 2000) return true;
+    return (double)sample / (double)lines > 400.0;
 }
 
 static bool is_header_file(const char *rel) {
@@ -792,6 +827,35 @@ static char *clean_sig(const char *src, size_t s, size_t e) {
     return r;
 }
 
+/* Ignore pure divider/banner comments such as "---- Read ----" or "===== ". */
+static bool is_divider_comment(const char *s, size_t n) {
+    size_t div = 0, alnum = 0, words = 0, max_word = 0, cur_word = 0;
+    size_t div_run = 0, max_div_run = 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '-' || c == '=' || c == '*' || c == '#' || c == '/' || c == '_' || c == '~') {
+            div++;
+            div_run++;
+            if (div_run > max_div_run) max_div_run = div_run;
+            if (cur_word > 0) { if (cur_word > max_word) max_word = cur_word; cur_word = 0; }
+        } else if (c >= 0x80 || isalnum(c)) {
+            alnum++;
+            if (cur_word == 0) words++;
+            cur_word++;
+            div_run = 0;
+        } else {
+            if (cur_word > 0) { if (cur_word > max_word) max_word = cur_word; cur_word = 0; }
+            div_run = 0;
+        }
+    }
+    if (cur_word > max_word) max_word = cur_word;
+    size_t non_ws = div + alnum;
+    if (alnum == 0) return true;
+    if (max_div_run >= 3 && words <= 2 && max_word <= 12) return true;
+    if (non_ws > 0 && div * 2 >= non_ws && words <= 2) return true;
+    return false;
+}
+
 /* Extract first readable line of a preceding doc comment (or Python body docstring). */
 static char *extract_doc(const char *src, const line_tab *lt, int line_start, int lang) {
     /* Python docstring right after def/class line */
@@ -806,7 +870,7 @@ static char *extract_doc(const char *src, const line_tab *lt, int line_start, in
                 if (end + 2 < e && (!memcmp(src + end, "\"\"\"", 3) || !memcmp(src + end, "'''", 3))) break;
                 end++;
             }
-            if (end > s) return clean_sig(src, s, end);
+            if (end > s && !is_divider_comment(src + s, end - s)) return clean_sig(src, s, end);
         }
     }
     /* Look above line_start for a preceding doc comment (skipping Java @Annotations and closing block-comment lines) */
@@ -824,14 +888,14 @@ static char *extract_doc(const char *src, const line_tab *lt, int line_start, in
             if (n >= 4 && p[0] == '/' && p[1] == '*') {
                 p += 2; n -= 4;
                 while (n && (*p == '*' || *p == '!' || *p == ' ')) { p++; n--; }
-                if (n >= 4) { free(best); return clean_sig(p, 0, n); }
+                if (n >= 4 && !is_divider_comment(p, n)) { free(best); return clean_sig(p, 0, n); }
                 break;
             }
             in_block = true;
             n -= 2;
             while (n && (p[n - 1] == ' ' || p[n - 1] == '\t' || p[n - 1] == '*')) n--;
             while (n && (*p == '*' || *p == ' ')) { p++; n--; }
-            if (n >= 4 && p[0] != '@') { free(best); best = clean_sig(p, 0, n); }
+            if (n >= 4 && p[0] != '@' && !is_divider_comment(p, n)) { free(best); best = clean_sig(p, 0, n); }
             continue;
         }
         if (in_block) {
@@ -839,25 +903,33 @@ static char *extract_doc(const char *src, const line_tab *lt, int line_start, in
             if (start) { p += 2; n -= 2; }
             while (n && (*p == '*' || *p == '!' || *p == ' ')) { p++; n--; }
             /* Prefer first non-@tag summary line near top of Javadoc/Doxygen block */
-            if (n >= 4 && p[0] != '@') { free(best); best = clean_sig(p, 0, n); }
+            if (n >= 4 && p[0] != '@' && !is_divider_comment(p, n)) { free(best); best = clean_sig(p, 0, n); }
             if (start) break;
             continue;
         }
         if (n >= 2 && p[0] == '/' && p[1] == '/') {
             p += 2; n -= 2; while (n && (*p == '/' || *p == '!' || *p == ' ')) { p++; n--; }
+            if (n == 0) continue;
+            if (is_divider_comment(p, n)) break;
             if (n >= 4) { free(best); return clean_sig(p, 0, n); }
         } else if (n >= 2 && p[0] == '/' && p[1] == '*') {
             p += 2; n -= 2;
             if (n >= 2 && p[n - 2] == '*' && p[n - 1] == '/') n -= 2;
             while (n && (*p == '*' || *p == '!' || *p == ' ')) { p++; n--; }
+            if (n == 0) continue;
+            if (is_divider_comment(p, n)) break;
             if (n >= 4) { free(best); return clean_sig(p, 0, n); }
         } else if (n >= 2 && p[0] == '*' && p[1] != '/') {
             p++; n--;
             if (n >= 2 && p[n - 2] == '*' && p[n - 1] == '/') n -= 2;
             while (n && (*p == '*' || *p == ' ')) { p++; n--; }
+            if (n == 0) continue;
+            if (is_divider_comment(p, n)) break;
             if (n >= 4) { free(best); return clean_sig(p, 0, n); }
         } else if ((lang == LANG_PY || lang == LANG_SH || lang == LANG_MAKE) && p[0] == '#') {
             p++; n--; while (n && (*p == '#' || *p == ' ')) { p++; n--; }
+            if (n == 0) continue;
+            if (is_divider_comment(p, n)) break;
             if (n >= 4) { free(best); return clean_sig(p, 0, n); }
         } else {
             break;   /* non-comment code line in between */
@@ -1446,32 +1518,60 @@ static void scan_py(idx_file *f, const char *src, const char *clean, size_t len,
     }
 }
 
+static bool js_import_spec_ok(const char *s, size_t n) {
+    if (!s || n == 0 || n > 256) return false;
+    if ((n == 4 && !memcmp(s, "null", 4)) ||
+        (n == 9 && !memcmp(s, "undefined", 9)) ||
+        (n == 4 && !memcmp(s, "true", 4)) ||
+        (n == 5 && !memcmp(s, "false", 5))) return false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c <= 32 || c == 127) return false;
+    }
+    return true;
+}
+
+static const char *js_find_import_kw(const char *cline, size_t ll, const char *kw, size_t kwl, bool reject_dot) {
+    const char *p = cline;
+    while ((size_t)(p - cline) + kwl <= ll) {
+        const char *m = memmem(p, ll - (size_t)(p - cline), kw, kwl);
+        if (!m) return NULL;
+        bool left_ok = (m == cline) || (!is_id_char((unsigned char)m[-1]) && (!reject_dot || (m[-1] != '.' && m[-1] != '$')));
+        if (left_ok) {
+            const char *q = m + kwl;
+            while (q < cline + ll && (*q == ' ' || *q == '\t')) q++;
+            if (q < cline + ll && (*q == '"' || *q == '\'')) return q;
+        }
+        p = m + kwl;
+    }
+    return NULL;
+}
+
 /* JavaScript / TypeScript scanner */
 static void scan_js(idx_file *f, const char *src, const char *clean, size_t len, const line_tab *lt) {
     /* 1. imports (parsed from comment-stripped clean[], reading string content from src[] at identical offsets) */
     for (int ln = 1; ln <= lt->n_lines; ln++) {
         size_t s, e; line_span(lt, ln, &s, &e);
         const char *cline = clean + s; size_t ll = e - s;
-        const char *fr = memmem(cline, ll, "from ", 5);
-        if (!fr) fr = memmem(cline, ll, "require(", 8);
-        if (!fr) {
+        const char *q = js_find_import_kw(cline, ll, "from ", 5, true);
+        if (!q) q = js_find_import_kw(cline, ll, "require(", 8, true);
+        if (!q) {
             size_t p = 0;
             while (p < ll && (cline[p] == ' ' || cline[p] == '\t')) p++;
             if (ll - p >= 7 && !memcmp(cline + p, "import ", 7)) {
-                size_t q = p + 7;
-                while (q < ll && (cline[q] == ' ' || cline[q] == '\t')) q++;
-                if (q < ll && (cline[q] == '"' || cline[q] == '\'')) fr = cline + q;
+                size_t k = p + 7;
+                while (k < ll && (cline[k] == ' ' || cline[k] == '\t')) k++;
+                if (k < ll && (cline[k] == '"' || cline[k] == '\'')) q = cline + k;
             }
         }
-        if (fr) {
-            const char *q = fr;
-            while (q < cline + ll && *q != '"' && *q != '\'') q++;
-            if (q < cline + ll) {
-                char qc = *q++;
-                size_t is_off = (size_t)(q - clean);
-                while (q < cline + ll && *q != qc && *q != '\n') q++;
+        if (q && q < cline + ll) {
+            char qc = *q++;
+            size_t is_off = (size_t)(q - clean);
+            while (q < cline + ll && *q != qc && *q != '\n') q++;
+            if (q < cline + ll && *q == qc) {
                 size_t ie_off = (size_t)(q - clean);
-                if (ie_off > is_off) file_add_import(f, src + is_off, ie_off - is_off);
+                if (ie_off > is_off && js_import_spec_ok(src + is_off, ie_off - is_off))
+                    file_add_import(f, src + is_off, ie_off - is_off);
             }
         }
     }
@@ -1816,22 +1916,233 @@ static void scan_go(idx_file *f, const char *src, const char *clean, size_t len,
     }
 }
 
+static bool is_http_route_ann(const char *full, size_t flen, bool *is_http_method, bool *is_controller) {
+    const char *base = full;
+    size_t blen = flen;
+    for (size_t i = 0; i < flen; i++) {
+        if (full[i] == '.') { base = full + i + 1; blen = flen - i - 1; }
+    }
+    if (blen == 10 && !memcmp(base, "Controller", 10)) {
+        *is_http_method = false;
+        if (is_controller) *is_controller = true;
+        return true;
+    }
+    if (blen == 14 && !memcmp(base, "RequestMapping", 14)) {
+        *is_http_method = false;
+        if (is_controller) *is_controller = false;
+        return true;
+    }
+    if ((blen == 10 && !memcmp(base, "GetMapping", 10)) ||
+        (blen == 11 && !memcmp(base, "PostMapping", 11)) ||
+        (blen == 10 && !memcmp(base, "PutMapping", 10)) ||
+        (blen == 13 && !memcmp(base, "DeleteMapping", 13)) ||
+        (blen == 12 && !memcmp(base, "PatchMapping", 12)) ||
+        (blen == 3  && !memcmp(base, "Get", 3)) ||
+        (blen == 4  && !memcmp(base, "Post", 4)) ||
+        (blen == 3  && !memcmp(base, "Put", 3)) ||
+        (blen == 6  && !memcmp(base, "Delete", 6)) ||
+        (blen == 5  && !memcmp(base, "Patch", 5))) {
+        *is_http_method = true;
+        if (is_controller) *is_controller = false;
+        return true;
+    }
+    return false;
+}
+
+static void route_append(char *dst, size_t dst_n, const char *seg, size_t slen) {
+    if (!dst || dst_n < 2 || !seg || slen == 0 || slen > 128) return;
+    const char *p = dst;
+    while (*p) {
+        const char *c = strstr(p, ", ");
+        size_t l = c ? (size_t)(c - p) : strlen(p);
+        if (l == slen && !memcmp(p, seg, slen)) return;
+        if (!c) break;
+        p = c + 2;
+    }
+    size_t cur = strlen(dst);
+    size_t need = (cur ? 2 : 0) + slen;
+    if (cur + need >= dst_n) return;
+    if (cur) { dst[cur++] = ','; dst[cur++] = ' '; }
+    memcpy(dst + cur, seg, slen);
+    dst[cur + slen] = 0;
+}
+
+static void route_join_one(const char *bp, size_t bl, const char *sp, size_t sl, char *out, size_t out_n) {
+    while (bl > 1 && bp[bl - 1] == '/') bl--;
+    char tmp[192];
+    size_t w = 0;
+    if (!(bl == 1 && bp[0] == '/' && sl > 0 && sp[0] == '/')) {
+        size_t cp = bl < sizeof tmp - 1 ? bl : sizeof tmp - 1;
+        memcpy(tmp, bp, cp); w = cp;
+    }
+    if (sl > 0) {
+        if (w > 0 && tmp[w - 1] == '/' && sp[0] == '/') { sp++; sl--; }
+        else if (w > 0 && tmp[w - 1] != '/' && sp[0] != '/') {
+            if (w + 1 < sizeof tmp) tmp[w++] = '/';
+        }
+        if (sl > 0 && w + sl >= sizeof tmp) return;
+        if (sl > 0) {
+            memcpy(tmp + w, sp, sl);
+            w += sl;
+        }
+    }
+    tmp[w] = 0;
+    route_append(out, out_n, tmp, w);
+}
+
+static void route_combine(const char *base, const char *sub, char *out, size_t out_n) {
+    if (!out || out_n == 0) return;
+    out[0] = 0;
+    bool has_b = (base && *base);
+    bool has_s = (sub && *sub);
+    if (!has_b && !has_s) return;
+    if (!has_b) { snprintf(out, out_n, "%s", sub); return; }
+    if (!has_s) { snprintf(out, out_n, "%s", base); return; }
+    const char *bp = base;
+    while (*bp) {
+        const char *bc = strstr(bp, ", ");
+        size_t bl = bc ? (size_t)(bc - bp) : strlen(bp);
+        const char *sp = sub;
+        while (*sp) {
+            const char *sc = strstr(sp, ", ");
+            size_t sl = sc ? (size_t)(sc - sp) : strlen(sp);
+            route_join_one(bp, bl, sp, sl, out, out_n);
+            if (!sc) break;
+            sp = sc + 2;
+        }
+        if (!bc) break;
+        bp = bc + 2;
+    }
+}
+
+static void extract_ann_routes(const char *src, const char *clean, size_t p_open, size_t p_close,
+                               bool allow_rel, char *out, size_t out_n) {
+    if (!out || out_n < 2 || p_close <= p_open + 1) return;
+    int paren_d = 0, brace_d = 0;
+    bool accept_str = true;
+    for (size_t k = p_open + 1; k < p_close; k++) {
+        char ch = clean[k];
+        if (ch == '(') { paren_d++; continue; }
+        if (ch == ')') { if (paren_d > 0) paren_d--; continue; }
+        if (ch == '{') { brace_d++; continue; }
+        if (ch == '}') { if (brace_d > 0) brace_d--; continue; }
+        if (paren_d == 0 && brace_d == 0 && ch == ',') { accept_str = true; continue; }
+        if (paren_d == 0 && brace_d == 0 && is_id_start((unsigned char)ch)) {
+            size_t ks = k;
+            while (k < p_close && is_id_char((unsigned char)clean[k])) k++;
+            size_t ke = k;
+            size_t nx = ke;
+            while (nx < p_close && isspace((unsigned char)clean[nx])) nx++;
+            if (nx < p_close && clean[nx] == '=') {
+                size_t kl = ke - ks;
+                accept_str = (kl == 5 && !memcmp(clean + ks, "value", 5)) ||
+                             (kl == 4 && !memcmp(clean + ks, "path", 4)) ||
+                             (kl == 3 && !memcmp(clean + ks, "uri", 3)) ||
+                             (kl == 4 && !memcmp(clean + ks, "uris", 4));
+                k = nx;
+                continue;
+            }
+            k = ke - 1;
+            continue;
+        }
+        if (ch == '"') {
+            size_t qs = k + 1;
+            size_t qe = qs;
+            while (qe < p_close && clean[qe] != '"') qe++;
+            if (accept_str && paren_d == 0 && brace_d <= 1 && qe < p_close && qe > qs) {
+                size_t rlen = qe - qs;
+                bool ok = (rlen >= 1 && rlen <= 128 && (allow_rel || src[qs] == '/') &&
+                           utf8_ok(src + qs, rlen));
+                for (size_t i = qs; ok && i < qe; i++) {
+                    unsigned char uc = (unsigned char)src[i];
+                    if (uc <= 32 || uc == 127 || uc == '=') ok = false;
+                }
+                if (ok) route_append(out, out_n, src + qs, rlen);
+            }
+            k = qe < p_close ? qe : p_close - 1;
+        }
+    }
+}
+
+static char *merge_route_doc(char *doc, const char *route) {
+    if (!route || !*route) return doc;
+    char buf[512];
+    if (doc && *doc) snprintf(buf, sizeof buf, "route: %s | %s", route, doc);
+    else snprintf(buf, sizeof buf, "route: %s", route);
+    free(doc);
+    char *r = xstrdup(buf);
+    if (!utf8_ok(r, strlen(r))) { char *fx = utf8_fix(r); free(r); r = fx; }
+    size_t cut = utf8_cut(r, strlen(r), 511);
+    r[cut] = 0;
+    return r;
+}
+
+static bool is_java_or_kt(const char *rel) {
+    return ends_with_ci(rel, ".java") || ends_with_ci(rel, ".kt") || ends_with_ci(rel, ".kts");
+}
+
+/* Build a compact Java/Kotlin method signature with inline parameter annotations stripped.
+ * For C#/Swift (where @ is used for verbatim identifiers or @escaping), keep @ tokens intact. */
+static char *clean_java_sig(const char *src, const char *clean, size_t len,
+                            size_t s, size_t e, size_t paren_s, size_t paren_e, bool strip_ann) {
+    while (s < e && isspace((unsigned char)src[s])) s++;
+    while (e > s && (isspace((unsigned char)src[e - 1]) || src[e - 1] == '{' || src[e - 1] == ':')) e--;
+    if (!strip_ann || paren_s < s || paren_e >= e || paren_e < paren_s) return clean_sig(src, s, e);
+    sbuf b; sb_init(&b);
+    bool sp = false;
+    for (size_t i = s; i < e && b.len < 156; ) {
+        if (i >= paren_s && i <= paren_e && clean[i] == '@') {
+            size_t k = i + 1;
+            while (k <= paren_e && isspace((unsigned char)clean[k])) k++;
+            while (k <= paren_e && (is_id_char((unsigned char)clean[k]) || clean[k] == '.')) k++;
+            while (k <= paren_e && isspace((unsigned char)clean[k])) k++;
+            if (k <= paren_e && clean[k] == '(') {
+                size_t pe = match_paren(clean, len, k);
+                k = (pe <= paren_e) ? pe + 1 : paren_e + 1;
+            }
+            while (k <= paren_e && isspace((unsigned char)clean[k])) k++;
+            i = k;
+            continue;
+        }
+        unsigned char ch = (unsigned char)src[i];
+        if (ch == '\n' || ch == '\r' || ch == '\t' || ch == ' ') {
+            if (!sp && b.len > 0 && b.data[b.len - 1] != '(') { sb_putc(&b, ' '); sp = true; }
+        } else if (ch >= 32) {
+            if ((ch == ',' || ch == ')') && b.len > 0 && b.data[b.len - 1] == ' ') {
+                b.data[--b.len] = 0;
+            }
+            sb_putc(&b, (char)ch);
+            sp = false;
+        }
+        i++;
+    }
+    while (b.len && b.data[b.len - 1] == ' ') b.data[--b.len] = 0;
+    size_t cut = utf8_cut(b.data ? b.data : "", b.len, 156);
+    if (b.data) b.data[cut] = 0;
+    char *r = b.data ? sb_detach(&b) : xstrdup("");
+    if (!utf8_ok(r, strlen(r))) { char *fx = utf8_fix(r); free(r); r = fx; }
+    return r;
+}
+
 /* Java / C# / Kotlin / Swift scanner */
 static void scan_java(idx_file *f, const char *src, const char *clean, size_t len, const line_tab *lt) {
     int depth = 0;
-    char cls_name[8][128]; int cls_depth[8]; bool cls_is_iface[8]; int n_cls = 0;
+    char cls_name[8][128]; int cls_depth[8]; bool cls_is_iface[8]; char cls_route[8][192]; int n_cls = 0;
+    char pending_route[192]; pending_route[0] = 0;
+    bool pending_route_http = false;
+    memset(cls_route, 0, sizeof cls_route);
     size_t stmt_start = 0;
 
     for (size_t i = 0; i < len; ) {
         while (i < len && isspace((unsigned char)clean[i])) i++;
         if (i >= len) break;
-        if (clean[i] == '{') { depth++; i++; stmt_start = i; continue; }
+        if (clean[i] == '{') { depth++; i++; stmt_start = i; pending_route[0] = 0; pending_route_http = false; continue; }
         if (clean[i] == '}') {
             if (depth > 0) depth--;
-            while (n_cls > 0 && cls_depth[n_cls - 1] >= depth) n_cls--;
-            i++; stmt_start = i; continue;
+            while (n_cls > 0 && cls_depth[n_cls - 1] >= depth) { cls_route[n_cls - 1][0] = 0; n_cls--; }
+            i++; stmt_start = i; pending_route[0] = 0; pending_route_http = false; continue;
         }
-        if (clean[i] == ';') { i++; stmt_start = i; continue; }
+        if (clean[i] == ';') { i++; stmt_start = i; pending_route[0] = 0; pending_route_http = false; continue; }
 
         /* Skip inside method/initializer blocks (depth > n_cls), while scanning nested classes/interfaces/enums */
         if (depth > n_cls) {
@@ -1856,13 +2167,28 @@ static void scan_java(idx_file *f, const char *src, const char *clean, size_t le
                     int ls = line_of_off(lt, i), le = line_of_off(lt, bend);
                     file_add_sym(f, SYM_TYPE, src + ns, nl, n_cls > 0 ? cls_name[n_cls - 1] : NULL, ls, le,
                                  clean_sig(src, i, k), extract_doc(src, lt, ls, LANG_JAVA));
+                    pending_route[0] = 0; pending_route_http = false;
                     i = bend + 1; stmt_start = i; continue;
                 }
             }
             /* Skip regular @Annotation or @Annotation(...) and advance stmt_start past it */
+            size_t an_s = j;
             while (j < len && (is_id_char((unsigned char)clean[j]) || clean[j] == '.')) j++;
+            size_t an_e = j;
+            bool is_http_m = false, is_ctrl = false;
+            bool is_route_a = is_http_route_ann(clean + an_s, an_e - an_s, &is_http_m, &is_ctrl);
             size_t p = j; while (p < len && isspace((unsigned char)clean[p])) p++;
-            if (p < len && clean[p] == '(') { size_t pe = match_paren(clean, len, p); j = pe < len ? pe + 1 : len; }
+            if (p < len && clean[p] == '(') {
+                size_t pe = match_paren(clean, len, p);
+                if (is_route_a && pe < len) {
+                    extract_ann_routes(src, clean, p, pe, !is_ctrl,
+                                       pending_route, sizeof pending_route);
+                    if (is_http_m) pending_route_http = true;
+                }
+                j = pe < len ? pe + 1 : len;
+            } else if (is_route_a && is_http_m) {
+                pending_route_http = true;
+            }
             i = j; stmt_start = i; continue;
         }
 
@@ -1904,8 +2230,10 @@ static void scan_java(idx_file *f, const char *src, const char *clean, size_t le
                 int ls = line_of_off(lt, decl_s), le = line_of_off(lt, bend);
                 sym_kind sk = (w0l == 4) ? SYM_ENUM : SYM_TYPE;
                 int sym_local = f->n_syms;
+                char *doc = extract_doc(src, lt, ls, LANG_JAVA);
+                if (pending_route[0]) doc = merge_route_doc(doc, pending_route);
                 file_add_sym(f, sk, src + ns, nl, n_cls > 0 ? cls_name[n_cls - 1] : NULL, ls, le,
-                             clean_sig(src, decl_s, j), extract_doc(src, lt, ls, LANG_JAVA));
+                             clean_sig(src, decl_s, j), doc);
                 if (j > ns + nl && f->n_syms > sym_local) {
                     size_t hpos = ns + nl;
                     /* Scan header outside balanced (...) and <...> and stop at C# `where` constraint */
@@ -1943,9 +2271,13 @@ static void scan_java(idx_file *f, const char *src, const char *clean, size_t le
                     size_t cl = nl < 127 ? nl : 127;
                     memcpy(cls_name[n_cls], src + ns, cl); cls_name[n_cls][cl] = 0;
                     cls_is_iface[n_cls] = (w0l == 9 || w0l == 8);
-                    cls_depth[n_cls++] = depth;
+                    cls_depth[n_cls] = depth;
+                    snprintf(cls_route[n_cls], sizeof cls_route[n_cls], "%s", pending_route);
+                    n_cls++;
+                    pending_route[0] = 0; pending_route_http = false;
                     depth++; i = j + 1; stmt_start = i; continue;
                 }
+                pending_route[0] = 0; pending_route_http = false;
                 i = bend + 1; stmt_start = i; continue;
             }
         }
@@ -1968,10 +2300,19 @@ static void scan_java(idx_file *f, const char *src, const char *clean, size_t le
                 while (decl_s < w0 && isspace((unsigned char)clean[decl_s])) decl_s++;
                 int ls = line_of_off(lt, decl_s), le = line_of_off(lt, bend);
                 const char *par = n_cls > 0 ? cls_name[n_cls - 1] : NULL;
+                char *doc = extract_doc(src, lt, ls, LANG_JAVA);
+                if (pending_route[0] || (pending_route_http && n_cls > 0 && cls_route[n_cls - 1][0])) {
+                    char full_r[256];
+                    route_combine(n_cls > 0 ? cls_route[n_cls - 1] : "", pending_route, full_r, sizeof full_r);
+                    doc = merge_route_doc(doc, full_r);
+                }
                 file_add_sym(f, par ? SYM_METHOD : SYM_FUNC, src + ns, nl, par, ls, le,
-                             clean_sig(src, decl_s, j), extract_doc(src, lt, ls, LANG_JAVA));
+                             clean_sig(src, decl_s, j), doc);
+                pending_route[0] = 0; pending_route_http = false;
                 i = bend + 1; stmt_start = i; continue;
             }
+            /* Expression-bodied Kotlin fun / unmatched func: drop pending route so it never leaks */
+            pending_route[0] = 0; pending_route_http = false;
         }
 
         /* Java / C# method or constructor (supports nested classes, multi-line throws, interface & abstract decls) */
@@ -2021,9 +2362,16 @@ static void scan_java(idx_file *f, const char *src, const char *clean, size_t le
                                 if (decl_s < w0 || is_ctor) {
                                     size_t bend = is_decl ? q : match_brace(clean, len, q);
                                     int ls = line_of_off(lt, decl_s), le = line_of_off(lt, bend);
+                                    char *doc = extract_doc(src, lt, ls, LANG_JAVA);
+                                    if (pending_route[0] || (pending_route_http && cls_route[n_cls - 1][0])) {
+                                        char full_r[256];
+                                        route_combine(cls_route[n_cls - 1], pending_route, full_r, sizeof full_r);
+                                        doc = merge_route_doc(doc, full_r);
+                                    }
                                     file_add_sym(f, SYM_METHOD, src + w0, w0l, cls_name[n_cls - 1], ls, le,
-                                                 clean_sig(src, decl_s, is_decl ? q + 1 : q),
-                                                 extract_doc(src, lt, ls, LANG_JAVA));
+                                                 clean_java_sig(src, clean, len, decl_s, is_decl ? q + 1 : q, j, pend, is_java_or_kt(f->rel)),
+                                                 doc);
+                                    pending_route[0] = 0; pending_route_http = false;
                                     i = bend + 1; stmt_start = i; continue;
                                 }
                             }
@@ -2423,7 +2771,12 @@ static void scan_manifest(idx_file *f, const char *src, const line_tab *lt) {
                     if (q1 && q1 + 1 < src + e) {
                         const char *q2 = memchr(q1 + 1, *q1, (size_t)((src + e) - (q1 + 1)));
                         if (q2 && q2 > q1 + 1) {
-                            char par[32]; snprintf(par, sizeof par, "%.*s", (int)(kwl < 31 ? kwl : 31), src + p);
+                            const char *par = (kwl == 14 && !memcmp(src + p, "tasks.register", 14)) ? "tasks" : NULL;
+                            char par_buf[32];
+                            if (!par) {
+                                snprintf(par_buf, sizeof par_buf, "%.*s", (int)(kwl < 31 ? kwl : 31), src + p);
+                                par = par_buf;
+                            }
                             file_add_sym(f, SYM_VAR, q1 + 1, (size_t)(q2 - q1 - 1) < 96 ? (size_t)(q2 - q1 - 1) : 96,
                                          par, ln, ln, clean_sig(src, p, e), NULL);
                         }
@@ -2944,11 +3297,42 @@ static void extract_file_terms_and_uses(idx_file *f, const char *src, const char
         int nt = idx_tokenize_code(src + bs, scan_len, toks, 320);
         sbuf tb; sb_init(&tb);
         int kept = 0;
+        /* Put route tokens first so large controller methods never drop them past IDX_MAX_BODY_TOKS */
+        if (sym->doc && !strncmp(sym->doc, "route: ", 7)) {
+            const char *rs = sym->doc + 7;
+            const char *sep = strstr(rs, " | ");
+            size_t rlen = sep ? (size_t)(sep - rs) : strlen(rs);
+            char *rtoks[64];
+            int nrt = idx_tokenize_code(rs, rlen, rtoks, 64);
+            for (int t = 0; t < nrt; t++) {
+                if (kept < IDX_MAX_BODY_TOKS && tb.len + strlen(rtoks[t]) + 2 < 8000) {
+                    bool dup = false;
+                    for (int u = 0; u < t; u++) if (rtoks[u] && !strcmp(rtoks[u], rtoks[t])) { dup = true; break; }
+                    if (!dup) { if (tb.len) sb_putc(&tb, ' '); sb_puts(&tb, rtoks[t]); kept++; }
+                    if (dup) { free(rtoks[t]); rtoks[t] = NULL; }
+                }
+            }
+            for (int t = 0; t < nrt; t++) free(rtoks[t]);
+        }
         for (int t = 0; t < nt; t++) {
             bool dup = false;
             if (kept < IDX_MAX_BODY_TOKS) {
                 for (int u = 0; u < t; u++) if (toks[u] && !strcmp(toks[u], toks[t])) { dup = true; break; }
-                if (!dup) { if (tb.len) sb_putc(&tb, ' '); sb_puts(&tb, toks[t]); kept++; }
+                if (!dup && tb.data) {
+                    const char *p = tb.data;
+                    size_t tl = strlen(toks[t]);
+                    while (*p) {
+                        while (*p == ' ') p++;
+                        const char *e = p; while (*e && *e != ' ') e++;
+                        if ((size_t)(e - p) == tl && !memcmp(p, toks[t], tl)) { dup = true; break; }
+                        p = e;
+                    }
+                }
+                if (!dup && tb.len + strlen(toks[t]) + 2 < 8000) {
+                    if (tb.len) sb_putc(&tb, ' ');
+                    sb_puts(&tb, toks[t]);
+                    kept++;
+                }
             }
             if (dup) { free(toks[t]); toks[t] = NULL; }
         }
@@ -4026,7 +4410,10 @@ static void strip_code_ext(char *buf) {
     }
 }
 
-/* Returns true if already-normalized lowercased import `norm` (len `w`) in `from` matches precomputed lowercased `tstem` of `to`. */
+static bool is_test_path(const char *rel);
+
+/* Returns true if already-normalized lowercased import `norm` (len `w`) in `from` matches precomputed lowercased `tstem` of `to`.
+ * Callers enforce the prod -> test filter via `is_test_arr`. */
 static bool import_norm_matches(const idx_file *from, const char *norm, size_t w, const idx_file *to, const char *tstem, size_t tl) {
     if (!lang_compat(from->lang, to->lang)) return false;
 
@@ -4239,6 +4626,8 @@ static void idx_rebuild_derived(repo_index *idx) {
     }
 
     /* 2. Resolve imports (persisted as deps/rdeps) and file_uses into callers / callees / refs */
+    unsigned char *is_test_arr = xmalloc((size_t)(nf > 0 ? nf : 1));
+    for (int fi = 0; fi < nf; fi++) is_test_arr[fi] = is_test_path(idx->files[fi].rel) ? 1 : 0;
     unsigned char *imp_mask = xmalloc((size_t)(nf > 0 ? nf : 1));
     int *imp_files = xmalloc(sizeof(int) * (size_t)(nf > 0 ? nf : 1));
     unsigned char *pkg_mask = xmalloc((size_t)(nf > 0 ? nf : 1));
@@ -4246,6 +4635,7 @@ static void idx_rebuild_derived(repo_index *idx) {
     for (int fi = 0; fi < nf; fi++) {
         idx_file *f = &idx->files[fi];
         if (f->lang == LANG_MANIFEST || f->lang == LANG_MD) continue;
+        bool from_is_test = is_test_arr[fi] != 0;
         bool has_imp_match = false;
         int n_imp_files = 0;
         bool has_pkg_match = false;
@@ -4276,7 +4666,7 @@ static void idx_rebuild_derived(repo_index *idx) {
                 if (cand) {
                     for (int c = 0; c < cand->n; c++) {
                         int tfi = cand->ids[c];
-                        if (tfi == fi || imp_mask[tfi]) continue;
+                        if (tfi == fi || imp_mask[tfi] || (!from_is_test && is_test_arr[tfi])) continue;
                         if (import_norm_matches(f, norm, w, &idx->files[tfi], tstems[tfi], tstem_lens[tfi])) {
                             imp_mask[tfi] = 1;
                             imp_files[n_imp_files++] = tfi;
@@ -4297,7 +4687,7 @@ static void idx_rebuild_derived(repo_index *idx) {
                         if (pcand) {
                             for (int c = 0; c < pcand->n; c++) {
                                 int tfi = pcand->ids[c];
-                                if (tfi == fi || imp_mask[tfi]) continue;
+                                if (tfi == fi || imp_mask[tfi] || (!from_is_test && is_test_arr[tfi])) continue;
                                 if (import_norm_matches(f, norm, w, &idx->files[tfi], tstems[tfi], tstem_lens[tfi])) {
                                     imp_mask[tfi] = 1;
                                     imp_files[n_imp_files++] = tfi;
@@ -4321,7 +4711,7 @@ static void idx_rebuild_derived(repo_index *idx) {
                         if (pcand) {
                             for (int c = 0; c < pcand->n; c++) {
                                 int tfi = pcand->ids[c];
-                                if (tfi == fi || imp_mask[tfi]) continue;
+                                if (tfi == fi || imp_mask[tfi] || (!from_is_test && is_test_arr[tfi])) continue;
                                 if (import_norm_matches(f, norm, pw, &idx->files[tfi], tstems[tfi], tstem_lens[tfi])) {
                                     imp_mask[tfi] = 1;
                                     imp_files[n_imp_files++] = tfi;
@@ -4369,6 +4759,7 @@ static void idx_rebuild_derived(repo_index *idx) {
                 for (int c = 0; c < pkg->n; c++) {
                     int tfi = pkg->ids[c];
                     if (tfi == fi || imp_mask[tfi] || pkg_mask[tfi] || !is_dot_java(idx->files[tfi].rel)) continue;
+                    if (!from_is_test && is_test_arr[tfi]) continue;
                     pkg_mask[tfi] = 1;
                     pkg_files[n_pkg_files++] = tfi;
                     has_pkg_match = true;
@@ -4406,6 +4797,7 @@ static void idx_rebuild_derived(repo_index *idx) {
                     (f_is_java && qual_super_this && u->is_call && ts->kind == SYM_METHOD && \
                      java_base_match(j_bases, n_j_bases, ts->parent)); \
                 if (!(is_inherit && ts->kind != SYM_TYPE && ts->kind != SYM_ENUM) && \
+                    (from_is_test || !is_test_arr[ts->file_id]) && \
                     _qok && (COND)) { \
                     bool _dup = false; \
                     for (int _p = 0; _p < nt; _p++) if (targets[_p] == (tid)) { _dup = true; break; } \
@@ -4507,6 +4899,7 @@ static void idx_rebuild_derived(repo_index *idx) {
 
                 /* Java same-package references (types/enums/inheritance/calls) add file-level deps/rdeps */
                 if (f_is_java && ts->file_id != fi &&
+                    (from_is_test || !is_test_arr[ts->file_id]) &&
                     is_dot_java(idx->files[ts->file_id].rel) &&
                     same_dir(f->rel, idx->files[ts->file_id].rel) &&
                     (rkind & (CI_REF_TYPE | CI_REF_INHERIT | CI_REF_CALL))) {
@@ -4554,6 +4947,7 @@ static void idx_rebuild_derived(repo_index *idx) {
     free(pkg_mask);
     free(imp_files);
     free(imp_mask);
+    free(is_test_arr);
     fkb_free(stem_map, fkcap);
     fkb_free(dir_map, fkcap);
     fkb_free(full_dir_map, fkcap);
@@ -4927,6 +5321,7 @@ int repo_index_refresh(repo_index *idx, bool force) {
                 sb_free(&rel); sb_free(&fp); continue;
             }
             if (detect_lang(rel.data) == LANG_OTHER) { sb_free(&rel); sb_free(&fp); continue; }
+            if (is_minified_js_path(rel.data)) { sb_free(&rel); sb_free(&fp); continue; }
             if (gitignore && idx_gitignore_match(gitignore, rel.data, false)) { sb_free(&rel); sb_free(&fp); continue; }
 
             int fi = file_find(idx, rel.data);
@@ -4955,10 +5350,12 @@ int repo_index_refresh(repo_index *idx, bool force) {
             char *buf = read_whole_file(fp.data, &flen, IDX_MAX_FILE_BYTES);
             sb_free(&rel); sb_free(&fp);
             if (!buf) continue;
-            /* skip binary */
+            /* skip binary and un-suffixed minified JS bundles */
             bool bin = false;
             for (size_t k = 0; k < flen && k < 4096; k++) if (buf[k] == 0) { bin = true; break; }
-            if (bin) { free(buf); f->seen = false; continue; }
+            if (bin || (detect_lang(f->rel) == LANG_JS && is_minified_js_buf(buf, flen))) {
+                free(buf); f->seen = false; continue;
+            }
 
             total_syms -= f->n_syms;
             if (total_syms < IDX_MAX_SYMS) scan_file_buffer(f, buf, flen);
@@ -5046,6 +5443,15 @@ int codeindex_refresh_file(codeindex *idx, const char *path) {
     sb_printf(&fp, "%s/%s", idx->root, rel);
 
     int fi = file_find(idx, rel);
+    if (is_minified_js_path(rel)) {
+        sb_free(&fp);
+        if (fi >= 0) {
+            idx->derived_valid = false;
+            int r = codeindex_refresh(idx, false);
+            return r > 0 ? 1 : r;
+        }
+        return 0;
+    }
     if (fi < 0) {
         /* Only invalidate and walk if the untracked file actually exists on disk */
         struct stat tst;
@@ -5085,7 +5491,7 @@ int codeindex_refresh_file(codeindex *idx, const char *path) {
     if (!buf) return -1;
     bool bin = false;
     for (size_t k = 0; k < flen && k < 4096; k++) if (buf[k] == 0) { bin = true; break; }
-    if (bin) {
+    if (bin || (detect_lang(f->rel) == LANG_JS && is_minified_js_buf(buf, flen))) {
         free(buf);
         idx->derived_valid = false;
         int r = codeindex_refresh(idx, false);
@@ -5811,9 +6217,14 @@ static void outline_one(repo_index *idx, const char *path, int max_lines, sbuf *
         int shown = 0;
         for (int i = 0; i < f->n_syms && shown < max_lines; i++) {
             const idx_sym *s = &f->syms[i];
+            bool dup_pref = (f->lang == LANG_MANIFEST && s->parent && s->sig &&
+                             !strncmp(s->sig, s->parent, strlen(s->parent)) &&
+                             !is_id_char((unsigned char)s->sig[strlen(s->parent)]));
             sb_printf(out, "  %-7s L%-5d-%-5d %s%s%s\n",
                       sym_kind_name(s->kind), s->line_start, s->line_end,
-                      s->parent ? s->parent : "", s->parent ? "." : "", s->sig);
+                      dup_pref ? "" : (s->parent ? s->parent : ""),
+                      dup_pref ? "" : (s->parent ? "." : ""),
+                      s->sig);
             shown++;
         }
         if (f->n_syms > shown) sb_printf(out, "  ... +%d more symbols (raise max_lines or use code_search)\n", f->n_syms - shown);
@@ -5870,7 +6281,7 @@ static void outline_to_sb(repo_index *idx, const char *path, int max_lines, sbuf
     }
 }
 
-static void emit_file_slice(const char *root, const char *rel, int ls, int le, sbuf *out);
+static void emit_file_slice_cap(const char *root, const char *rel, int ls, int le, int max_lines, size_t max_bytes, sbuf *out);
 
 static void search_to_sb(repo_index *idx, const char *query, const char *kind_str, const char *path_prefix, int limit, sbuf *out) {
     if (!idx) { sb_puts(out, "error: repository index is not initialized"); return; }
@@ -6035,7 +6446,7 @@ static void search_to_sb(repo_index *idx, const char *query, const char *kind_st
         bool s_is_test = is_test_path(f->rel);
         int span = s->line_end - s->line_start + 1;
         bool inline_body = (i < 3 && span >= 1 && span <= 16 && !is_proto_decl(f, s) &&
-                            s->kind != SYM_SECTION && out->len + 1280 < IDX_SEARCH_CAP);
+                            s->kind != SYM_SECTION && out->len + IDX_INLINE_BODY_BYTES + 128 < IDX_SEARCH_CAP);
         sb_printf(out, "%d. %s%s%s  [%s]  %s:%d-%d\n",
                   i + 1, s->parent ? s->parent : "", s->parent ? "." : "", s->name,
                   sym_kind_name(s->kind), f->rel, s->line_start, s->line_end);
@@ -6085,8 +6496,8 @@ static void search_to_sb(repo_index *idx, const char *query, const char *kind_st
             if (rline.len > 0) { sb_append(out, rline.data, rline.len); sb_putc(out, '\n'); }
             sb_free(&rline);
         }
-        /* Auto-inline compact bodies (<= 16 lines) for top 3 hits to eliminate extra code_symbol round-trips */
-        if (inline_body) emit_file_slice(idx->root, f->rel, s->line_start, s->line_end, out);
+        /* Auto-inline compact bodies (<= 16 lines, <= 1200 bytes) for top 3 hits to eliminate extra code_symbol round-trips */
+        if (inline_body) emit_file_slice_cap(idx->root, f->rel, s->line_start, s->line_end, 16, IDX_INLINE_BODY_BYTES, out);
     }
     free(hits);
 }
@@ -6157,7 +6568,7 @@ static void emit_file_slice_lim(const char *root, const char *rel, int ls, int l
         }
     }
     int lineno = 0, emitted = 0;
-    bool capped = false;
+    bool capped = false, line_trunc = false;
     size_t start = out->len;
     const char *s = d, *end = d + len;
     while (s < end) {
@@ -6165,8 +6576,22 @@ static void emit_file_slice_lim(const char *root, const char *rel, int ls, int l
         size_t n = e ? (size_t)(e - s) : (size_t)(end - s);
         lineno++;
         if (lineno >= ls && lineno <= le) {
-            if (emitted >= max_lines || (emitted > 0 && out->len - start + n > max_bytes)) {
+            size_t used = out->len - start;
+            if (emitted >= max_lines || (emitted > 0 && used + n + 9 > max_bytes)) {
                 capped = true; break;
+            }
+            if (used + n + 9 > max_bytes) {
+                size_t room = max_bytes > used + 28 ? max_bytes - used - 28 : 0;
+                if (room > 0) {
+                    size_t cut = utf8_cut(s, n, room);
+                    sb_printf(out, "%6d| ", lineno);
+                    sb_append(out, s, cut);
+                    sb_puts(out, "... [truncated]\n");
+                    emitted++;
+                }
+                capped = true;
+                line_trunc = true;
+                break;
             }
             sb_printf(out, "%6d| ", lineno);
             sb_append(out, s, n);
@@ -6176,8 +6601,11 @@ static void emit_file_slice_lim(const char *root, const char *rel, int ls, int l
         if (lineno > le || !e) break;
         s = e + 1;
     }
-    if (capped) sb_printf(out, "[showing lines %d-%d of %d-%d; call read_file(%s, offset=%d) for the rest]\n",
-                          ls, ls + emitted - 1, ls, le, rel, ls + emitted);
+    if (capped && !(line_trunc && ls + emitted > le)) {
+        int next_ln = ls + emitted - (line_trunc ? 1 : 0);
+        sb_printf(out, "[showing lines %d-%d of %d-%d; call read_file(%s, offset=%d) for the rest]\n",
+                  ls, ls + emitted - 1, ls, le, rel, next_ln);
+    }
     free(owned);
 }
 
@@ -6185,8 +6613,8 @@ static void emit_file_slice_cached(const char *root, const char *rel, int ls, in
     emit_file_slice_lim(root, rel, ls, le, IDX_MAX_BODY_LINES, IDX_MAX_BODY_BYTES, fc, out);
 }
 
-static void emit_file_slice(const char *root, const char *rel, int ls, int le, sbuf *out) {
-    emit_file_slice_cached(root, rel, ls, le, NULL, out);
+static void emit_file_slice_cap(const char *root, const char *rel, int ls, int le, int max_lines, size_t max_bytes, sbuf *out) {
+    emit_file_slice_lim(root, rel, ls, le, max_lines, max_bytes, NULL, out);
 }
 
 static bool same_sym_qname(const idx_sym *a, const idx_sym *b) {

@@ -5316,6 +5316,312 @@ static void test_codeindex_iso_fixes(void) {
     CHECK(system(cmd) == 0);
 }
 
+static void test_codeindex_dhp_fixes(void) {
+    char tpl[] = "/tmp/cidhp_XXXXXX";
+    char *dir = mkdtemp(tpl);
+    CHECK(dir != NULL);
+    if (!dir) return;
+    char cdir[512], p[768], sub[512];
+    snprintf(cdir, sizeof cdir, "%s/.cache", dir);
+    mkdir_p(cdir);
+    const char *dirs[] = {
+        "web/js",
+        "src/main/java/com/example/api",
+        "src/test/java/com/example/api",
+        "src/c"
+    };
+    for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) {
+        snprintf(sub, sizeof sub, "%s/%s", dir, dirs[i]);
+        mkdir_p(sub);
+    }
+
+    /* 1. Minified JS files by suffix must be skipped */
+    const char *min_names[] = {
+        "web/js/app.min.js", "web/js/mod.min.mjs", "web/js/mod.min.cjs",
+        "web/js/vendor.bundle.js", "web/js/lib.standalone.js"
+    };
+    for (size_t i = 0; i < sizeof min_names / sizeof *min_names; i++) {
+        snprintf(p, sizeof p, "%s/%s", dir, min_names[i]);
+        const char *js = "function minifiedSuffixSentinel() { return 1; }\n";
+        CHECK(write_whole_file(p, js, strlen(js)) == 0);
+    }
+
+    /* 2. Un-suffixed minified JS by content (>4096B, line >2000B and avg >400B/line) must be skipped,
+     *    while normal JS (>4096B, normal lines) IS indexed. */
+    {
+        sbuf b; sb_init(&b);
+        sb_puts(&b, "function unSuffixedLongLineMin() { var x = '");
+        for (int i = 0; i < 4500; i++) sb_putc(&b, 'a');
+        sb_puts(&b, "'; return x; }\n");
+        snprintf(p, sizeof p, "%s/web/js/longline.js", dir);
+        CHECK(write_whole_file(p, b.data, b.len) == 0);
+        sb_free(&b);
+
+        sb_init(&b);
+        for (int ln = 0; ln < 12; ln++) {
+            sb_printf(&b, "function avgMinFn%d() { var s = '", ln);
+            for (int i = 0; i < 420; i++) sb_putc(&b, 'b');
+            sb_puts(&b, "'; return s; }\n");
+        }
+        snprintf(p, sizeof p, "%s/web/js/avgmin.js", dir);
+        CHECK(write_whole_file(p, b.data, b.len) == 0);
+        sb_free(&b);
+
+        sb_init(&b);
+        sb_puts(&b, "function normalLargeJsKeeper() { return 42; }\n");
+        for (int ln = 0; ln < 160; ln++) {
+            sb_printf(&b, "// normal readable line number %d padding text\n", ln);
+        }
+        snprintf(p, sizeof p, "%s/web/js/normal.js", dir);
+        CHECK(write_whole_file(p, b.data, b.len) == 0);
+        sb_free(&b);
+
+        /* Normal .ts file with one 2500-byte SVG line in first 8 KB must still be indexed */
+        sb_init(&b);
+        sb_puts(&b, "export function svgIconKeeper() { return \"");
+        for (int i = 0; i < 2500; i++) sb_putc(&b, 'M');
+        sb_puts(&b, "\"; }\n");
+        for (int ln = 0; ln < 150; ln++) {
+            sb_printf(&b, "// readable ts line %d padding text for icon helper\n", ln);
+        }
+        snprintf(p, sizeof p, "%s/web/js/icon.ts", dir);
+        CHECK(write_whole_file(p, b.data, b.len) == 0);
+        sb_free(&b);
+    }
+
+    /* 3. Single-line huge symbol in non-JS file must be capped in search inline_body (<= 1200B) */
+    {
+        sbuf b; sb_init(&b);
+        sb_puts(&b, "int hugeSingleLineNeedle(void) { const char *p = \"");
+        for (int i = 0; i < 6000; i++) sb_putc(&b, 'z');
+        sb_puts(&b, "\"; return p[0]; }\n");
+        snprintf(p, sizeof p, "%s/src/c/huge.c", dir);
+        CHECK(write_whole_file(p, b.data, b.len) == 0);
+        sb_free(&b);
+    }
+
+    /* 4. Prod -> test deps & import-tier non-leakage (wildcard import + same-dir test file) */
+    const char *j_prod =
+        "package com.example.api;\n"
+        "import com.example.api.*;\n"
+        "public class ProdService {\n"
+        "    public String runProd() { return \"ok\"; }\n"
+        "    public void callSiblingTest() { helperInTest(); }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/main/java/com/example/api/ProdService.java", dir);
+    CHECK(write_whole_file(p, j_prod, strlen(j_prod)) == 0);
+
+    const char *j_test_dir =
+        "package com.example.api;\n"
+        "public class TestOnlyHelper {\n"
+        "    public static void helperInTest() {}\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/test/java/com/example/api/TestOnlyHelper.java", dir);
+    CHECK(write_whole_file(p, j_test_dir, strlen(j_test_dir)) == 0);
+
+    const char *j_same_pkg_test =
+        "package com.example.api;\n"
+        "import com.example.api.*;\n"
+        "public class ProdServiceTest {\n"
+        "    private final ProdService svc = new ProdService();\n"
+        "    public void verify() { svc.runProd(); TestOnlyHelper.helperInTest(); }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/main/java/com/example/api/ProdServiceTest.java", dir);
+    CHECK(write_whole_file(p, j_same_pkg_test, strlen(j_same_pkg_test)) == 0);
+
+    /* 5. Java OpenAPI annotation stripping in sig + Spring & Micronaut HTTP routes + divider comments */
+    const char *j_spring =
+        "package com.example.api;\n"
+        "@RestController\n"
+        "@RequestMapping(\"/api/v1/events\")\n"
+        "public class EventController {\n"
+        "    // ---- Read ----\n"
+        "    @GetMapping(\"/{id}\")\n"
+        "    public String getEvent(@PathVariable(\"id\") String id) { return id; }\n"
+        "    /* ===== */\n"
+        "    @PostMapping\n"
+        "    public String createEvent(\n"
+        "        @io.swagger.v3.oas.annotations.parameters.RequestBody(description = \"Very long OpenAPI description that previously truncated the signature before parameter types\", required = true)\n"
+        "        @org.springframework.web.bind.annotation.RequestBody @Valid EventRequest req,\n"
+        "        @RequestParam(defaultValue = \"false\") boolean dryRun\n"
+        "    ) { return \"created\"; }\n"
+        "    // Exports events as JSON.\n"
+        "    @RequestMapping(produces = \"application/json\", path = \"/export\")\n"
+        "    public String exportEvents() { return \"[]\"; }\n"
+        "    /**\n"
+        "     * Real javadoc summary line.\n"
+        "     * --------------------------\n"
+        "     */\n"
+        "    public boolean hasReadPermissionToDataSet() { return true; }\n"
+        "    // \xe8\xae\xa1\xe7\xae\x97\xe5\x93\x88\xe5\xb8\x8c\xe5\x80\xbc\n"
+        "    public int hashItem() { return 7; }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/main/java/com/example/api/EventController.java", dir);
+    CHECK(write_whole_file(p, j_spring, strlen(j_spring)) == 0);
+
+    const char *j_micro =
+        "package com.example.api;\n"
+        "@Controller(\"/admin/users\")\n"
+        "public class AdminUserController {\n"
+        "    @Get(\"/{userId}\")\n"
+        "    public String fetchUser(String userId) { return userId; }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/main/java/com/example/api/AdminUserController.java", dir);
+    CHECK(write_whole_file(p, j_micro, strlen(j_micro)) == 0);
+
+    const char *j_multi =
+        "package com.example.api;\n"
+        "@RequestMapping({\"/a\", \"/b\"})\n"
+        "public class MultiRouteController {\n"
+        "    @GetMapping(\"/x\")\n"
+        "    public String getX() { return \"x\"; }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/main/java/com/example/api/MultiRouteController.java", dir);
+    CHECK(write_whole_file(p, j_multi, strlen(j_multi)) == 0);
+
+    /* 6. scan_js word boundary & invalid specifier hygiene */
+    const char *js_hygiene =
+        "import { a } from \"./real_mod\";\n"
+        "const b = require(\"./real_cjs\");\n"
+        "import \"./side_effect\";\n"
+        "const c = myrequire(\"fake_prefix\");\n"
+        "const d = obj.require(\"dot_call\");\n"
+        "const e = xfrom \"not_from\";\n"
+        "const e2 = $from \"dollar_from\";\n"
+        "const f = inform \"not_import\";\n"
+        "const g = require(null) ? \"ternary_junk\" : \"other\";\n"
+        "const h = require(\"null\");\n"
+        "export function hygieneFn() { return a || b || c || d || e || e2 || f || g || h; }\n";
+    snprintf(p, sizeof p, "%s/web/js/hygiene.js", dir);
+    CHECK(write_whole_file(p, js_hygiene, strlen(js_hygiene)) == 0);
+
+    /* 7. Gradle tasks.register & settings.gradle double-prefix hygiene */
+    const char *gradle =
+        "tasks.register('cleanAll') {\n"
+        "    doLast { println 'clean' }\n"
+        "}\n"
+        "tasks.register(\"genDocs\") {\n"
+        "    doLast { println 'docs' }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/build.gradle", dir);
+    CHECK(write_whole_file(p, gradle, strlen(gradle)) == 0);
+    const char *settings =
+        "rootProject.name = 'demo'\n"
+        "include 'app'\n";
+    snprintf(p, sizeof p, "%s/settings.gradle", dir);
+    CHECK(write_whole_file(p, settings, strlen(settings)) == 0);
+
+    ci_options opts = { .cache_dir = cdir };
+    codeindex *ci = codeindex_open(dir, &opts);
+    CHECK(ci != NULL);
+
+    /* Verify Check 1 & 2: minified JS skipped, normal JS kept */
+    char *s_min = codeindex_search(ci, "minifiedSuffixSentinel", NULL, NULL, 5);
+    char *s_ll  = codeindex_outline(ci, "web/js/longline.js", 50);
+    char *s_avg = codeindex_outline(ci, "web/js/avgmin.js", 50);
+    char *s_ok  = codeindex_search(ci, "normalLargeJsKeeper", NULL, NULL, 5);
+    char *s_svg = codeindex_search(ci, "svgIconKeeper", NULL, NULL, 5);
+    CHECK(s_min && strstr(s_min, "No indexed symbols"));
+    CHECK(s_ll  && strstr(s_ll, "No indexed source files") && !strstr(s_ll, "unSuffixedLongLineMin"));
+    CHECK(s_avg && strstr(s_avg, "No indexed source files") && !strstr(s_avg, "avgMinFn0"));
+    CHECK(s_ok  && strstr(s_ok, "web/js/normal.js"));
+    CHECK(s_svg && strstr(s_svg, "web/js/icon.ts"));
+    free(s_min); free(s_ll); free(s_avg); free(s_ok); free(s_svg);
+
+    /* Verify Check 3: single-line huge symbol capped well under 6000 bytes */
+    char *s_huge = codeindex_search(ci, "hugeSingleLineNeedle", NULL, NULL, 5);
+    CHECK(s_huge && strstr(s_huge, "src/c/huge.c") && strstr(s_huge, "... [truncated]") && strlen(s_huge) < 2000);
+    free(s_huge);
+
+    /* Verify Check 4: prod -> test deps blocked; test -> prod and test -> test preserved */
+    char *dp_prod = codeindex_deps(ci, "src/main/java/com/example/api/ProdService.java", "deps");
+    CHECK(dp_prod && !strstr(dp_prod, "TestOnlyHelper") && !strstr(dp_prod, "ProdServiceTest"));
+    free(dp_prod);
+    char *dp_test = codeindex_deps(ci, "src/main/java/com/example/api/ProdServiceTest.java", "deps");
+    CHECK(dp_test && strstr(dp_test, "ProdService.java") && strstr(dp_test, "TestOnlyHelper.java"));
+    free(dp_test);
+
+    /* Verify Check 5: Java OpenAPI sig compacting + Spring/Micronaut route search + divider comment filter */
+    char *eo = codeindex_outline(ci, "src/main/java/com/example/api/EventController.java", 100);
+    CHECK(eo && strstr(eo, "EventRequest req") && strstr(eo, "boolean dryRun") && !strstr(eo, "io.swagger"));
+    free(eo);
+
+    char *r_ev = codeindex_search(ci, "/api/v1/events", NULL, NULL, 10);
+    CHECK(r_ev && strstr(r_ev, "EventController"));
+    free(r_ev);
+    char *r_ad = codeindex_search(ci, "/admin/users", NULL, NULL, 10);
+    CHECK(r_ad && strstr(r_ad, "AdminUserController"));
+    free(r_ad);
+
+    char *sym_get = codeindex_symbol(ci, "EventController.getEvent", NULL, false, false);
+    CHECK(sym_get && strstr(sym_get, "route: /api/v1/events/{id}") && !strstr(sym_get, "---- Read ----"));
+    free(sym_get);
+
+    char *sym_post = codeindex_symbol(ci, "EventController.createEvent", NULL, false, false);
+    CHECK(sym_post && strstr(sym_post, "route: /api/v1/events") && !strstr(sym_post, "=====") &&
+          strstr(sym_post, "EventRequest req") && strstr(sym_post, "boolean dryRun"));
+    free(sym_post);
+
+    char *sym_exp = codeindex_symbol(ci, "EventController.exportEvents", NULL, false, false);
+    CHECK(sym_exp && strstr(sym_exp, "route: /api/v1/events/export") && !strstr(sym_exp, "application/json") &&
+          strstr(sym_exp, "Exports events as JSON."));
+    free(sym_exp);
+
+    char *sym_multi = codeindex_symbol(ci, "MultiRouteController.getX", NULL, false, false);
+    CHECK(sym_multi && strstr(sym_multi, "route: /a/x, /b/x"));
+    free(sym_multi);
+
+    char *sym_perm = codeindex_symbol(ci, "EventController.hasReadPermissionToDataSet", NULL, false, false);
+    CHECK(sym_perm && strstr(sym_perm, "Real javadoc summary line.") && !strstr(sym_perm, "------"));
+    free(sym_perm);
+
+    char *sym_cjk = codeindex_symbol(ci, "EventController.hashItem", NULL, false, false);
+    CHECK(sym_cjk && strstr(sym_cjk, "\xe8\xae\xa1\xe7\xae\x97\xe5\x93\x88\xe5\xb8\x8c\xe5\x80\xbc"));
+    free(sym_cjk);
+
+    /* Verify Check 6: scan_js import hygiene */
+    char *ho = codeindex_outline(ci, "web/js/hygiene.js", 100);
+    CHECK(ho && strstr(ho, "./real_mod") && strstr(ho, "./real_cjs") && strstr(ho, "./side_effect") &&
+          !strstr(ho, "fake_prefix") && !strstr(ho, "dot_call") && !strstr(ho, "not_from") &&
+          !strstr(ho, "dollar_from") && !strstr(ho, "not_import") && !strstr(ho, "ternary_junk") &&
+          !strstr(ho, "\"null\"") && !strstr(ho, ", null"));
+    free(ho);
+
+    /* Verify Check 7: Gradle double-prefix fix */
+    char *go = codeindex_outline(ci, "build.gradle", 100);
+    CHECK(go && strstr(go, "tasks.register('cleanAll')") && strstr(go, "tasks.register(\"genDocs\")") &&
+          !strstr(go, "tasks.register.tasks.register"));
+    free(go);
+    char *so = codeindex_outline(ci, "settings.gradle", 100);
+    CHECK(so && strstr(so, "rootProject.name = 'demo'") && strstr(so, "include 'app'") &&
+          !strstr(so, "include.include") && !strstr(so, "rootProject.name.rootProject.name"));
+    free(so);
+
+    /* Verify Check 8: CNIX v7 cache (exact v8 payload with version byte flipped to 7) rejected and rebuilt */
+    ci_stats st; codeindex_stats(ci, &st);
+    size_t clen = 0;
+    char *cbuf = read_whole_file(st.cache_path, &clen, 1024 * 1024);
+    CHECK(cbuf && clen > 12 && (unsigned char)cbuf[4] == 8);
+    if (cbuf && clen > 12) {
+        cbuf[4] = 7;
+        CHECK(write_whole_file(st.cache_path, cbuf, clen) == 0);
+    }
+    free(cbuf);
+    codeindex_free(ci);
+    ci = codeindex_open(dir, &opts);
+    CHECK(ci != NULL);
+    ci_stats st2; codeindex_stats(ci, &st2);
+    CHECK(st2.files >= 6 && st2.symbols >= 10);
+    cbuf = read_whole_file(st2.cache_path, &clen, 1024 * 1024);
+    CHECK(cbuf && clen > 12 && (unsigned char)cbuf[4] == 8);
+    free(cbuf);
+
+    codeindex_free(ci);
+    codeindex_clear_cache(dir, cdir);
+    char cmd[600]; snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
+    CHECK(system(cmd) == 0);
+}
+
 static void test_fm_cb(const char *k, const char *v, void *ud) {
     sbuf *b = ud;
     sb_printf(b, "%s=%s\n", k, v);
@@ -6225,7 +6531,7 @@ int main(void) {
         { "text_tool_calls", test_text_tool_calls }, { "tools", test_tools }, { "write preview", test_write_preview }, { "fold head", test_fold_head }, { "scrollback spill", test_sb_spill }, { "modes", test_modes },
         { "close button", test_close_x }, { "queue", test_queue }, { "skills", test_skills }, { "files", test_files }, { "http", test_http },
         { "web", test_web }, { "model_info", test_model_info }, { "transcript", test_transcript },
-        { "config merge", test_config_merge }, { "effort", test_effort }, { "suggest", test_suggest }, { "advisor", test_advisor }, { "provider", test_provider }, { "cc stream", test_cc_stream }, { "hosts", test_hosts }, { "base64", test_base64 }, { "gzip round trip", test_gzip_round_trip }, { "gzip verdicts", test_gzip_judge }, { "gzip setting", test_gzip_setting }, { "service tier", test_service_tier }, { "orchestrate", test_orchestrate }, { "workflow", test_workflow }, { "goal", test_goal }, { "agent log", test_agent_log }, { "strip", test_strip }, { "paste", test_paste }, { "paste more", test_paste_more }, { "wellformed", test_wellformed }, { "copy key", test_copy_key }, { "notcurses pure", test_nc_pure }, { "ui security", test_ui_security_fixes }, { "word wrap", test_wrap }, { "menu rows", test_menu_rows }, { "themes", test_theme }, { "title", test_title }, { "worktree", test_worktree }, { "repo index", test_repo_index }, { "codeindex lib", test_codeindex_lib }, { "codeindex paths", test_codeindex_paths }, { "codeindex iso fixes", test_codeindex_iso_fixes }, { "phase a tools", test_phase_a_tools }, { "tools hardening", test_tools_hardening }, { "net util fixes", test_net_util_fixes }, { "core fixes", test_core_fixes },
+        { "config merge", test_config_merge }, { "effort", test_effort }, { "suggest", test_suggest }, { "advisor", test_advisor }, { "provider", test_provider }, { "cc stream", test_cc_stream }, { "hosts", test_hosts }, { "base64", test_base64 }, { "gzip round trip", test_gzip_round_trip }, { "gzip verdicts", test_gzip_judge }, { "gzip setting", test_gzip_setting }, { "service tier", test_service_tier }, { "orchestrate", test_orchestrate }, { "workflow", test_workflow }, { "goal", test_goal }, { "agent log", test_agent_log }, { "strip", test_strip }, { "paste", test_paste }, { "paste more", test_paste_more }, { "wellformed", test_wellformed }, { "copy key", test_copy_key }, { "notcurses pure", test_nc_pure }, { "ui security", test_ui_security_fixes }, { "word wrap", test_wrap }, { "menu rows", test_menu_rows }, { "themes", test_theme }, { "title", test_title }, { "worktree", test_worktree }, { "repo index", test_repo_index }, { "codeindex lib", test_codeindex_lib }, { "codeindex paths", test_codeindex_paths }, { "codeindex iso fixes", test_codeindex_iso_fixes }, { "codeindex dhp fixes", test_codeindex_dhp_fixes }, { "phase a tools", test_phase_a_tools }, { "tools hardening", test_tools_hardening }, { "net util fixes", test_net_util_fixes }, { "core fixes", test_core_fixes },
     };
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
         int before = g_fail;
