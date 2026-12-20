@@ -231,7 +231,7 @@ static void resolve_cache_dir(const char *override, char *out, size_t n) {
 }
 
 #define IDX_MAGIC           "CNIX"
-#define IDX_VERSION         6u
+#define IDX_VERSION         7u
 #define IDX_EMB_MAGIC       "CNEB"
 #define IDX_EMB_VERSION     1u
 #define IDX_EMBED_BATCH     32
@@ -626,7 +626,13 @@ int idx_tokenize_code(const char *text, size_t len, char **out, int max) {
 /* ---------- comment & string stripper ----------
  * Returns a copy of src[0..len) where comments and string interiors are replaced by spaces while
  * preserving every '\n', so byte offsets and line numbers match src 1:1. */
-static char *strip_code(const char *src, size_t len, int lang) {
+static bool is_dot_java(const char *rel) {
+    if (!rel) return false;
+    size_t l = strlen(rel);
+    return l > 5 && !strcasecmp(rel + l - 5, ".java");
+}
+
+static char *strip_code(const char *src, size_t len, int lang, bool java_triple_esc) {
     char *c = xmalloc(len + 1);
     memcpy(c, src, len);
     c[len] = 0;
@@ -657,13 +663,25 @@ static char *strip_code(const char *src, size_t len, int lang) {
             }
             continue;
         }
-        /* Python triple-quoted strings */
-        if (lang == LANG_PY && (ch == '"' || ch == '\'') && i + 2 < len && c[i + 1] == ch && c[i + 2] == ch) {
+        /* Python / Java triple-quoted strings & text blocks */
+        if ((lang == LANG_PY || (lang == LANG_JAVA && java_triple_esc)) &&
+            (ch == '"' || (lang == LANG_PY && ch == '\'')) &&
+            i + 2 < len && c[i + 1] == ch && c[i + 2] == ch) {
             char q = ch;
+            c[i] = ' '; c[i + 1] = ' '; c[i + 2] = ' ';
             i += 3;
             while (i < len) {
-                if (c[i] == '\\' && i + 1 < len) { if (c[i] != '\n') c[i] = ' '; i++; if (c[i] != '\n') c[i] = ' '; i++; continue; }
-                if (c[i] == q && i + 2 < len && c[i + 1] == q && c[i + 2] == q) { i += 3; break; }
+                if (c[i] == '\\' && i + 1 < len) {
+                    c[i] = ' '; i++;
+                    if (c[i] != '\n') c[i] = ' ';
+                    i++;
+                    continue;
+                }
+                if (c[i] == q && i + 2 < len && c[i + 1] == q && c[i + 2] == q) {
+                    c[i] = ' '; c[i + 1] = ' '; c[i + 2] = ' ';
+                    i += 3;
+                    break;
+                }
                 if (c[i] != '\n') c[i] = ' ';
                 i++;
             }
@@ -1962,10 +1980,15 @@ static void scan_java(idx_file *f, const char *src, const char *clean, size_t le
             if (j < len && clean[j] == '(') {
                 size_t pend = match_paren(clean, len, j);
                 if (pend < len) {
-                    /* Ensure statement before method name does not contain '=' (field init), '.' (call), or 'new' */
+                    /* Ensure statement before method name does not contain '=' (field init) or end with '.' (call) */
                     bool bad_prefix = false;
                     for (size_t t = stmt_start; t < w0; t++) {
-                        if (clean[t] == '=' || clean[t] == '.') { bad_prefix = true; break; }
+                        if (clean[t] == '=') { bad_prefix = true; break; }
+                    }
+                    if (!bad_prefix) {
+                        size_t bp = w0;
+                        while (bp > stmt_start && isspace((unsigned char)clean[bp - 1])) bp--;
+                        if (bp > stmt_start && clean[bp - 1] == '.') bad_prefix = true;
                     }
                     if (!bad_prefix) {
                         /* Scan past throws / where / qualifiers across newlines to '{' or ';' */
@@ -2097,7 +2120,7 @@ static void scan_md(idx_file *f, const char *src, const line_tab *lt) {
         for (int k = n_head - 1; k >= 0; k--) {
             if (levels[k] >= lvl) {
                 f->syms[sym_idx[k]].line_end = ln - 1;
-                levels[k] = 99;   /* closed */
+                levels[k] = 0;    /* closed */
             }
         }
         size_t nlen = te - p; if (nlen > 96) nlen = utf8_cut(src + p, nlen, 96);
@@ -2462,6 +2485,447 @@ static void scan_manifest(idx_file *f, const char *src, const line_tab *lt) {
     }
 }
 
+/* ---------- Java field / record-component / parameter type tracking ----------
+ * Note: method-local variable declarations are not tracked; a local variable
+ * shadowing a class field with the same name falls back to the field's type. */
+typedef struct {
+    int     ls, le;
+    uint8_t var_len;
+    char    var[64];
+    char    type[64];
+} java_bind;
+
+typedef struct {
+    java_bind *items;
+    int        n, cap;
+} java_bind_list;
+
+static void jb_add(java_bind_list *bl, int ls, int le, const char *var, size_t vl, const char *type, size_t tl) {
+    if (!bl || bl->n >= 2048 || vl == 0 || tl == 0 || vl >= 64 || tl >= 64) return;
+    if (type[0] < 'A' || type[0] > 'Z') return;
+    if (is_keyword(var, vl) || is_keyword(type, tl)) return;
+    if (bl->n == bl->cap) {
+        bl->cap = bl->cap ? bl->cap * 2 : 32;
+        bl->items = xrealloc(bl->items, sizeof(java_bind) * (size_t)bl->cap);
+    }
+    java_bind *b = &bl->items[bl->n++];
+    b->ls = ls;
+    b->le = le;
+    b->var_len = (uint8_t)vl;
+    memcpy(b->var, var, vl); b->var[vl] = 0;
+    memcpy(b->type, type, tl); b->type[tl] = 0;
+}
+
+static const char *jb_lookup(const java_bind_list *bl, int ln, const char *var, size_t vl) {
+    if (!bl || !bl->n || !var || vl == 0 || vl >= 64) return NULL;
+    const char *best = NULL;
+    int best_span = 0x7fffffff;
+    for (int i = 0; i < bl->n; i++) {
+        const java_bind *b = &bl->items[i];
+        if (ln < b->ls || ln > b->le) continue;
+        if (b->var_len != vl || memcmp(b->var, var, vl) != 0) continue;
+        int span = b->le - b->ls;
+        if (span <= best_span) {
+            best_span = span;
+            best = b->type;
+        }
+    }
+    return best;
+}
+
+static void skip_java_ws(const char *c, size_t len, size_t *pos) {
+    while (*pos < len && isspace((unsigned char)c[*pos])) (*pos)++;
+}
+
+static bool skip_java_annotation(const char *c, size_t len, size_t *pos) {
+    if (*pos >= len || c[*pos] != '@') return false;
+    size_t j = *pos + 1;
+    skip_java_ws(c, len, &j);
+    while (j < len && (is_id_char((unsigned char)c[j]) || c[j] == '.')) j++;
+    size_t p = j;
+    skip_java_ws(c, len, &p);
+    if (p < len && c[p] == '(') {
+        size_t pe = match_paren(c, len, p);
+        j = (pe < len) ? pe + 1 : len;
+    }
+    *pos = j;
+    return true;
+}
+
+static bool is_java_modifier(const char *s, size_t n) {
+    static const char *const MODS[] = {
+        "public", "private", "protected", "static", "final", "transient",
+        "volatile", "synchronized", "abstract", "native", "default", "strictfp",
+        "sealed", "non", NULL
+    };
+    for (int i = 0; MODS[i]; i++) {
+        size_t ml = strlen(MODS[i]);
+        if (n == ml && !memcmp(s, MODS[i], ml)) return true;
+    }
+    return false;
+}
+
+static bool skip_java_angles(const char *c, size_t len, size_t *pos) {
+    if (*pos >= len || c[*pos] != '<') return false;
+    size_t j = *pos + 1;
+    int ad = 1;
+    while (j < len && ad > 0) {
+        char ch = c[j++];
+        if (ch == '<') { ad++; if (ad > 16) return false; }
+        else if (ch == '>') ad--;
+        else if (ch == ';' || ch == '{' || ch == '}') return false;
+    }
+    if (ad != 0) return false;
+    *pos = j;
+    return true;
+}
+
+/* Read a Java type (keeping last segment of dotted a.b.Type) and skip <...>, [], and ... */
+static bool read_java_type(const char *c, size_t len, size_t end, size_t *pos,
+                           const char **type_p, size_t *type_l) {
+    size_t j = *pos;
+    skip_java_ws(c, end, &j);
+    if (j >= end || !is_id_start((unsigned char)c[j])) return false;
+    const char *seg_p = NULL;
+    size_t seg_l = 0;
+    for (;;) {
+        size_t s = j;
+        while (j < end && is_id_char((unsigned char)c[j])) j++;
+        if (j == s) return false;
+        seg_p = c + s;
+        seg_l = j - s;
+        size_t q = j;
+        skip_java_ws(c, end, &q);
+        if (q < end && c[q] == '.' && q + 2 < end && c[q + 1] != '.') {
+            j = q + 1;
+            skip_java_ws(c, end, &j);
+            continue;
+        }
+        break;
+    }
+    if (is_keyword(seg_p, seg_l)) return false;
+    if (seg_p[0] < 'A' || seg_p[0] > 'Z') return false;
+    size_t q = j;
+    skip_java_ws(c, end, &q);
+    if (q < end && c[q] == '<') {
+        size_t aq = q;
+        if (skip_java_angles(c, end, &aq)) j = aq;
+        else return false;
+    }
+    for (;;) {
+        q = j;
+        skip_java_ws(c, end, &q);
+        if (q < end && c[q] == '[') {
+            q++;
+            skip_java_ws(c, end, &q);
+            if (q < end && c[q] == ']') { j = q + 1; continue; }
+            break;
+        }
+        if (q + 2 < end && c[q] == '.' && c[q + 1] == '.' && c[q + 2] == '.') {
+            j = q + 3;
+            break;
+        }
+        break;
+    }
+    (void)len;
+    *pos = j;
+    *type_p = seg_p;
+    *type_l = seg_l;
+    return true;
+}
+
+static void parse_java_param_list(const char *c, size_t len, size_t lp, size_t rp,
+                                  int ls, int le, java_bind_list *bl) {
+    size_t p = lp + 1;
+    while (p < rp) {
+        size_t ps = p;
+        int pd = 0, ad = 0, bd = 0;
+        while (p < rp) {
+            char ch = c[p];
+            if (ch == '(') pd++;
+            else if (ch == ')') { if (pd > 0) pd--; }
+            else if (ch == '<') ad++;
+            else if (ch == '>') { if (ad > 0) ad--; }
+            else if (ch == '[') bd++;
+            else if (ch == ']') { if (bd > 0) bd--; }
+            else if (ch == ',' && pd == 0 && ad == 0 && bd == 0) break;
+            p++;
+        }
+        size_t pe = p;
+        if (p < rp && c[p] == ',') p++;
+
+        size_t j = ps;
+        for (;;) {
+            skip_java_ws(c, pe, &j);
+            if (j >= pe) break;
+            if (c[j] == '@') {
+                size_t aj = j;
+                skip_java_annotation(c, pe, &aj);
+                if (aj > j) { j = aj; continue; }
+                break;
+            }
+            if (is_id_start((unsigned char)c[j])) {
+                size_t ws = j, we = j;
+                while (we < pe && is_id_char((unsigned char)c[we])) we++;
+                if (is_java_modifier(c + ws, we - ws)) { j = we; continue; }
+            }
+            break;
+        }
+        const char *tp = NULL; size_t tl = 0;
+        if (!read_java_type(c, len, pe, &j, &tp, &tl)) continue;
+        skip_java_ws(c, pe, &j);
+        if (j >= pe || !is_id_start((unsigned char)c[j])) continue;
+        size_t vs = j;
+        while (j < pe && is_id_char((unsigned char)c[j])) j++;
+        size_t vl = j - vs;
+        skip_java_ws(c, pe, &j);
+        if (j == pe || c[j] == '=') {
+            jb_add(bl, ls, le, c + vs, vl, tp, tl);
+        }
+    }
+}
+
+static void collect_java_type_bindings(const char *clean, size_t len, const line_tab *lt, java_bind_list *bl) {
+    struct { int depth; int ls, le; char name[128]; } cls[8];
+    int depth = 0, n_cls = 0;
+    size_t stmt_start = 0;
+
+    for (size_t i = 0; i < len; ) {
+        skip_java_ws(clean, len, &i);
+        if (i >= len) break;
+        if (clean[i] == ';') { i++; stmt_start = i; continue; }
+        if (clean[i] == '}') {
+            if (depth > 0) depth--;
+            while (n_cls > 0 && cls[n_cls - 1].depth >= depth) n_cls--;
+            i++; stmt_start = i; continue;
+        }
+        if (clean[i] == '{') {
+            if (depth == n_cls && n_cls > 0) {
+                /* static / instance initializer block */
+                size_t bend = match_brace(clean, len, i);
+                i = (bend < len) ? bend + 1 : len;
+                stmt_start = i;
+                continue;
+            }
+            depth++; i++; stmt_start = i; continue;
+        }
+        if (depth > n_cls) {
+            i++;
+            continue;
+        }
+        if (clean[i] == '@') {
+            size_t j = i + 1;
+            skip_java_ws(clean, len, &j);
+            if (len - j >= 9 && !memcmp(clean + j, "interface", 9) &&
+                (j + 9 == len || !is_id_char((unsigned char)clean[j + 9]))) {
+                size_t k = j + 9;
+                while (k < len && clean[k] != '{' && clean[k] != ';') k++;
+                if (k < len && clean[k] == '{') {
+                    size_t be = match_brace(clean, len, k);
+                    i = be < len ? be + 1 : len;
+                    stmt_start = i;
+                    continue;
+                }
+            }
+            skip_java_annotation(clean, len, &i);
+            stmt_start = i;
+            continue;
+        }
+        if (!is_id_start((unsigned char)clean[i])) { i++; continue; }
+
+        size_t w0 = i;
+        while (i < len && is_id_char((unsigned char)clean[i])) i++;
+        size_t w0l = i - w0;
+
+        if (depth == 0 && ((w0l == 6 && !memcmp(clean + w0, "import", 6)) ||
+                           (w0l == 7 && !memcmp(clean + w0, "package", 7)))) {
+            while (i < len && clean[i] != ';' && clean[i] != '\n') i++;
+            if (i < len) i++;
+            stmt_start = i;
+            continue;
+        }
+
+        /* Type declarations: class | interface | record | enum */
+        if ((w0l == 5 && !memcmp(clean + w0, "class", 5)) ||
+            (w0l == 9 && !memcmp(clean + w0, "interface", 9)) ||
+            (w0l == 6 && !memcmp(clean + w0, "record", 6)) ||
+            (w0l == 4 && !memcmp(clean + w0, "enum", 4))) {
+            bool is_record = (w0l == 6);
+            size_t j = i;
+            skip_java_ws(clean, len, &j);
+            size_t ns = j;
+            while (j < len && is_id_char((unsigned char)clean[j])) j++;
+            size_t nl = j - ns;
+            size_t rec_lp = len, rec_rp = len;
+            size_t scan = j;
+            while (scan < len && clean[scan] != '{' && clean[scan] != ';') {
+                if (clean[scan] == '<') {
+                    size_t aq = scan;
+                    if (skip_java_angles(clean, len, &aq)) { scan = aq; continue; }
+                }
+                if (clean[scan] == '(') {
+                    size_t pe = match_paren(clean, len, scan);
+                    if (is_record && rec_lp == len && pe < len) { rec_lp = scan; rec_rp = pe; }
+                    scan = (pe < len) ? pe + 1 : len;
+                    continue;
+                }
+                scan++;
+            }
+            if (nl > 0 && scan < len && clean[scan] == '{') {
+                size_t bend = match_brace(clean, len, scan);
+                int ls = line_of_off(lt, stmt_start < w0 ? stmt_start : w0);
+                int le = line_of_off(lt, bend < len ? bend : len);
+                if (is_record && rec_lp < rec_rp)
+                    parse_java_param_list(clean, len, rec_lp, rec_rp, ls, le, bl);
+                if (n_cls < 8) {
+                    size_t cl = nl < 127 ? nl : 127;
+                    memcpy(cls[n_cls].name, clean + ns, cl); cls[n_cls].name[cl] = 0;
+                    cls[n_cls].ls = ls;
+                    cls[n_cls].le = le;
+                    cls[n_cls].depth = depth;
+                    n_cls++;
+                    depth++;
+                    i = scan + 1;
+                    stmt_start = i;
+                    continue;
+                }
+                i = (bend < len) ? bend + 1 : len;
+                stmt_start = i;
+                continue;
+            }
+        }
+
+        /* Inside a class body (depth == n_cls): method/ctor params or field decls */
+        if (n_cls > 0 && depth == n_cls) {
+            /* Method or constructor */
+            size_t j = i;
+            skip_java_ws(clean, len, &j);
+            if (!is_keyword(clean + w0, w0l) && j < len && clean[j] == '(') {
+                size_t pend = match_paren(clean, len, j);
+                if (pend < len) {
+                    bool bad_prefix = false;
+                    for (size_t t = stmt_start; t < w0; t++) {
+                        if (clean[t] == '=') { bad_prefix = true; break; }
+                    }
+                    if (!bad_prefix) {
+                        size_t bp = w0;
+                        while (bp > stmt_start && isspace((unsigned char)clean[bp - 1])) bp--;
+                        if (bp > stmt_start && clean[bp - 1] == '.') bad_prefix = true;
+                    }
+                    if (!bad_prefix) {
+                        size_t q = pend + 1;
+                        while (q < len) {
+                            skip_java_ws(clean, len, &q);
+                            if (q >= len || clean[q] == '{' || clean[q] == ';') break;
+                            if (is_id_start((unsigned char)clean[q]) || clean[q] == ',' || clean[q] == '.' ||
+                                clean[q] == '<' || clean[q] == '>' || clean[q] == '[' || clean[q] == ']' ||
+                                clean[q] == '?' || clean[q] == '&' || clean[q] == ':') {
+                                q++; continue;
+                            }
+                            break;
+                        }
+                        if (q < len && clean[q] == '{') {
+                            size_t bend = match_brace(clean, len, q);
+                            size_t decl_s = stmt_start;
+                            skip_java_ws(clean, w0, &decl_s);
+                            bool is_ctor = (strlen(cls[n_cls - 1].name) == w0l &&
+                                            !memcmp(clean + w0, cls[n_cls - 1].name, w0l));
+                            if (decl_s < w0 || is_ctor) {
+                                int ls = line_of_off(lt, decl_s);
+                                int le = line_of_off(lt, bend < len ? bend : len);
+                                parse_java_param_list(clean, len, j, pend, ls, le, bl);
+                                i = (bend < len) ? bend + 1 : len;
+                                stmt_start = i;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
+            /* Field declaration statement: skip to ';' and parse [mods] Type[<...>] name [= ...][, name2 ...] */
+            if (is_java_modifier(clean + w0, w0l) || (clean[w0] >= 'A' && clean[w0] <= 'Z')) {
+                size_t se = i;
+                int pd = 0, bd = 0;
+                while (se < len && se - w0 < 4096) {
+                    char ch = clean[se];
+                    if (ch == '(') pd++;
+                    else if (ch == ')') { if (pd > 0) pd--; }
+                    else if (ch == '{') {
+                        if (pd == 0 && bd == 0) break;
+                        size_t be = match_brace(clean, len, se);
+                        se = (be < len) ? be : len - 1;
+                    } else if (ch == '}' && pd == 0 && bd == 0) {
+                        break;
+                    } else if (ch == '[') bd++;
+                    else if (ch == ']') { if (bd > 0) bd--; }
+                    else if (ch == ';' && pd == 0 && bd == 0) break;
+                    se++;
+                }
+                if (se < len && clean[se] == ';') {
+                    size_t fpos = w0;
+                    for (;;) {
+                        skip_java_ws(clean, se, &fpos);
+                        if (fpos >= se) break;
+                        if (clean[fpos] == '@') {
+                            size_t aj = fpos;
+                            skip_java_annotation(clean, se, &aj);
+                            if (aj > fpos) { fpos = aj; continue; }
+                            break;
+                        }
+                        if (is_id_start((unsigned char)clean[fpos])) {
+                            size_t ws = fpos, we = fpos;
+                            while (we < se && is_id_char((unsigned char)clean[we])) we++;
+                            if (is_java_modifier(clean + ws, we - ws)) { fpos = we; continue; }
+                        }
+                        break;
+                    }
+                    const char *tp = NULL; size_t tl = 0;
+                    if (read_java_type(clean, len, se, &fpos, &tp, &tl)) {
+                        while (fpos < se) {
+                            skip_java_ws(clean, se, &fpos);
+                            if (fpos >= se || !is_id_start((unsigned char)clean[fpos])) break;
+                            size_t vs = fpos;
+                            while (fpos < se && is_id_char((unsigned char)clean[fpos])) fpos++;
+                            size_t vl = fpos - vs;
+                            skip_java_ws(clean, se, &fpos);
+                            /* skip C-style array brackets after field name: Foo a[] */
+                            while (fpos < se && clean[fpos] == '[') {
+                                size_t q = fpos + 1;
+                                skip_java_ws(clean, se, &q);
+                                if (q < se && clean[q] == ']') { fpos = q + 1; skip_java_ws(clean, se, &fpos); }
+                                else break;
+                            }
+                            if (fpos == se || clean[fpos] == '=' || clean[fpos] == ',') {
+                                jb_add(bl, cls[n_cls - 1].ls, cls[n_cls - 1].le, clean + vs, vl, tp, tl);
+                            } else {
+                                break;
+                            }
+                            int ep = 0, eb = 0, ea = 0, eg = 0;
+                            while (fpos < se) {
+                                char ch = clean[fpos];
+                                if (ch == '(') ep++;
+                                else if (ch == ')') { if (ep > 0) ep--; }
+                                else if (ch == '[') eb++;
+                                else if (ch == ']') { if (eb > 0) eb--; }
+                                else if (ch == '{') ea++;
+                                else if (ch == '}') { if (ea > 0) ea--; }
+                                else if (ch == '<') eg++;
+                                else if (ch == '>') { if (eg > 0) eg--; }
+                                else if (ch == ',' && ep == 0 && eb == 0 && ea == 0 && eg == 0) { fpos++; break; }
+                                fpos++;
+                            }
+                        }
+                    }
+                    i = se + 1;
+                    stmt_start = i;
+                    continue;
+                }
+            }
+        }
+    }
+}
+
 /* ---------- per-file body terms & identifier uses ---------- */
 static void extract_file_terms_and_uses(idx_file *f, const char *src, const char *clean, size_t len, const line_tab *lt) {
     /* 1. Compute body_hash and unique split body_terms for each symbol */
@@ -2523,6 +2987,10 @@ static void extract_file_terms_and_uses(idx_file *f, const char *src, const char
     int *sym_ref_cnt  = f->n_syms ? calloc((size_t)f->n_syms, sizeof(int)) : NULL;
     if (f->n_syms && (!sym_call_cnt || !sym_ref_cnt)) { fprintf(stderr, "codeindex: out of memory\n"); abort(); }
 
+    java_bind_list jbinds = {0};
+    bool is_java_file = is_dot_java(f->rel);
+    if (is_java_file) collect_java_type_bindings(clean, len, lt, &jbinds);
+
     int cur_ln = 1;
     for (size_t i = 0; i < len && f->n_uses < IDX_MAX_USES_FILE; ) {
         if (clean[i] == '\n') { cur_ln++; i++; continue; }
@@ -2549,9 +3017,10 @@ static void extract_file_terms_and_uses(idx_file *f, const char *src, const char
             }
         }
 
-        /* Extract optional qualifier/receiver: obj.foo(), Cls::bar(), mod::fn(), ptr->baz() */
+        /* Extract optional qualifier/receiver: obj.foo(), new Cls().foo(), Cls::bar(), mod::fn(), ptr->baz() */
         const char *qual_p = NULL;
         size_t qual_l = 0;
+        bool qual_from_new = false;
         {
             size_t b = s;
             while (b > 0 && (clean[b - 1] == ' ' || clean[b - 1] == '\t')) b--;
@@ -2561,13 +3030,69 @@ static void extract_file_terms_and_uses(idx_file *f, const char *src, const char
             else if (b >= 2 && clean[b - 1] == '>' && clean[b - 2] == '-') qend = b - 2;
             if (qend > 0) {
                 while (qend > 0 && (clean[qend - 1] == ' ' || clean[qend - 1] == '\t')) qend--;
-                size_t qs = qend;
-                while (qs > 0 && is_id_char((unsigned char)clean[qs - 1])) qs--;
-                if (qend > qs && qend - qs <= 64) {
-                    qual_p = clean + qs;
-                    qual_l = qend - qs;
+                if (qend > 0 && clean[qend - 1] == ')') {
+                    /* Match `new TypeName[<...>](...).method()` */
+                    size_t rp = qend - 1, lim = rp > 512 ? rp - 512 : 0;
+                    int pd = 1;
+                    size_t lp = rp;
+                    while (lp > lim && pd > 0) {
+                        lp--;
+                        if (clean[lp] == ')') pd++;
+                        else if (clean[lp] == '(') pd--;
+                    }
+                    if (pd == 0 && lp > 0) {
+                        size_t te = lp;
+                        while (te > 0 && (clean[te - 1] == ' ' || clean[te - 1] == '\t')) te--;
+                        if (te > 0 && clean[te - 1] == '>') {
+                            size_t glim = te > 256 ? te - 256 : 0;
+                            size_t gp = te - 1;
+                            int ad = 1;
+                            while (gp > glim && ad > 0) {
+                                gp--;
+                                if (clean[gp] == '>') ad++;
+                                else if (clean[gp] == '<') ad--;
+                            }
+                            if (ad == 0) {
+                                te = gp;
+                                while (te > 0 && (clean[te - 1] == ' ' || clean[te - 1] == '\t')) te--;
+                            }
+                        }
+                        size_t ts_pos = te;
+                        while (ts_pos > 0 && is_id_char((unsigned char)clean[ts_pos - 1])) ts_pos--;
+                        if (te > ts_pos && te - ts_pos <= 64) {
+                            size_t np = ts_pos;
+                            /* Walk past optional dotted package prefix (e.g. new a.b.Type()) */
+                            for (;;) {
+                                while (np > 0 && (clean[np - 1] == ' ' || clean[np - 1] == '\t')) np--;
+                                if (np > 0 && clean[np - 1] == '.') {
+                                    np--;
+                                    while (np > 0 && (clean[np - 1] == ' ' || clean[np - 1] == '\t')) np--;
+                                    while (np > 0 && is_id_char((unsigned char)clean[np - 1])) np--;
+                                    continue;
+                                }
+                                break;
+                            }
+                            if (np >= 3 && !memcmp(clean + np - 3, "new", 3) &&
+                                (np == 3 || !is_id_char((unsigned char)clean[np - 4]))) {
+                                qual_p = clean + ts_pos;
+                                qual_l = te - ts_pos;
+                                qual_from_new = true;
+                            }
+                        }
+                    }
+                } else {
+                    size_t qs = qend;
+                    while (qs > 0 && is_id_char((unsigned char)clean[qs - 1])) qs--;
+                    if (qend > qs && qend - qs <= 64) {
+                        qual_p = clean + qs;
+                        qual_l = qend - qs;
+                    }
                 }
             }
+        }
+        if (is_java_file && !qual_from_new && qual_p && qual_l > 0) {
+            const char *rt = jb_lookup(&jbinds, cur_ln, qual_p, qual_l);
+            if (rt) { qual_p = rt; qual_l = strlen(rt); }
         }
 
         uint64_t qh = qual_p ? fnv64(qual_p, qual_l) : 0ULL;
@@ -2610,6 +3135,7 @@ static void extract_file_terms_and_uses(idx_file *f, const char *src, const char
             else sym_ref_cnt[sloc]++;
         }
     }
+    free(jbinds.items);
     free(seen);
     free(sym_call_cnt);
     free(sym_ref_cnt);
@@ -2660,7 +3186,7 @@ static void scan_file_syms_only(idx_file *f, const char *src, size_t len) {
     f->lines = lt.n_lines;
     if (f->lang == LANG_OTHER) { free(lt.off); return; }
 
-    char *clean = strip_code(src, len, f->lang);
+    char *clean = strip_code(src, len, f->lang, is_dot_java(f->rel));
     switch (f->lang) {
         case LANG_C:        scan_c(f, src, clean, len, &lt); break;
         case LANG_PY:       scan_py(f, src, clean, len, &lt); break;
@@ -2687,7 +3213,7 @@ static void scan_file_buffer(idx_file *f, const char *src, size_t len) {
     line_tab_build(&lt, src, len);
     f->lines = lt.n_lines;
 
-    char *clean = strip_code(src, len, f->lang);
+    char *clean = strip_code(src, len, f->lang, is_dot_java(f->rel));
     switch (f->lang) {
         case LANG_C:    scan_c(f, src, clean, len, &lt); break;
         case LANG_PY:   scan_py(f, src, clean, len, &lt); break;
@@ -3576,6 +4102,14 @@ static int bmap_find_file_lo(const repo_index *idx, const int *cids, int n, int 
     return lo;
 }
 
+static bool java_base_match(const char *const *bases, int n_bases, const char *parent) {
+    if (!parent || !n_bases) return false;
+    for (int i = 0; i < n_bases; i++) {
+        if (!strcmp(bases[i], parent)) return true;
+    }
+    return false;
+}
+
 static bool has_path_dotdot(const char *rel) {
     const char *p = rel;
     while (*p) {
@@ -3667,6 +4201,7 @@ static void idx_rebuild_derived(repo_index *idx) {
     size_t fkmask = (size_t)(fkcap - 1);
     file_key_bucket *stem_map = calloc((size_t)fkcap, sizeof(file_key_bucket));
     file_key_bucket *dir_map  = calloc((size_t)fkcap, sizeof(file_key_bucket));
+    file_key_bucket *full_dir_map = calloc((size_t)fkcap, sizeof(file_key_bucket));
     char **tstems = xmalloc(sizeof(char *) * (size_t)(nf > 0 ? nf : 1));
     size_t *tstem_lens = xmalloc(sizeof(size_t) * (size_t)(nf > 0 ? nf : 1));
     for (int fi = 0; fi < nf; fi++) {
@@ -3690,17 +4225,33 @@ static void idx_rebuild_derived(repo_index *idx) {
                 fkb_add(dir_map, fkmask, dbuf, fi);
             }
         }
+        const char *rsl = strrchr(idx->files[fi].rel, '/');
+        if (rsl && rsl > idx->files[fi].rel) {
+            size_t fdl = (size_t)(rsl - idx->files[fi].rel);
+            char fdbuf[1024];
+            if (fdl < sizeof fdbuf) {
+                memcpy(fdbuf, idx->files[fi].rel, fdl); fdbuf[fdl] = 0;
+                fkb_add(full_dir_map, fkmask, fdbuf, fi);
+            }
+        } else {
+            fkb_add(full_dir_map, fkmask, ".", fi);
+        }
     }
 
     /* 2. Resolve imports (persisted as deps/rdeps) and file_uses into callers / callees / refs */
     unsigned char *imp_mask = xmalloc((size_t)(nf > 0 ? nf : 1));
     int *imp_files = xmalloc(sizeof(int) * (size_t)(nf > 0 ? nf : 1));
+    unsigned char *pkg_mask = xmalloc((size_t)(nf > 0 ? nf : 1));
+    int *pkg_files = xmalloc(sizeof(int) * (size_t)(nf > 0 ? nf : 1));
     for (int fi = 0; fi < nf; fi++) {
         idx_file *f = &idx->files[fi];
         if (f->lang == LANG_MANIFEST || f->lang == LANG_MD) continue;
         bool has_imp_match = false;
         int n_imp_files = 0;
+        bool has_pkg_match = false;
+        int n_pkg_files = 0;
         memset(imp_mask, 0, (size_t)nf);
+        memset(pkg_mask, 0, (size_t)nf);
         if (f->n_imports > 0) {
             for (int im = 0; im < f->n_imports; im++) {
                 char norm[512];
@@ -3784,6 +4335,46 @@ static void idx_rebuild_derived(repo_index *idx) {
                 }
             }
         }
+        bool f_is_java = is_dot_java(f->rel);
+        const char *j_bases[16];
+        int n_j_bases = 0;
+        if (f_is_java) {
+            for (int ui = 0; ui < f->n_uses && n_j_bases < 16; ui++) {
+                if ((f->uses[ui].ref_kind & CI_REF_INHERIT) && f->uses[ui].ident && f->uses[ui].ident[0]) {
+                    bool dup = false;
+                    for (int b = 0; b < n_j_bases; b++)
+                        if (!strcmp(j_bases[b], f->uses[ui].ident)) { dup = true; break; }
+                    if (!dup) j_bases[n_j_bases++] = f->uses[ui].ident;
+                }
+            }
+        }
+        /* Java same-package siblings are implicitly accessible for types, enums, inheritance,
+         * and qualified/inherited calls (via Priority 0 same_dir / base-class check).
+         * Keep them out of imp_mask so unqualified calls like close()/build() never attach to
+         * unrelated sibling classes' methods. File-level deps/rdeps are added only on real refs. */
+        if (f_is_java) {
+            const char *rsl = strrchr(f->rel, '/');
+            const file_key_bucket *pkg = NULL;
+            if (rsl && rsl > f->rel) {
+                size_t fdl = (size_t)(rsl - f->rel);
+                char fdbuf[1024];
+                if (fdl < sizeof fdbuf) {
+                    memcpy(fdbuf, f->rel, fdl); fdbuf[fdl] = 0;
+                    pkg = fkb_find(full_dir_map, fkmask, fdbuf);
+                }
+            } else {
+                pkg = fkb_find(full_dir_map, fkmask, ".");
+            }
+            if (pkg) {
+                for (int c = 0; c < pkg->n; c++) {
+                    int tfi = pkg->ids[c];
+                    if (tfi == fi || imp_mask[tfi] || pkg_mask[tfi] || !is_dot_java(idx->files[tfi].rel)) continue;
+                    pkg_mask[tfi] = 1;
+                    pkg_files[n_pkg_files++] = tfi;
+                    has_pkg_match = true;
+                }
+            }
+        }
         if (f->n_uses == 0) continue;
 
         for (int ui = 0; ui < f->n_uses; ui++) {
@@ -3804,14 +4395,18 @@ static void idx_rebuild_derived(repo_index *idx) {
             int caller_gid = (u->sym_local >= 0 && u->sym_local < f->n_syms) ? (f->sym_first + u->sym_local) : -1;
             const char *caller_parent = (caller_gid >= 0) ? sym_at(idx, caller_gid)->parent : NULL;
             bool has_qual = (u->qual && u->qual[0]);
+            bool qual_super_this = has_qual && (!strcmp(u->qual, "super") || !strcmp(u->qual, "this"));
 
             int targets[4], nt = 0;
             #define TRY_ADD_ONE(tid, COND, MAX_T, REQUIRE_QUAL) do { \
                 idx_sym *ts = sym_at(idx, (tid)); \
                 const idx_file *tf = &idx->files[ts->file_id]; \
+                bool _qok = !(REQUIRE_QUAL) || \
+                    qual_matches_sym(idx, u->qual, caller_parent, ts, tstems[ts->file_id]) || \
+                    (f_is_java && qual_super_this && u->is_call && ts->kind == SYM_METHOD && \
+                     java_base_match(j_bases, n_j_bases, ts->parent)); \
                 if (!(is_inherit && ts->kind != SYM_TYPE && ts->kind != SYM_ENUM) && \
-                    (!(REQUIRE_QUAL) || qual_matches_sym(idx, u->qual, caller_parent, ts, tstems[ts->file_id])) && \
-                    (COND)) { \
+                    _qok && (COND)) { \
                     bool _dup = false; \
                     for (int _p = 0; _p < nt; _p++) if (targets[_p] == (tid)) { _dup = true; break; } \
                     if (!_dup && nt < (MAX_T)) targets[nt++] = (tid); \
@@ -3842,6 +4437,15 @@ static void idx_rebuild_derived(repo_index *idx) {
                     TRY_TIER(imp_mask[ts->file_id] && (COND), MAX_T, REQUIRE_QUAL); \
                 } \
             } while (0)
+            #define TRY_PKG_TIER(COND, MAX_T, REQUIRE_QUAL) do { \
+                if (n_defs > 64 && n_pkg_files * 8 < n_defs) { \
+                    for (int _im = 0; _im < n_pkg_files && nt < (MAX_T); _im++) { \
+                        TRY_FILE_TIER(pkg_files[_im], COND, MAX_T, REQUIRE_QUAL); \
+                    } \
+                } else { \
+                    TRY_TIER(pkg_mask[ts->file_id] && (COND), MAX_T, REQUIRE_QUAL); \
+                } \
+            } while (0)
 
             /* Priority 0: explicit qualifier match in same file or imported files (even for generic names!) */
             if (has_qual) {
@@ -3859,24 +4463,31 @@ static void idx_rebuild_derived(repo_index *idx) {
             }
             /* Priority 1: same file def */
             if (nt == 0)
-                TRY_FILE_TIER(fi, !is_proto_decl(tf, ts) && (ts->kind != SYM_METHOD || u->is_call), 4, false);
-            /* Priority 2: imported file def */
+                TRY_FILE_TIER(fi, !is_proto_decl(tf, ts) &&
+                              (ts->kind != SYM_METHOD || (u->is_call && (!has_qual || !f_is_java))), 4, false);
+            /* Priority 2: imported file def (and Java same-package siblings for non-methods or inherited base methods) */
             if (nt == 0 && has_imp_match)
                 TRY_IMP_TIER(!is_proto_decl(tf, ts) && !is_c_static_private(tf, ts) &&
-                             (ts->kind != SYM_METHOD || u->is_call), 4, false);
-            /* Priority 3: same dir/pkg def */
+                             (ts->kind != SYM_METHOD || (u->is_call && (!has_qual || !f_is_java ||
+                              (qual_super_this && java_base_match(j_bases, n_j_bases, ts->parent))))), 4, false);
+            if (nt == 0 && has_pkg_match)
+                TRY_PKG_TIER(!is_proto_decl(tf, ts) && !is_c_static_private(tf, ts) &&
+                             (ts->kind != SYM_METHOD || (u->is_call && (!has_qual || qual_super_this) &&
+                              java_base_match(j_bases, n_j_bases, ts->parent))), 4, false);
+            /* Priority 3: same dir/pkg def (Java restricts cross-class methods to declared bases) */
             if (nt == 0 && !generic_name)
                 TRY_TIER(lang_compat(f->lang, tf->lang) && same_dir(f->rel, tf->rel) &&
                          !is_proto_decl(tf, ts) && !is_c_static_private(tf, ts) &&
-                         (ts->kind != SYM_METHOD || (u->is_call && !generic_method)), 4, false);
-            /* Priority 4: same lang def */
+                         (ts->kind != SYM_METHOD || (!f_is_java && u->is_call && !generic_method)), 4, false);
+            /* Priority 4: same lang def (never guess SYM_METHOD calls globally across .java modules) */
             if (nt == 0 && !generic_name)
                 TRY_TIER(lang_compat(f->lang, tf->lang) && !is_proto_decl(tf, ts) && !is_c_static_private(tf, ts) &&
-                         (ts->kind != SYM_METHOD || (u->is_call && !generic_method)), 4, false);
-            /* Priority 5: fallback (including proto decls) */
+                         (ts->kind != SYM_METHOD || (!f_is_java && u->is_call && !generic_method)), 4, false);
+            /* Priority 5: fallback (including proto decls; never guess SYM_METHOD calls globally in .java) */
             if (nt == 0 && !generic_name)
                 TRY_TIER(lang_compat(f->lang, tf->lang) && !is_c_static_private(tf, ts) &&
-                         (ts->kind != SYM_METHOD || (u->is_call && !generic_method)), 2, false);
+                         (ts->kind != SYM_METHOD || (!f_is_java && u->is_call && !generic_method)), 2, false);
+            #undef TRY_PKG_TIER
             #undef TRY_IMP_TIER
             #undef TRY_TIER
             #undef TRY_FILE_TIER
@@ -3893,6 +4504,16 @@ static void idx_rebuild_derived(repo_index *idx) {
                 if (is_inherit) rkind = CI_REF_INHERIT;
                 else if (u->is_call && is_callable_kind(ts->kind)) rkind = CI_REF_CALL;
                 else if (ts->kind == SYM_TYPE || ts->kind == SYM_ENUM) rkind = CI_REF_TYPE;
+
+                /* Java same-package references (types/enums/inheritance/calls) add file-level deps/rdeps */
+                if (f_is_java && ts->file_id != fi &&
+                    is_dot_java(idx->files[ts->file_id].rel) &&
+                    same_dir(f->rel, idx->files[ts->file_id].rel) &&
+                    (rkind & (CI_REF_TYPE | CI_REF_INHERIT | CI_REF_CALL))) {
+                    int tfi = ts->file_id;
+                    add_int_uniq(&f->deps, &f->n_deps, &f->cap_deps, IDX_MAX_DEPS, tfi);
+                    add_int_uniq(&idx->files[tfi].rdeps, &idx->files[tfi].n_rdeps, &idx->files[tfi].cap_rdeps, IDX_MAX_DEPS, fi);
+                }
 
                 /* Record/merge ref into ts->refs */
                 bool merged = false;
@@ -3929,10 +4550,13 @@ static void idx_rebuild_derived(repo_index *idx) {
             }
         }
     }
+    free(pkg_files);
+    free(pkg_mask);
     free(imp_files);
     free(imp_mask);
     fkb_free(stem_map, fkcap);
     fkb_free(dir_map, fkcap);
+    fkb_free(full_dir_map, fkcap);
     for (int i = 0; i < nf; i++) free(tstems[i]);
     free(tstems);
     free(tstem_lens);

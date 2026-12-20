@@ -5004,7 +5004,7 @@ static void test_codeindex_paths(void) {
     CHECK(sym_ex && strstr(sym_ex, "extraAdded [func] src/b/util.ts:4-4"));
     free(sym_ex);
 
-    /* Verify CNIX v6 cache round-trip & old v5 cache header rejection/rebuild */
+    /* Verify CNIX v7 cache round-trip & old v6 cache header rejection/rebuild */
     ci_stats st; codeindex_stats(ci, &st);
     codeindex_free(ci);
     ci = codeindex_open(dir, &opts);
@@ -5012,14 +5012,303 @@ static void test_codeindex_paths(void) {
     char *dp_re = codeindex_deps(ci, "src/a/main.ts", "deps");
     CHECK(dp_re && strstr(dp_re, "-> src/b/util.ts"));
     free(dp_re);
-    /* Write fake v5 header to cache path and confirm clean rebuild */
-    unsigned char old_hdr[12] = { 'C', 'N', 'I', 'X', 5, 0, 0, 0, 0, 0, 0, 0 };
+    /* Write fake v6 header to cache path and confirm clean rebuild */
+    unsigned char old_hdr[12] = { 'C', 'N', 'I', 'X', 6, 0, 0, 0, 0, 0, 0, 0 };
     CHECK(write_whole_file(st.cache_path, (const char *)old_hdr, sizeof old_hdr) == 0);
     codeindex_free(ci);
     ci = codeindex_open(dir, &opts);
     CHECK(ci != NULL);
     ci_stats st2; codeindex_stats(ci, &st2);
     CHECK(st2.files >= 38 && st2.symbols >= 40);
+
+    codeindex_free(ci);
+    codeindex_clear_cache(dir, cdir);
+    char cmd[600]; snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
+    CHECK(system(cmd) == 0);
+}
+
+static void test_codeindex_iso_fixes(void) {
+    char tpl[] = "/tmp/ciiso_XXXXXX";
+    char *dir = mkdtemp(tpl);
+    CHECK(dir != NULL);
+    if (!dir) return;
+    char cdir[512], p[768], sub[512];
+    snprintf(cdir, sizeof cdir, "%s/.cache", dir);
+    mkdir_p(cdir);
+    const char *dirs[] = { "src/app", "src/pkg", "bridge", "cpp", "kt" };
+    for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) {
+        snprintf(sub, sizeof sub, "%s/%s", dir, dirs[i]);
+        mkdir_p(sub);
+    }
+
+    /* 1. scan_md(): closed heading spans must never be overwritten by later headings */
+    const char *md =
+        "# Top\n"         /* L1 */
+        "intro\n"         /* L2 */
+        "## First\n"      /* L3 */
+        "body 1\n"        /* L4 */
+        "### Sub\n"       /* L5 */
+        "sub body\n"      /* L6 */
+        "## Second\n"     /* L7 */
+        "body 2\n"        /* L8 */
+        "# End\n"         /* L9 */
+        "bye\n";          /* L10 */
+    snprintf(p, sizeof p, "%s/README.md", dir);
+    CHECK(write_whole_file(p, md, strlen(md)) == 0);
+
+    /* 2. Java text block before enum/method (with unbalanced braces and escaped quotes) */
+    const char *j_pairings =
+        "package com.example.pkg;\n"
+        "public class Pairings {\n"
+        "    static final String LUA = \"\"\"\n"
+        "        function broken() {\n"
+        "            if true then return \"\\\"\\\"\\\" { { {\"\n"
+        "        class FakeClass {}\n"
+        "        enum FakeEnum { X }\n"
+        "        \"\"\";\n"
+        "    public enum Status {\n"
+        "        PENDING,\n"
+        "        PAIRED\n"
+        "    }\n"
+        "    public String afterBlock() { return LUA; }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/pkg/Pairings.java", dir);
+    CHECK(write_whole_file(p, j_pairings, strlen(j_pairings)) == 0);
+
+    /* 3. Cross-module stdlib method names in src/app/ vs calls in bridge/ */
+    const char *j_ua =
+        "package com.example.app;\n"
+        "public class UserAdminService {\n"
+        "    public String strip(String s) { return s.trim(); }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/app/UserAdminService.java", dir);
+    CHECK(write_whole_file(p, j_ua, strlen(j_ua)) == 0);
+
+    const char *j_logo =
+        "package com.example.app;\n"
+        "public class LogoImages {\n"
+        "    public boolean startsWith(String prefix) { return false; }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/app/LogoImages.java", dir);
+    CHECK(write_whole_file(p, j_logo, strlen(j_logo)) == 0);
+
+    const char *j_chunks =
+        "package com.example.app;\n"
+        "public class Chunks {\n"
+        "    public int length() { return 0; }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/app/Chunks.java", dir);
+    CHECK(write_whole_file(p, j_chunks, strlen(j_chunks)) == 0);
+
+    const char *j_bridge =
+        "package com.example.bridge;\n"
+        "public class BridgeClient {\n"
+        "    public void run(String s, Object obj) {\n"
+        "        obj.strip();\n"
+        "        s.startsWith(\"/\");\n"
+        "        s.length();\n"
+        "        startsWith();\n"
+        "    }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/bridge/BridgeClient.java", dir);
+    CHECK(write_whole_file(p, j_bridge, strlen(j_bridge)) == 0);
+
+    /* 4. Same-package deps/rdeps + field/ctor/record/method-param type tracking */
+    const char *j_client =
+        "package com.example.pkg;\n"
+        "public class ClientApi {\n"
+        "    public void createUser(String u) {}\n"
+        "    public void send(String m) {}\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/pkg/ClientApi.java", dir);
+    CHECK(write_whole_file(p, j_client, strlen(j_client)) == 0);
+
+    const char *j_ctrl =
+        "package com.example.pkg;\n"
+        "public class Controller {\n"
+        "    private final ClientApi api;\n"
+        "    public Controller(ClientApi api) { this.api = api; }\n"
+        "    public Pairings.Status invite(String name) {\n"
+        "        api.createUser(name);\n"
+        "        return Pairings.Status.PENDING;\n"
+        "    }\n"
+        "    public void list(ClientApi customApi) {\n"
+        "        customApi.send(\"list\");\n"
+        "    }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/pkg/Controller.java", dir);
+    CHECK(write_whole_file(p, j_ctrl, strlen(j_ctrl)) == 0);
+
+    const char *j_rec =
+        "package com.example.pkg;\n"
+        "public record PairRecord(ClientApi client, String label) {\n"
+        "    public void notifyAllPeers() {\n"
+        "        client.send(label);\n"
+        "        label.strip();\n"
+        "    }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/pkg/PairRecord.java", dir);
+    CHECK(write_whole_file(p, j_rec, strlen(j_rec)) == 0);
+
+    const char *j_unref =
+        "package com.example.pkg;\n"
+        "public class SiblingUnref {\n"
+        "    public void close() {}\n"
+        "    public void onlyInSibling() {}\n"
+        "    public void idle() {}\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/pkg/SiblingUnref.java", dir);
+    CHECK(write_whole_file(p, j_unref, strlen(j_unref)) == 0);
+
+    /* Unqualified close() in Controller must NOT link to SiblingUnref.close() */
+    const char *j_enum_field =
+        "package com.example.pkg;\n"
+        "public class Order {\n"
+        "    enum State { NEW, PAID; public int code() { return 1; } }\n"
+        "    private State state;\n"
+        "    public void close() {}\n"
+        "    public void pay() { state.code(); close(); onlyInSibling(); }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/pkg/Order.java", dir);
+    CHECK(write_whole_file(p, j_enum_field, strlen(j_enum_field)) == 0);
+
+    /* Cross-file C++ method call must still resolve via non-Java Priority 4 */
+    const char *cpp_hdr =
+        "struct Worker {\n"
+        "    void execute();\n"
+        "};\n";
+    snprintf(p, sizeof p, "%s/cpp/worker.h", dir);
+    CHECK(write_whole_file(p, cpp_hdr, strlen(cpp_hdr)) == 0);
+    const char *cpp_impl =
+        "#include \"worker.h\"\n"
+        "void Worker::execute() {}\n";
+    snprintf(p, sizeof p, "%s/cpp/worker.cpp", dir);
+    CHECK(write_whole_file(p, cpp_impl, strlen(cpp_impl)) == 0);
+    const char *cpp_main =
+        "#include \"worker.h\"\n"
+        "void run_worker(Worker *w) { w->execute(); }\n";
+    snprintf(p, sizeof p, "%s/cpp/main.cpp", dir);
+    CHECK(write_whole_file(p, cpp_main, strlen(cpp_main)) == 0);
+
+    /* Java inherited-method calls across same-package files (unqualified & super.) */
+    const char *j_base =
+        "package com.example.pkg;\n"
+        "public class BaseService {\n"
+        "    protected void baseHelper() {}\n"
+        "    protected void superHelper() {}\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/pkg/BaseService.java", dir);
+    CHECK(write_whole_file(p, j_base, strlen(j_base)) == 0);
+    const char *j_child =
+        "package com.example.pkg;\n"
+        "public class ChildService extends BaseService {\n"
+        "    public void runChild() { baseHelper(); super.superHelper(); }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/pkg/ChildService.java", dir);
+    CHECK(write_whole_file(p, j_child, strlen(j_child)) == 0);
+
+    /* Kotlin cross-file method call via variable must NOT be blocked by .java-only gates */
+    const char *kt_repo =
+        "package com.example.kt\n"
+        "class ItemRepo {\n"
+        "    fun persistItem() {}\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/kt/ItemRepo.kt", dir);
+    CHECK(write_whole_file(p, kt_repo, strlen(kt_repo)) == 0);
+    const char *kt_svc =
+        "package com.example.kt\n"
+        "class ItemService(private val repo: ItemRepo) {\n"
+        "    fun save() { repo.persistItem() }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/kt/ItemService.kt", dir);
+    CHECK(write_whole_file(p, kt_svc, strlen(kt_svc)) == 0);
+
+    ci_options opts = { .cache_dir = cdir };
+    codeindex *ci = codeindex_open(dir, &opts);
+    CHECK(ci != NULL);
+
+    /* Check 1: Markdown heading line spans (match span and heading text on the same line) */
+    char *md_o = codeindex_outline(ci, "README.md", 100);
+    CHECK(md_o && strstr(md_o, "L1    -8     # Top") &&
+          strstr(md_o, "L3    -6     ## First") &&
+          strstr(md_o, "L5    -6     ### Sub") &&
+          strstr(md_o, "L7    -8     ## Second") &&
+          strstr(md_o, "L9    -10    # End"));
+    free(md_o);
+
+    /* Check 2: Java text block does not corrupt following enum or method */
+    char *po = codeindex_outline(ci, "src/pkg/Pairings.java", 100);
+    CHECK(po && strstr(po, "Status") && strstr(po, "afterBlock") &&
+          !strstr(po, "FakeClass") && !strstr(po, "FakeEnum"));
+    free(po);
+
+    /* Check 3: No cross-module stdlib false call edges */
+    char *s_strip = codeindex_symbol(ci, "UserAdminService.strip", NULL, false, true);
+    char *s_sw = codeindex_symbol(ci, "LogoImages.startsWith", NULL, false, true);
+    char *s_len = codeindex_symbol(ci, "Chunks.length", NULL, false, true);
+    CHECK(s_strip && !strstr(s_strip, "BridgeClient") && !strstr(s_strip, "PairRecord"));
+    CHECK(s_sw && !strstr(s_sw, "BridgeClient"));
+    CHECK(s_len && !strstr(s_len, "BridgeClient"));
+    free(s_strip); free(s_sw); free(s_len);
+
+    /* Check 4a: Same-package deps/rdeps include referenced siblings, exclude unreferenced sibling */
+    char *dp_ctrl = codeindex_deps(ci, "src/pkg/Controller.java", "deps");
+    CHECK(dp_ctrl && strstr(dp_ctrl, "src/pkg/ClientApi.java") &&
+          strstr(dp_ctrl, "src/pkg/Pairings.java") &&
+          !strstr(dp_ctrl, "src/pkg/SiblingUnref.java"));
+    free(dp_ctrl);
+    char *rdp_api = codeindex_deps(ci, "src/pkg/ClientApi.java", "rdeps");
+    CHECK(rdp_api && strstr(rdp_api, "src/pkg/Controller.java") && strstr(rdp_api, "src/pkg/PairRecord.java"));
+    free(rdp_api);
+
+    /* Check 4b: Field/method-param/record-component type tracking powers trace() */
+    char *tr1 = codeindex_trace(ci, "Controller.invite", "ClientApi.createUser", 4, 20, false);
+    CHECK(tr1 && strstr(tr1, "Found 1 path(s)") && strstr(tr1, "Controller.invite") && strstr(tr1, "ClientApi.createUser"));
+    free(tr1);
+    char *tr2 = codeindex_trace(ci, "Controller.list", "ClientApi.send", 4, 20, false);
+    CHECK(tr2 && strstr(tr2, "Found 1 path(s)") && strstr(tr2, "Controller.list") && strstr(tr2, "ClientApi.send"));
+    free(tr2);
+    char *tr3 = codeindex_trace(ci, "PairRecord.notifyAllPeers", "ClientApi.send", 4, 20, false);
+    CHECK(tr3 && strstr(tr3, "Found 1 path(s)") && strstr(tr3, "PairRecord.notifyAllPeers") && strstr(tr3, "ClientApi.send"));
+    free(tr3);
+
+    /* Check 5: Enum followed by field does not break collect_java_type_bindings or Order ownership */
+    char *oo = codeindex_outline(ci, "src/pkg/Order.java", 100);
+    CHECK(oo && strstr(oo, "Order.public void pay()") && strstr(oo, "Order.public void close()") &&
+          !strstr(oo, "State.public void pay()"));
+    free(oo);
+    char *tr_st = codeindex_trace(ci, "Order.pay", "State.code", 4, 20, false);
+    CHECK(tr_st && strstr(tr_st, "Found 1 path(s)") && strstr(tr_st, "State.code"));
+    free(tr_st);
+    char *dp_ord = codeindex_deps(ci, "src/pkg/Order.java", "deps");
+    CHECK(dp_ord && !strstr(dp_ord, "SiblingUnref.java"));
+    free(dp_ord);
+
+    /* Check 6: Unqualified close() / onlyInSibling() in Order do NOT attach to SiblingUnref */
+    char *sc = codeindex_symbol(ci, "SiblingUnref.close", NULL, false, true);
+    char *so = codeindex_symbol(ci, "SiblingUnref.onlyInSibling", NULL, false, true);
+    CHECK(sc && !strstr(sc, "Order.pay"));
+    CHECK(so && !strstr(so, "Order.pay"));
+    free(sc); free(so);
+
+    /* Check 7: Non-Java cross-file method call (C++ Worker::execute) still resolves */
+    char *tr_cpp = codeindex_trace(ci, "run_worker", "Worker.execute", 4, 20, false);
+    CHECK(tr_cpp && strstr(tr_cpp, "Found 1 path(s)") && strstr(tr_cpp, "Worker.execute"));
+    free(tr_cpp);
+
+    /* Check 8: Java inherited methods (unqualified & super.) across same-package files */
+    char *tr_inh1 = codeindex_trace(ci, "ChildService.runChild", "BaseService.baseHelper", 4, 20, false);
+    char *tr_inh2 = codeindex_trace(ci, "ChildService.runChild", "BaseService.superHelper", 4, 20, false);
+    char *dp_ch = codeindex_deps(ci, "src/pkg/ChildService.java", "deps");
+    CHECK(tr_inh1 && strstr(tr_inh1, "Found 1 path(s)") && strstr(tr_inh1, "BaseService.baseHelper"));
+    CHECK(tr_inh2 && strstr(tr_inh2, "Found 1 path(s)") && strstr(tr_inh2, "BaseService.superHelper"));
+    CHECK(dp_ch && strstr(dp_ch, "src/pkg/BaseService.java"));
+    free(tr_inh1); free(tr_inh2); free(dp_ch);
+
+    /* Check 9: Kotlin cross-file method call via variable still resolves */
+    char *tr_kt = codeindex_trace(ci, "ItemService.save", "ItemRepo.persistItem", 4, 20, false);
+    CHECK(tr_kt && strstr(tr_kt, "Found 1 path(s)") && strstr(tr_kt, "ItemRepo.persistItem"));
+    free(tr_kt);
 
     codeindex_free(ci);
     codeindex_clear_cache(dir, cdir);
@@ -5888,7 +6177,7 @@ int main(void) {
         { "text_tool_calls", test_text_tool_calls }, { "tools", test_tools }, { "write preview", test_write_preview }, { "fold head", test_fold_head }, { "scrollback spill", test_sb_spill }, { "modes", test_modes },
         { "close button", test_close_x }, { "queue", test_queue }, { "skills", test_skills }, { "files", test_files }, { "http", test_http },
         { "web", test_web }, { "model_info", test_model_info }, { "transcript", test_transcript },
-        { "config merge", test_config_merge }, { "effort", test_effort }, { "suggest", test_suggest }, { "advisor", test_advisor }, { "provider", test_provider }, { "cc stream", test_cc_stream }, { "hosts", test_hosts }, { "base64", test_base64 }, { "gzip round trip", test_gzip_round_trip }, { "gzip verdicts", test_gzip_judge }, { "gzip setting", test_gzip_setting }, { "service tier", test_service_tier }, { "orchestrate", test_orchestrate }, { "workflow", test_workflow }, { "goal", test_goal }, { "agent log", test_agent_log }, { "strip", test_strip }, { "paste", test_paste }, { "paste more", test_paste_more }, { "wellformed", test_wellformed }, { "copy key", test_copy_key }, { "notcurses pure", test_nc_pure }, { "ui security", test_ui_security_fixes }, { "word wrap", test_wrap }, { "menu rows", test_menu_rows }, { "themes", test_theme }, { "title", test_title }, { "worktree", test_worktree }, { "repo index", test_repo_index }, { "codeindex lib", test_codeindex_lib }, { "codeindex paths", test_codeindex_paths }, { "phase a tools", test_phase_a_tools }, { "tools hardening", test_tools_hardening }, { "net util fixes", test_net_util_fixes }, { "core fixes", test_core_fixes },
+        { "config merge", test_config_merge }, { "effort", test_effort }, { "suggest", test_suggest }, { "advisor", test_advisor }, { "provider", test_provider }, { "cc stream", test_cc_stream }, { "hosts", test_hosts }, { "base64", test_base64 }, { "gzip round trip", test_gzip_round_trip }, { "gzip verdicts", test_gzip_judge }, { "gzip setting", test_gzip_setting }, { "service tier", test_service_tier }, { "orchestrate", test_orchestrate }, { "workflow", test_workflow }, { "goal", test_goal }, { "agent log", test_agent_log }, { "strip", test_strip }, { "paste", test_paste }, { "paste more", test_paste_more }, { "wellformed", test_wellformed }, { "copy key", test_copy_key }, { "notcurses pure", test_nc_pure }, { "ui security", test_ui_security_fixes }, { "word wrap", test_wrap }, { "menu rows", test_menu_rows }, { "themes", test_theme }, { "title", test_title }, { "worktree", test_worktree }, { "repo index", test_repo_index }, { "codeindex lib", test_codeindex_lib }, { "codeindex paths", test_codeindex_paths }, { "codeindex iso fixes", test_codeindex_iso_fixes }, { "phase a tools", test_phase_a_tools }, { "tools hardening", test_tools_hardening }, { "net util fixes", test_net_util_fixes }, { "core fixes", test_core_fixes },
     };
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
         int before = g_fail;
