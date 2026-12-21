@@ -170,8 +170,8 @@ static const struct { const char *after, *opts; } SLASH_ARGS[] = {
     { "/tools", "on:the model may call tools|off:chat only" },
     { "/web", "on:the model may search and read the web|off:no web access|engine:the search engine: a URL with %s for the query, or default" },
     { "/web engine", "default:back to the built-in engine" },
-    { "/index", "status:show indexed files, symbols, edges and cache size|rebuild:force a full re-index and refresh the repo map|on:enable code_outline, code_search and code_symbol|off:disable repository indexing|map:toggle the compact repo map in the system prompt|embed:set an embedding model for hybrid BM25 + vector search (or off)|clear:remove the persisted index cache for this project" },
-    { "/index map", "on:include the session-stable repo map in the system prompt (default)|off:omit the repo map from the system prompt (tools still work)" },
+    { "/index", "status:show indexed files, symbols, edges and cache size|rebuild:force a full re-index|on:enable smart read_file (>800L outlines) and symbol-annotated grep|off:disable smart read_file outlines and grep annotations|map:retained config flag (no repo map is injected)|embed:set an embedding model for hybrid BM25 + vector search (or off)|clear:remove the persisted index cache for this project" },
+    { "/index map", "on:retained config flag (no repo map is injected)|off:retained config flag (no repo map is injected)" },
     { "/index embed", "off:disable dense vector embeddings (keep offline BM25)" },
     { "/memory", "on:keep the project memory up to date|off:stop updating it|update:run the pending update now|clear:remove the memory file|every:update every N requests|idle:update after N seconds idle at the prompt" },
     { "/suggest", "on:propose the next message after each reply|off:no proposed message at the prompt" },
@@ -179,8 +179,8 @@ static const struct { const char *after, *opts; } SLASH_ARGS[] = {
     { "/hooks", "add:a hook line: pre|post TOOL COMMAND, start|stop COMMAND|remove:remove hook N|clear:remove them all" },
     { "/agents", "reload:read the agent files again" },
     { "/workflow", "new:write a starter .agents/workflow.md" },
-    { "/config", "bash:show or hide the model's bash commands and their output|read:show or hide the results of read_file|grep:show or hide the results of grep|list:show or hide the results of list_dir|index:show or hide the results of code_outline, code_search and code_symbol|fetch:show or hide the results of web_fetch|search:show or hide the results of web_search|edit:show or hide the diff of edit_file|write:show or hide the preview of write_file" },
-    { "/config index", "show:print what code_outline/code_search/code_symbol returned (the default)|hide:keep the call line, drop the result (an error still shows)" },
+    { "/config", "bash:show or hide the model's bash commands and their output|read:show or hide the results of read_file|grep:show or hide the results of grep|list:show or hide the results of list_dir|index:show or hide legacy code_* index tool output|fetch:show or hide the results of web_fetch|search:show or hide the results of web_search|edit:show or hide the diff of edit_file|write:show or hide the preview of write_file" },
+    { "/config index", "show:print legacy code_* tool results (the default)|hide:keep the call line, drop the result (an error still shows)" },
     { "/config bash", "show:print the commands as now (the default)|hide:print no bash command and no output (a denial or error still shows)" },
     { "/config read", "show:print what read_file returned (the default)|hide:keep the call line, drop the result (an error still shows)" },
     { "/config grep", "show:print what grep found (the default)|hide:keep the call line, drop the result (an error still shows)" },
@@ -311,7 +311,10 @@ static int elide_tool_results(cJSON *msgs, int upto, int *first) {
         if (first && *first < 0) *first = i;
         n++; saved += len - keep;
     }
-    if (n) printf(C_GRAY "⋯ elided %d old tool result%s (~%zu KB) to save context" C_RESET "\n", n, n == 1 ? "" : "s", saved / 1024);
+    if (n) {
+        if (msgs == g_messages) tools_read_cache_clear();
+        printf(C_GRAY "⋯ elided %d old tool result%s (~%zu KB) to save context" C_RESET "\n", n, n == 1 ? "" : "s", saved / 1024);
+    }
     return n;
 }
 
@@ -770,6 +773,11 @@ static void load_repo_index(bool reopen, bool force, bool ensure) {
         repo_index_refresh(g_repo_index, force);
     }
     tools_index_set(g_repo_index);
+}
+
+static repo_index *main_index_ensure(void) {
+    if (!g_repo_index) load_repo_index(false, false, true);
+    return g_repo_index;
 }
 
 static bool parallel_runs_here(void);
@@ -1451,6 +1459,7 @@ static cJSON *tool_result_build(const char *name, const char *id, const char *re
     size_t len = strlen(res);
     size_t cap = g_cfg.num_ctx > 0 ? (size_t)(g_cfg.num_ctx * (TOOL_RESULT_PCT / 100.0) * g_bytes_per_token) : 0;
     if (!cap || len <= cap) { cJSON_AddStringToObject(tm, "content", res); return tm; }
+    if (name && !strcmp(name, "read_file")) tools_read_cache_drop_last();
     size_t head = utf8_cut(res, len, cap * 2 / 3), tail = cap - head;            /* UTF-8 boundaries */
     const char *t = res + len - tail;
     while (tail && ((unsigned char)*t & 0xC0) == 0x80) { t++; tail--; }
@@ -2188,7 +2197,9 @@ static void subagent_calls(subagent_rec *rec, cJSON *msgs, cJSON *calls, cJSON *
         else if (copy && !tools_enter_copy(copy->root, g_cwd, copy->top, copy->dir, copy->who, quiet)) { sb_puts(&o, "error: the sub-agent's copy of the project cannot be entered; report what you have"); ts = TOOL_ERROR; }
         else {
             if (copy) { g_copy_cur = copy; tools_copy_wrote = copy_wrote; }
+            bool prev_rf = tools_read_cache_enable(false);
             ts = tools_execute(name, args, &o);
+            tools_read_cache_enable(prev_rf);
             if (copy) { tools_leave(); g_copy_cur = NULL; tools_copy_wrote = NULL; }
         }   /* one call at a time in the copy: the strip, the bar and the session see the real directory between them */
         (void)ts;
@@ -3819,7 +3830,7 @@ static void cmd_help(void) {
            "  /mode [name]          permission mode: manual · accept-edits · plan · auto (or press shift+tab to cycle)\n"
            "  /permissions [...]    list the project's saved \"always allow\" rules (kept in the config directory, not in the project); add/remove/clear\n"
            "  /web [on|off|engine URL]  let the model look documentation up with web_search/web_fetch (on by default); set the search engine\n"
-           "  /index [status|rebuild|on|off|map on|off|embed MODEL|off|clear]  semantic repository index (code_outline, code_search, code_symbol, frozen repo map)\n"
+           "  /index [status|rebuild|on|off|map on|off|embed MODEL|off|clear]  smart read_file (>800L outlines), symbol-annotated grep, and repository index\n"
            "  /yolo [on|off]        shortcut for /mode auto / /mode manual (dangerous!)\n"
            "  /tools on|off         enable/disable tool calling\n"
            "  /max_iters [N]        tool rounds before the loop guard asks the model to review its progress and carry on (default 100; it stops a request only after three such questions); takes effect at once, even mid-turn\n"
@@ -4562,7 +4573,7 @@ static void cmd_index(const char *arg) {
     if (!arg || !*arg || !strcmp(arg, "status")) {
         if (!g_cfg.index) { printf("index: off" C_DIM " — /index on to enable smart read_file outlines and symbol-annotated grep" C_RESET "\n"); return; }
         if (!g_repo_index) {
-            printf(C_BOLD "index" C_RESET "  on · smart read_file (>250L outlines) + symbol-annotated grep (on-demand, 0 ms startup)\n");
+            printf(C_BOLD "index" C_RESET "  on · smart read_file (>800L outlines) + symbol-annotated grep (on-demand, 0 ms startup)\n");
             printf(C_DIM "  /index rebuild | on | off | clear" C_RESET "\n");
             return;
         }
@@ -5517,7 +5528,7 @@ static void usage(void) {
            "  -r, --resume [ID]    resume a session: by ID, or pick one from a menu\n"
            "      --no-memory      don't update " MEMORY_PATH " after requests\n"
            "      --no-web         don't offer web_search/web_fetch (the model cannot look documentation up)\n"
-           "      --no-index       disable semantic repository indexing (code_outline, code_search, code_symbol, repo map)\n"
+           "      --no-index       disable smart read_file (>800L outlines), symbol-annotated grep, and repository indexing\n"
            "      --embed MODEL    embedding model for hybrid vector + BM25 search (e.g. nomic-embed-text, openai:text-embedding-3-small; off = none)\n"
            "      --think          think on every model call (default: only the first call of a request); --no-think to disable; --show-thinking to display\n"
            "      --effort LEVEL   how hard the model thinks, one of the levels it has (see /effort): off, on, low, medium, high, …; default = the model's own\n"
@@ -5679,6 +5690,7 @@ int main(int argc, char **argv) {
     if (!bench_runs) { mcp_init(); mcp_load(); mcp_add_tools(g_tools); }   /* the servers' tools, before the first request */
     tools_subagent = run_subagent;
     tools_advisor = run_advisor;
+    tools_index_ensure = main_index_ensure;
     term_run_while_busy = run_slash_while_busy;
     load_project_instructions();
     if (!bench_runs) {

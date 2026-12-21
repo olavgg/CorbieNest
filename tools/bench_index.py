@@ -681,7 +681,7 @@ _CITE_EXTS = (
 )
 _RE_PATH_LINE = re.compile(
     rf"(?<![A-Za-z0-9_.-])(?P<path>/?(?:[A-Za-z0-9_.-]+/)*(?:[A-Za-z0-9_.-]+\.(?:{_CITE_EXTS})|Makefile|GNUmakefile|CMakeLists\.txt|Dockerfile|meson\.build))"
-    rf"(?:(?::|#)[Ll]?(?P<line>\d+)(?:-\s*[Ll]?(?P<end>\d+))?|\s+\(?(?:lines?|L)\s*(?P<line2>\d+)(?:[-–]\s*[Ll]?\d+)?\)?)"
+    rf"(?:(?::|#)[Ll]?(?P<line>\d+)(?:-\s*[Ll]?(?P<end>\d+))?|\s+\(?(?:lines?|L)\s*(?P<line2>\d+)(?:[-–]\s*[Ll]?(?P<end2>\d+))?\)?)"
 )
 _RE_FILE_MENTION = re.compile(
     rf"(?<![A-Za-z0-9_.-])(?P<path>/?(?:[A-Za-z0-9_.-]+/)+(?:[A-Za-z0-9_.-]+\.(?:{_CITE_EXTS})|Makefile|CMakeLists\.txt|meson\.build))"
@@ -798,6 +798,8 @@ def verify_citations(ridx, answer_text):
         for m in _RE_PATH_LINE.finditer(clean_line):
             raw_p = m.group("path")
             ln = int(m.group("line") or m.group("line2"))
+            end_s = m.group("end") or m.group("end2")
+            end_ln = max(ln, int(end_s)) if end_s else ln
             key = (raw_p, ln)
             if key in seen_cites:
                 continue
@@ -821,7 +823,7 @@ def verify_citations(ridx, answer_text):
             ]
             if nearby_syms:
                 lo = max(0, ln - 16)
-                hi = min(len(lines), ln + 15)
+                hi = min(len(lines), min(end_ln, ln + 200) + 15)
                 window = "\n".join(lines[lo:hi])
                 if not any(sym in window for sym in nearby_syms):
                     bad.append(f"{rel}:{ln} (symbol mismatch near line)")

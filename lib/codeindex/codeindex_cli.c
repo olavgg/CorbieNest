@@ -2,7 +2,7 @@
  *
  * Exposes CorbieNest's pure-C11 semantic repository index to any coding agent
  * (Claude Code, Antigravity, pi, Cursor, Codex, shell scripts) over either:
- *   - Direct CLI:  codeindex map | outline | search | symbol | stats | refresh | clear-cache
+ *   - Direct CLI:  codeindex map | outline | search | symbol | deps | trace | impact | stats | refresh | clear-cache
  *   - MCP stdio:   codeindex mcp [--root DIR] [--cache-dir DIR]
  *
  * Copyright 2026 The Corbie Nest authors, Olav Gjerde.
@@ -38,9 +38,14 @@ static void usage(FILE *f) {
         "Commands:\n"
         "  map [SUBPATH] [--budget N]                           Centrality-ranked compact repo map (default budget 2000)\n"
         "  outline [PATH[,PATH2...]] [--max-lines N]            File outline or directory map (comma-separated, up to 6; default 120)\n"
-        "  search QUERY [--kind K] [--path P] [--limit N]       Ranked structural + BM25 search (auto-inlines <=8L bodies)\n"
+        "  search QUERY [--kind K] [--path P] [--limit N]       Ranked structural + BM25 search (auto-inlines <=16L bodies)\n"
         "  symbol NAME[,NAME2...] [--file F] [--no-body] [--no-refs] [--call-context N]\n"
         "                                                       Batch-inspect up to 10 symbols (bodies + call-site lines/snippets + callees)\n"
+        "  deps PATH [--dir deps|rdeps|both]                    Resolved file-level imports and reverse dependents\n"
+        "  trace FROM [TO] [--max-depth N] [--max-nodes N] [--include-tests]\n"
+        "                                                       Call path / BFS call tree over callees\n"
+        "  impact NAME [--max-depth N] [--max-nodes N] [--include-tests]\n"
+        "                                                       Transitive caller blast radius, affected files and tests\n"
         "  stats                                                Print index statistics and cache path\n"
         "  refresh [--force]                                    Refresh index cache on disk\n"
         "  embed-sync                                           Compute and cache embeddings for --embed MODEL\n"
@@ -273,6 +278,35 @@ static cJSON *mcp_tools_list(void) {
     mcp_prop(p, "root", "string", "Optional workspace root directory.");
     cJSON_AddItemToArray(arr, mcp_tool_def("code_symbol",
         "Inspect one or more symbols (comma-separated, up to 10) in one call: returns exact line-numbered source bodies (14 KB batch cap), exact call-site lines (plus optional call_context snippets), and callees.",
+        p, (const char *[]){"name", NULL}));
+
+    p = cJSON_CreateObject();
+    mcp_prop(p, "path", "string", "Relative file path in the repository.");
+    mcp_prop(p, "dir", "string", "Direction: \"deps\" (imports), \"rdeps\" (dependents), or \"both\" (default).");
+    mcp_prop(p, "root", "string", "Optional workspace root directory.");
+    cJSON_AddItemToArray(arr, mcp_tool_def("code_deps",
+        "Show resolved file-level dependencies (imports) and/or reverse dependents for a file.",
+        p, (const char *[]){"path", NULL}));
+
+    p = cJSON_CreateObject();
+    mcp_prop(p, "from", "string", "Starting symbol name (supports Parent.name / Parent::name).");
+    mcp_prop(p, "to", "string", "Optional target symbol name; when set, finds shortest call path(s) from -> to.");
+    mcp_prop(p, "max_depth", "integer", "Maximum hop depth (default 5, max 10).");
+    mcp_prop(p, "max_nodes", "integer", "Maximum BFS nodes to explore (default 60, max 200).");
+    mcp_prop(p, "include_tests", "boolean", "Include test files in traversal (default false).");
+    mcp_prop(p, "root", "string", "Optional workspace root directory.");
+    cJSON_AddItemToArray(arr, mcp_tool_def("code_trace",
+        "Trace multi-hop call paths from a symbol (or shortest path(s) from -> to) over resolved callees.",
+        p, (const char *[]){"from", NULL}));
+
+    p = cJSON_CreateObject();
+    mcp_prop(p, "name", "string", "Symbol name to analyze (supports Parent.name / Parent::name).");
+    mcp_prop(p, "max_depth", "integer", "Maximum hop depth (default 4, max 10).");
+    mcp_prop(p, "max_nodes", "integer", "Maximum BFS nodes to explore (default 60, max 200).");
+    mcp_prop(p, "include_tests", "boolean", "Include test callers in blast radius (default false).");
+    mcp_prop(p, "root", "string", "Optional workspace root directory.");
+    cJSON_AddItemToArray(arr, mcp_tool_def("code_impact",
+        "Compute transitive caller blast radius, subtype/trait implementors, affected files (rdeps), and affected tests for a symbol.",
         p, (const char *[]){"name", NULL}));
 
     return arr;
@@ -534,6 +568,22 @@ static int run_mcp(const char *root, const char *cache_dir, const char *embed_mo
                 else text = codeindex_symbol_ex(idx, nm, jstr(args, "file", NULL),
                                                 jbool(args, "include_body", true), jbool(args, "include_refs", true),
                                                 jint(args, "call_context", 0));
+            } else if (!strcmp(tname, "code_deps")) {
+                const char *path = jstr(args, "path", NULL);
+                if (!path || !*path) { text = strdup("error: missing 'path'"); is_err = true; }
+                else text = codeindex_deps(idx, path, jstr(args, "dir", "both"));
+            } else if (!strcmp(tname, "code_trace")) {
+                const char *from = jstr(args, "from", NULL);
+                if (!from || !*from) { text = strdup("error: missing 'from'"); is_err = true; }
+                else text = codeindex_trace(idx, from, jstr(args, "to", NULL),
+                                            jint(args, "max_depth", 5), jint(args, "max_nodes", 60),
+                                            jbool(args, "include_tests", false));
+            } else if (!strcmp(tname, "code_impact")) {
+                const char *nm = jstr(args, "name", NULL);
+                if (!nm || !*nm) { text = strdup("error: missing 'name'"); is_err = true; }
+                else text = codeindex_impact(idx, nm,
+                                             jint(args, "max_depth", 4), jint(args, "max_nodes", 60),
+                                             jbool(args, "include_tests", false));
             } else {
                 char msg[160];
                 snprintf(msg, sizeof msg, "Unknown tool: %s", tname);
@@ -669,6 +719,51 @@ int main(int argc, char **argv) {
         if (rc == 0) {
             char *s = codeindex_symbol_ex(idx, name, file, body, refs, call_ctx);
             if (s) { fputs(s, stdout); if (*s && s[strlen(s) - 1] != '\n') fputc('\n', stdout); free(s); }
+        }
+    } else if (!strcmp(cmd, "deps")) {
+        const char *path = NULL, *dir = "both";
+        while (i < argc) {
+            if (!strcmp(argv[i], "--dir") && i + 1 < argc) { dir = argv[++i]; i++; }
+            else if (argv[i][0] != '-' && !path) { path = argv[i++]; }
+            else { fprintf(stderr, "codeindex deps: unknown arg '%s'\n", argv[i]); rc = 2; break; }
+        }
+        if (rc == 0 && !path) { fprintf(stderr, "codeindex deps: missing PATH\n"); rc = 2; }
+        if (rc == 0) {
+            char *s = codeindex_deps(idx, path, dir);
+            if (s) { fputs(s, stdout); free(s); }
+        }
+    } else if (!strcmp(cmd, "trace")) {
+        const char *from = NULL, *to = NULL;
+        int max_depth = 5, max_nodes = 60;
+        bool include_tests = false;
+        while (i < argc) {
+            if (!strcmp(argv[i], "--max-depth") && i + 1 < argc) { max_depth = atoi(argv[++i]); i++; }
+            else if (!strcmp(argv[i], "--max-nodes") && i + 1 < argc) { max_nodes = atoi(argv[++i]); i++; }
+            else if (!strcmp(argv[i], "--include-tests")) { include_tests = true; i++; }
+            else if (argv[i][0] != '-' && !from) { from = argv[i++]; }
+            else if (argv[i][0] != '-' && !to) { to = argv[i++]; }
+            else { fprintf(stderr, "codeindex trace: unknown arg '%s'\n", argv[i]); rc = 2; break; }
+        }
+        if (rc == 0 && !from) { fprintf(stderr, "codeindex trace: missing FROM\n"); rc = 2; }
+        if (rc == 0) {
+            char *s = codeindex_trace(idx, from, to, max_depth, max_nodes, include_tests);
+            if (s) { fputs(s, stdout); free(s); }
+        }
+    } else if (!strcmp(cmd, "impact")) {
+        const char *name = NULL;
+        int max_depth = 4, max_nodes = 60;
+        bool include_tests = false;
+        while (i < argc) {
+            if (!strcmp(argv[i], "--max-depth") && i + 1 < argc) { max_depth = atoi(argv[++i]); i++; }
+            else if (!strcmp(argv[i], "--max-nodes") && i + 1 < argc) { max_nodes = atoi(argv[++i]); i++; }
+            else if (!strcmp(argv[i], "--include-tests")) { include_tests = true; i++; }
+            else if (argv[i][0] != '-' && !name) { name = argv[i++]; }
+            else { fprintf(stderr, "codeindex impact: unknown arg '%s'\n", argv[i]); rc = 2; break; }
+        }
+        if (rc == 0 && !name) { fprintf(stderr, "codeindex impact: missing NAME\n"); rc = 2; }
+        if (rc == 0) {
+            char *s = codeindex_impact(idx, name, max_depth, max_nodes, include_tests);
+            if (s) { fputs(s, stdout); free(s); }
         }
     } else if (!strcmp(cmd, "stats")) {
         ci_stats st;

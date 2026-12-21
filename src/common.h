@@ -813,6 +813,9 @@ void   tools_todo_render(sbuf *out);   /* the list as text: a header with the co
 tool_status tools_execute(const char *name, cJSON *args, sbuf *out);
 void tools_reset_permissions(void);       /* forget the "always this session" answers */
 void tools_read_cache_clear(void);        /* forget deduplicated read_file entries (e.g. on compaction) */
+void tools_read_cache_evict(const char *path); /* forget deduplicated read_file entries for one path */
+void tools_read_cache_drop_last(void);    /* forget the most recently stored entry (e.g. when its result was trimmed) */
+bool tools_read_cache_enable(bool on);    /* toggle read_file dedup (disabled in sub-agents/workers); returns previous */
 bool tools_exit_asked(void);              /* the model called the exit tool: end the program after this turn */
 void tools_exit_clear(void);
 /* Persistent per-project permission rules (kept in the config directory, one per line:
@@ -1235,6 +1238,7 @@ typedef struct {
 repo_index *repo_index_open(const char *root);
 void        repo_index_free(repo_index *idx);
 int         repo_index_refresh(repo_index *idx, bool force);   /* scans changed/dirty files and saves cache; returns files re-scanned, or -1 on error */
+int         repo_index_refresh_file(repo_index *idx, const char *rel);
 void        repo_index_mark_dirty(repo_index *idx, const char *path);
 void        repo_index_clear_cache(const char *root);
 char       *repo_index_map(repo_index *idx, const char *subpath, size_t byte_budget);   /* ranked compact repo map, malloc'd */
@@ -1242,9 +1246,16 @@ void        repo_index_outline(repo_index *idx, const char *path, int max_lines,
 void        repo_index_search(repo_index *idx, const char *query, const char *kind, const char *path_prefix, int limit, sbuf *out);
 void        repo_index_symbol(repo_index *idx, const char *name, const char *file_hint, bool include_body, bool include_refs, sbuf *out);
 void        repo_index_symbol_ex(repo_index *idx, const char *name, const char *file_hint, bool include_body, bool include_refs, int call_context, sbuf *out);
+void        repo_index_deps(repo_index *idx, const char *path, const char *dir, sbuf *out);
+void        repo_index_trace(repo_index *idx, const char *from, const char *to, int max_depth, int max_nodes, bool include_tests, sbuf *out);
+void        repo_index_impact(repo_index *idx, const char *name, int max_depth, int max_nodes, bool include_tests, sbuf *out);
+void        repo_index_enclosing(repo_index *idx, const char *path, int line, sbuf *out);
+void        repo_index_symbol_at(repo_index *idx, const char *path, int line, sbuf *out);
 void        repo_index_stats(const repo_index *idx, idx_stats *st);
 int         repo_index_embed_sync(repo_index *idx, const char *model, int *embedded_new, int *reused, char *err, size_t err_n);
 void        repo_index_embed_clear(repo_index *idx);   /* drops in-memory vectors */
+typedef repo_index *(*tools_index_ensure_fn)(void);
+extern tools_index_ensure_fn tools_index_ensure;
 void        tools_index_set(repo_index *idx);   /* the live index tools.c queries and marks dirty (NULL = none) */
 
 /* Pure helpers exposed for unit tests (tests/test_unit.c) */
@@ -1252,6 +1263,7 @@ int         idx_tokenize_code(const char *text, size_t len, char **out, int max)
 bool        idx_gitignore_match(const char *rules, const char *rel_path, bool is_dir);
 int         idx_scan_summary(const char *rel_path, const char *src, size_t len, sbuf *out);   /* scans one in-memory buffer and writes "kind:name:parent:start-end\n" lines */
 char       *idx_file_outline(const char *rel_path, const char *src, size_t len, int max_syms, int *sym_count_out);
+char       *idx_read_symbols(const char *rel_path, const char *src, size_t len, const char *symbols_csv, int ctx_lines, size_t max_bytes);
 char       *idx_annotate_grep(const char *grep_out, size_t len, const char *single_file_path, size_t max_bytes);
 int         idx_rrf_merge(const int *bm25_ids, int n_bm25, const int *vec_ids, int n_vec, int k_rrf, int *out_ids, float *out_scores, int max_out);
 

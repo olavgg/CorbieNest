@@ -431,7 +431,11 @@ static void worker_step(orch_run *r, int i) {
         bool entered = w->root && tools_enter(w->root);   /* a /goal candidate's calls run in its copy, and stay in it */
         if (w->root && !entered) sb_puts(&o, "error: the candidate's worktree could not be entered; refusing to run tool in the main working directory");
         else if (!strcmp(name, "task") || !strcmp(name, "advisor")) sb_printf(&o, "error: %s is not available to a worker; do the task with the other tools and report", name);
-        else tools_execute(name, args, &o);
+        else {
+            bool prev_rf = tools_read_cache_enable(false);
+            tools_execute(name, args, &o);
+            tools_read_cache_enable(prev_rf);
+        }
         if (entered) tools_leave();
         cJSON_AddItemToArray(w->msgs, tool_result_message(name, tool_call_id(call), o.data ? o.data : ""));
         sb_free(&o);

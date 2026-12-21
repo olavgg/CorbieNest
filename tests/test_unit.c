@@ -4659,6 +4659,969 @@ static void test_codeindex_lib(void) {
     rmdir(d3);
 }
 
+static void test_codeindex_paths(void) {
+    char tpl[] = "/tmp/cipaths_XXXXXX";
+    char *dir = mkdtemp(tpl);
+    CHECK(dir != NULL);
+    if (!dir) return;
+    char cdir[512], p[768];
+    snprintf(cdir, sizeof cdir, "%s/.cache", dir);
+    mkdir_p(cdir);
+
+    /* Create subdirectories */
+    char sub[512];
+    const char *dirs[] = {
+        "src/a", "src/b", "src/prod", "other/b", "pypkg/sub", "gosrc/pkg/wal", "gosrc/cmd", "rust/sub", "jvm", "tests", "common", "many"
+    };
+    for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) {
+        snprintf(sub, sizeof sub, "%s/%s", dir, dirs[i]);
+        mkdir_p(sub);
+    }
+
+    /* 1. Long function call-graph recall (200+ non-call identifiers before a call near the bottom) */
+    sbuf longc; sb_init(&longc);
+    sb_puts(&longc, "int target_bottom_fn(int x) { return x + 1; }\n");
+    sb_puts(&longc, "int huge_caller_fn(void) {\n    int acc = 0;\n");
+    for (int i = 0; i < 160; i++) sb_printf(&longc, "    int local_var_idx_%d = %d; acc += local_var_idx_%d;\n", i, i, i);
+    sb_puts(&longc, "    acc += target_bottom_fn(acc);\n");
+    sb_puts(&longc, "    acc += target_bottom_fn(acc + 2);\n");
+    sb_puts(&longc, "    return acc;\n}\n");
+    sb_puts(&longc, "int mid_caller(void) { return huge_caller_fn(); }\n");
+    sb_puts(&longc, "int entry_fn(void) { return mid_caller(); }\n");
+    /* Cycle test */
+    sb_puts(&longc, "int cyc_a(int n) { return n > 0 ? cyc_b(n - 1) : 0; }\n");
+    sb_puts(&longc, "int cyc_b(int n) { return cyc_a(n - 1); }\n");
+    /* Non-callable ref test: a variable holding function pointer shouldn't be in callers */
+    sb_puts(&longc, "static int (*fn_holder)(int) = target_bottom_fn;\n");
+    /* Callback ref inside a function: must appear in other refs and impact */
+    sb_puts(&longc, "int invoke_cb(int (*fn)(int)) { return fn(1); }\n");
+    sb_puts(&longc, "int register_cb(void) { return invoke_cb(target_bottom_fn); }\n");
+    snprintf(p, sizeof p, "%s/src/a/flow.c", dir);
+    CHECK(write_whole_file(p, longc.data, longc.len) == 0);
+    sb_free(&longc);
+
+    /* Sibling header + consumer file for C/C++ affected-files test */
+    const char *flow_h = "int target_bottom_fn(int x);\n";
+    snprintf(p, sizeof p, "%s/src/a/flow.h", dir);
+    CHECK(write_whole_file(p, flow_h, strlen(flow_h)) == 0);
+    const char *prod_c = "#include \"../a/flow.h\"\nint use_via_hdr(void) { return 0; }\n";
+    snprintf(p, sizeof p, "%s/src/prod/consumer.c", dir);
+    CHECK(write_whole_file(p, prod_c, strlen(prod_c)) == 0);
+
+    /* Test file calling entry_fn and target_bottom_fn */
+    const char *test_c =
+        "#include \"../src/a/flow.c\"\n"
+        "void test_flow_suite(void) { target_bottom_fn(5); entry_fn(); }\n";
+    snprintf(p, sizeof p, "%s/tests/test_flow.c", dir);
+    CHECK(write_whole_file(p, test_c, strlen(test_c)) == 0);
+
+    /* 2. Relative imports (../b/util vs other/b/util) + comment-stripped JS imports + TS extends/implements */
+    const char *js_base =
+        "export interface Runnable { run(): void; }\n"
+        "export class BaseWorker { start(): void {} }\n"
+        "export function helperUtil(): number { return 42; }\n";
+    snprintf(p, sizeof p, "%s/src/b/util.ts", dir);
+    CHECK(write_whole_file(p, js_base, strlen(js_base)) == 0);
+
+    const char *js_wrong =
+        "export function helperUtil(): number { return -1; }\n";
+    snprintf(p, sizeof p, "%s/other/b/util.ts", dir);
+    CHECK(write_whole_file(p, js_wrong, strlen(js_wrong)) == 0);
+
+    const char *js_main =
+        "// import { fake } from \"../../other/b/util\";\n"
+        "/* from \"../../other/b/util\" */\n"
+        "import { BaseWorker, Runnable, helperUtil } from \"../b/util\";\n"
+        "export class RealWorker extends BaseWorker implements Runnable {\n"
+        "    run(): void { helperUtil(); }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/a/main.ts", dir);
+    CHECK(write_whole_file(p, js_main, strlen(js_main)) == 0);
+
+    /* Pure re-export file (n_uses == 0) must still record deps/rdeps! */
+    const char *js_barrel = "export * from \"./util\";\n";
+    snprintf(p, sizeof p, "%s/src/b/index.ts", dir);
+    CHECK(write_whole_file(p, js_barrel, strlen(js_barrel)) == 0);
+
+    /* 3. Python: from x import a, b + inheritance + relative import */
+    const char *py_base =
+        "class PyBase:\n"
+        "    def run(self):\n"
+        "        return 1\n";
+    snprintf(p, sizeof p, "%s/pypkg/base.py", dir);
+    CHECK(write_whole_file(p, py_base, strlen(py_base)) == 0);
+    const char *py_helper =
+        "def py_calc(x):\n"
+        "    return x * 2\n";
+    snprintf(p, sizeof p, "%s/pypkg/sub/helper.py", dir);
+    CHECK(write_whole_file(p, py_helper, strlen(py_helper)) == 0);
+    const char *py_child =
+        "from ..base import PyBase\n"
+        "from . import helper\n"
+        "class PyChild(PyBase):\n"
+        "    def run(self):\n"
+        "        return helper.py_calc(3)\n";
+    snprintf(p, sizeof p, "%s/pypkg/sub/child.py", dir);
+    CHECK(write_whole_file(p, py_child, strlen(py_child)) == 0);
+
+    /* 4. Go: grouped import ( ... ) + comment-stripped import */
+    const char *go_wal =
+        "package wal\n"
+        "func AppendEntry(x int) int { return x }\n";
+    snprintf(p, sizeof p, "%s/gosrc/pkg/wal/wal.go", dir);
+    CHECK(write_whole_file(p, go_wal, strlen(go_wal)) == 0);
+    const char *go_main =
+        "package main\n"
+        "// import \"github.com/org/repo/other/bad\"\n"
+        "import (\n"
+        "    \"fmt\"\n"
+        "    \"github.com/org/repo/gosrc/pkg/wal\"\n"
+        ")\n"
+        "func main() { fmt.Println(wal.AppendEntry(1)) }\n";
+    snprintf(p, sizeof p, "%s/gosrc/cmd/main.go", dir);
+    CHECK(write_whole_file(p, go_main, strlen(go_main)) == 0);
+
+    /* 5. Rust: impl Trait for Type + qualified Alpha::exec() vs Beta::exec() */
+    const char *rs_src =
+        "trait Greeter { fn greet(&self); }\n"
+        "struct Alpha;\n"
+        "struct Beta;\n"
+        "impl Greeter for Alpha { fn greet(&self) {} }\n"
+        "impl Alpha { fn exec() {} }\n"
+        "impl Beta { fn exec() {} }\n"
+        "fn call_alpha() { Alpha::exec(); }\n";
+    snprintf(p, sizeof p, "%s/rust/lib.rs", dir);
+    CHECK(write_whole_file(p, rs_src, strlen(rs_src)) == 0);
+    const char *rs_top = "pub fn top_fn() {}\n";
+    snprintf(p, sizeof p, "%s/rust/top.rs", dir);
+    CHECK(write_whole_file(p, rs_top, strlen(rs_top)) == 0);
+    const char *rs_wrong_sib = "pub fn sib_fn() {}\n";
+    snprintf(p, sizeof p, "%s/rust/sibling.rs", dir);
+    CHECK(write_whole_file(p, rs_wrong_sib, strlen(rs_wrong_sib)) == 0);
+    const char *rs_sib = "pub fn sib_fn() {}\n";
+    snprintf(p, sizeof p, "%s/rust/sub/sibling.rs", dir);
+    CHECK(write_whole_file(p, rs_sib, strlen(rs_sib)) == 0);
+    const char *rs_mod = "use super::top::top_fn;\npub fn call_top() { top_fn(); }\n";
+    snprintf(p, sizeof p, "%s/rust/sub/mod.rs", dir);
+    CHECK(write_whole_file(p, rs_mod, strlen(rs_mod)) == 0);
+    const char *rs_item = "use super::sibling::sib_fn;\npub fn call_sib() { sib_fn(); }\n";
+    snprintf(p, sizeof p, "%s/rust/sub/item.rs", dir);
+    CHECK(write_whole_file(p, rs_item, strlen(rs_item)) == 0);
+
+    /* 5b. Kotlin/C#/Java inheritance false-positive guards */
+    const char *kt_src =
+        "open class KtBase {}\n"
+        "interface KtMap {}\n"
+        "class KtChild(val m: KtMap) : KtBase {}\n";
+    snprintf(p, sizeof p, "%s/jvm/child.kt", dir);
+    CHECK(write_whole_file(p, kt_src, strlen(kt_src)) == 0);
+    const char *cs_src =
+        "interface CsConstraint {}\n"
+        "class CsBox<T> where T : CsConstraint {}\n";
+    snprintf(p, sizeof p, "%s/jvm/box.cs", dir);
+    CHECK(write_whole_file(p, cs_src, strlen(cs_src)) == 0);
+    const char *java_src =
+        "class JBound {}\n"
+        "class JBase {}\n"
+        "class JGen<T extends JBound> extends JBase {}\n";
+    snprintf(p, sizeof p, "%s/jvm/JGen.java", dir);
+    CHECK(write_whole_file(p, java_src, strlen(java_src)) == 0);
+
+    /* 6. >24 definitions of a common symbol name (common_op) to verify 24-def cap is removed */
+    for (int i = 0; i < 30; i++) {
+        char op_src[128];
+        snprintf(op_src, sizeof op_src, "export function common_op(): number { return %d; }\n", i);
+        snprintf(p, sizeof p, "%s/common/m%02d.ts", dir, i);
+        CHECK(write_whole_file(p, op_src, strlen(op_src)) == 0);
+    }
+    const char *op_caller =
+        "import { common_op } from \"./m29\";\n"
+        "export function call_m29(): number { return common_op(); }\n";
+    snprintf(p, sizeof p, "%s/common/use29.ts", dir);
+    CHECK(write_whole_file(p, op_caller, strlen(op_caller)) == 0);
+
+    /* 6b. >128 definitions of a ubiquitous name (many_get) with qualified calls */
+    for (int i = 0; i < 140; i++) {
+        char mg_src[160];
+        snprintf(mg_src, sizeof mg_src, "export class G%03d { many_get(): number { return %d; } }\n", i, i);
+        snprintf(p, sizeof p, "%s/many/g%03d.ts", dir, i);
+        CHECK(write_whole_file(p, mg_src, strlen(mg_src)) == 0);
+    }
+    const char *mg_use =
+        "import { G139 } from \"./g139\";\n"
+        "export function use_g139(g: G139): number { return g.many_get(); }\n";
+    snprintf(p, sizeof p, "%s/many/use139.ts", dir);
+    CHECK(write_whole_file(p, mg_use, strlen(mg_use)) == 0);
+
+    ci_options opts = { .cache_dir = cdir };
+    codeindex *ci = codeindex_open(dir, &opts);
+    CHECK(ci != NULL);
+
+    /* Verify long-function call recall + deduped multi-line call sites + callback visibility */
+    char *sym_tb = codeindex_symbol(ci, "target_bottom_fn", NULL, false, true);
+    CHECK(sym_tb && strstr(sym_tb, "huge_caller_fn (src/a/flow.c:L") && strstr(sym_tb, ",L") &&
+          !strstr(sym_tb, "fn_holder") && strstr(sym_tb, "other refs") &&
+          strstr(sym_tb, "register_cb (src/a/flow.c:") && strstr(sym_tb, "(1 in tests)"));
+    free(sym_tb);
+
+    /* Verify qualified call on >128-def ubiquitous name resolves imported file */
+    char *sym_mg = codeindex_symbol(ci, "G139.many_get", "many/g139.ts", false, true);
+    CHECK(sym_mg && strstr(sym_mg, "use_g139 (many/use139.ts:2)"));
+    free(sym_mg);
+
+    /* Verify Rust super:: resolution: non-mod file stays in same dir; mod.rs pops one dir */
+    char *dp_rs_item = codeindex_deps(ci, "rust/sub/item.rs", "deps");
+    CHECK(dp_rs_item && strstr(dp_rs_item, "rust/sub/sibling.rs") && !strstr(dp_rs_item, "-> rust/sibling.rs"));
+    free(dp_rs_item);
+    char *dp_rs_mod = codeindex_deps(ci, "rust/sub/mod.rs", "deps");
+    CHECK(dp_rs_mod && strstr(dp_rs_mod, "rust/top.rs"));
+    free(dp_rs_mod);
+
+    /* Verify Kotlin/C#/Java inheritance false-positive guards */
+    char *ktb = codeindex_symbol(ci, "KtBase", NULL, false, true);
+    char *ktm = codeindex_symbol(ci, "KtMap", NULL, false, true);
+    char *csc = codeindex_symbol(ci, "CsConstraint", NULL, false, true);
+    char *jb  = codeindex_symbol(ci, "JBase", NULL, false, true);
+    char *jbd = codeindex_symbol(ci, "JBound", NULL, false, true);
+    CHECK(ktb && strstr(ktb, "subtypes/impls") && strstr(ktb, "KtChild"));
+    CHECK(ktm && !strstr(ktm, "subtypes/impls"));
+    CHECK(csc && !strstr(csc, "subtypes/impls"));
+    CHECK(jb  && strstr(jb, "subtypes/impls") && strstr(jb, "JGen"));
+    CHECK(jbd && !strstr(jbd, "subtypes/impls"));
+    free(ktb); free(ktm); free(csc); free(jb); free(jbd);
+
+    /* Verify 30th definition (m29.ts) is NOT dropped by old 24-def bmap cap */
+    char *sym_m29 = codeindex_symbol(ci, "common_op", "common/m29.ts", false, true);
+    CHECK(sym_m29 && strstr(sym_m29, "call_m29 (common/use29.ts:2)"));
+    free(sym_m29);
+
+    /* Verify qualified call disambiguation: Alpha::exec() hits Alpha.exec, NOT Beta.exec */
+    char *qa = codeindex_symbol(ci, "Alpha.exec", NULL, false, true);
+    char *qb = codeindex_symbol(ci, "Beta.exec", NULL, false, true);
+    CHECK(qa && strstr(qa, "call_alpha"));
+    CHECK(qb && !strstr(qb, "call_alpha"));
+    free(qa); free(qb);
+
+    /* Verify inheritance/trait edges */
+    char *bw = codeindex_symbol(ci, "BaseWorker", NULL, false, true);
+    CHECK(bw && strstr(bw, "subtypes/impls") && strstr(bw, "RealWorker"));
+    free(bw);
+    char *rn = codeindex_symbol(ci, "Runnable", NULL, false, true);
+    CHECK(rn && strstr(rn, "subtypes/impls") && strstr(rn, "RealWorker"));
+    free(rn);
+    char *pyb = codeindex_symbol(ci, "PyBase", NULL, false, true);
+    CHECK(pyb && strstr(pyb, "subtypes/impls") && strstr(pyb, "PyChild"));
+    free(pyb);
+    char *rsg = codeindex_symbol(ci, "Greeter", NULL, false, true);
+    CHECK(rsg && strstr(rsg, "subtypes/impls") && strstr(rsg, "Alpha"));
+    free(rsg);
+
+    /* Verify relative import resolution & comment-stripped JS/Go imports + deps API */
+    char *dp_js = codeindex_deps(ci, "src/a/main.ts", "both");
+    CHECK(dp_js && strstr(dp_js, "-> src/b/util.ts") && !strstr(dp_js, "other/b/util.ts"));
+    free(dp_js);
+    char *dp_barrel = codeindex_deps(ci, "src/b/index.ts", "deps");
+    CHECK(dp_barrel && strstr(dp_barrel, "-> src/b/util.ts"));
+    free(dp_barrel);
+    char *dp_util = codeindex_deps(ci, "src/b/util.ts", "rdeps");
+    CHECK(dp_util && strstr(dp_util, "<- src/a/main.ts") && strstr(dp_util, "<- src/b/index.ts"));
+    free(dp_util);
+    char *dp_py = codeindex_deps(ci, "pypkg/sub/child.py", "deps");
+    CHECK(dp_py && strstr(dp_py, "pypkg/base.py") && strstr(dp_py, "pypkg/sub/helper.py"));
+    free(dp_py);
+    char *dp_go = codeindex_deps(ci, "gosrc/cmd/main.go", "deps");
+    CHECK(dp_go && strstr(dp_go, "gosrc/pkg/wal/wal.go") && !strstr(dp_go, "other/bad"));
+    free(dp_go);
+
+    /* Verify codeindex_trace: from -> to shortest path + call tree + cycle safety + no path */
+    char *tr = codeindex_trace(ci, "entry_fn", "target_bottom_fn", 5, 60, false);
+    CHECK(tr && strstr(tr, "Found 1 path(s)") && strstr(tr, "3 hops") &&
+          strstr(tr, "entry_fn") && strstr(tr, "mid_caller") && strstr(tr, "huge_caller_fn") && strstr(tr, "target_bottom_fn"));
+    free(tr);
+    char *tr_tree = codeindex_trace(ci, "entry_fn", NULL, 4, 60, false);
+    CHECK(tr_tree && strstr(tr_tree, "Call trace from entry_fn") && strstr(tr_tree, "-> mid_caller") &&
+          strstr(tr_tree, "-> target_bottom_fn"));
+    free(tr_tree);
+    char *tr_cyc = codeindex_trace(ci, "cyc_a", NULL, 5, 60, false);
+    CHECK(tr_cyc && strstr(tr_cyc, "cyc_a") && strstr(tr_cyc, "cyc_b"));
+    free(tr_cyc);
+    char *tr_none = codeindex_trace(ci, "entry_fn", "cyc_a", 4, 60, false);
+    CHECK(tr_none && strstr(tr_none, "No call path found"));
+    free(tr_none);
+
+    /* Verify codeindex_impact: transitive callers + callback + C header affected files + include_tests toggle */
+    char *imp = codeindex_impact(ci, "target_bottom_fn", 5, 60, false);
+    CHECK(imp && strstr(imp, "depth 1") && strstr(imp, "huge_caller_fn") &&
+          strstr(imp, "register_cb") && strstr(imp, "src/prod/consumer.c") &&
+          strstr(imp, "depth 2") && strstr(imp, "mid_caller") &&
+          strstr(imp, "depth 3") && strstr(imp, "entry_fn") &&
+          strstr(imp, "direct test caller omitted") && strstr(imp, "tests/test_flow.c"));
+    free(imp);
+    char *imp_t = codeindex_impact(ci, "target_bottom_fn", 5, 60, true);
+    CHECK(imp_t && strstr(imp_t, "test_flow_suite") && !strstr(imp_t, "omitted"));
+    free(imp_t);
+
+    /* Verify codeindex_enclosing & codeindex_symbol_at (binary search over sorted syms[]) */
+    char *enc = codeindex_enclosing(ci, "src/a/main.ts", 5);
+    CHECK(enc && strstr(enc, "[method RealWorker.run L5-5]"));
+    free(enc);
+    char *sat = codeindex_symbol_at(ci, "src/a/main.ts", 5);
+    CHECK(sat && strstr(sat, "RealWorker.run [method]") && strstr(sat, "callees: helperUtil"));
+    free(sat);
+
+    /* Verify ci_read_symbols: comma-separated, Parent.name, ctx_lines, missing symbol suggestions */
+    char *rs_out = ci_read_symbols("src/a/main.ts", js_main, strlen(js_main), "RealWorker.run,NonExistent", 0, 8192);
+    CHECK(rs_out && strstr(rs_out, "[method RealWorker.run L5-5]") && strstr(rs_out, "helperUtil();") &&
+          strstr(rs_out, "not found") && strstr(rs_out, "Closest:") && strstr(rs_out, "RealWorker"));
+    free(rs_out);
+
+    /* Verify ci_annotate_grep: >60 and <=150 lines still annotated + basename:line: on >=4-match multi-file group */
+    sbuf gr; sb_init(&gr);
+    for (int k = 0; k < 4; k++) sb_printf(&gr, "%s/src/a/main.ts:5:    run(): void { helperUtil(); }\n", dir);
+    for (int k = 0; k < 70; k++) sb_printf(&gr, "pad_%d.ts:1:    noop();\n", k);
+    char *ga = ci_annotate_grep(gr.data, gr.len, NULL, 32768);
+    CHECK(ga && strstr(ga, "[RealWorker.run L5-5]") && strstr(ga, "main.ts:5: run(): void { helperUtil(); }"));
+    free(ga);
+    sb_free(&gr);
+
+    /* Verify codeindex_refresh_file: 0 when unchanged, 1 when modified (even within same second), -1 on missing or outside root */
+    CHECK(codeindex_refresh_file(ci, "does/not/exist.c") == -1);
+    CHECK(codeindex_refresh_file(ci, "../outside.c") == -1);
+    CHECK(codeindex_refresh_file(ci, "src/../src/b/util.ts") == 0);
+    char *dp_bad = codeindex_deps(ci, "src/a/main.ts", "bogus");
+    CHECK(dp_bad && strstr(dp_bad, "error: unknown dir") && dp_bad[strlen(dp_bad) - 1] == '\n');
+    free(dp_bad);
+    CHECK(codeindex_refresh_file(ci, "src/b/util.ts") == 0);
+    const char *js_base2 =
+        "export interface Runnable { run(): void; }\n"
+        "export class BaseWorker { start(): void {} }\n"
+        "export function helperUtil(x: number): number { return x + 43; }\n"
+        "export function extraAdded(): number { return 9; }\n";
+    snprintf(p, sizeof p, "%s/src/b/util.ts", dir);
+    CHECK(write_whole_file(p, js_base2, strlen(js_base2)) == 0);
+    CHECK(codeindex_refresh_file(ci, "src/b/util.ts") == 1);
+    char *sym_ex = codeindex_symbol(ci, "extraAdded", "src/b/util.ts", false, false);
+    CHECK(sym_ex && strstr(sym_ex, "extraAdded [func] src/b/util.ts:4-4"));
+    free(sym_ex);
+
+    /* Verify CNIX v7 cache round-trip & old v6 cache header rejection/rebuild */
+    ci_stats st; codeindex_stats(ci, &st);
+    codeindex_free(ci);
+    ci = codeindex_open(dir, &opts);
+    CHECK(ci != NULL);
+    char *dp_re = codeindex_deps(ci, "src/a/main.ts", "deps");
+    CHECK(dp_re && strstr(dp_re, "-> src/b/util.ts"));
+    free(dp_re);
+    /* Write fake v6 header to cache path and confirm clean rebuild */
+    unsigned char old_hdr[12] = { 'C', 'N', 'I', 'X', 6, 0, 0, 0, 0, 0, 0, 0 };
+    CHECK(write_whole_file(st.cache_path, (const char *)old_hdr, sizeof old_hdr) == 0);
+    codeindex_free(ci);
+    ci = codeindex_open(dir, &opts);
+    CHECK(ci != NULL);
+    ci_stats st2; codeindex_stats(ci, &st2);
+    CHECK(st2.files >= 38 && st2.symbols >= 40);
+
+    codeindex_free(ci);
+    codeindex_clear_cache(dir, cdir);
+    char cmd[600]; snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
+    CHECK(system(cmd) == 0);
+}
+
+static void test_codeindex_iso_fixes(void) {
+    char tpl[] = "/tmp/ciiso_XXXXXX";
+    char *dir = mkdtemp(tpl);
+    CHECK(dir != NULL);
+    if (!dir) return;
+    char cdir[512], p[768], sub[512];
+    snprintf(cdir, sizeof cdir, "%s/.cache", dir);
+    mkdir_p(cdir);
+    const char *dirs[] = { "src/app", "src/pkg", "bridge", "cpp", "kt" };
+    for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) {
+        snprintf(sub, sizeof sub, "%s/%s", dir, dirs[i]);
+        mkdir_p(sub);
+    }
+
+    /* 1. scan_md(): closed heading spans must never be overwritten by later headings */
+    const char *md =
+        "# Top\n"         /* L1 */
+        "intro\n"         /* L2 */
+        "## First\n"      /* L3 */
+        "body 1\n"        /* L4 */
+        "### Sub\n"       /* L5 */
+        "sub body\n"      /* L6 */
+        "## Second\n"     /* L7 */
+        "body 2\n"        /* L8 */
+        "# End\n"         /* L9 */
+        "bye\n";          /* L10 */
+    snprintf(p, sizeof p, "%s/README.md", dir);
+    CHECK(write_whole_file(p, md, strlen(md)) == 0);
+
+    /* 2. Java text block before enum/method (with unbalanced braces and escaped quotes) */
+    const char *j_pairings =
+        "package com.example.pkg;\n"
+        "public class Pairings {\n"
+        "    static final String LUA = \"\"\"\n"
+        "        function broken() {\n"
+        "            if true then return \"\\\"\\\"\\\" { { {\"\n"
+        "        class FakeClass {}\n"
+        "        enum FakeEnum { X }\n"
+        "        \"\"\";\n"
+        "    public enum Status {\n"
+        "        PENDING,\n"
+        "        PAIRED\n"
+        "    }\n"
+        "    public String afterBlock() { return LUA; }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/pkg/Pairings.java", dir);
+    CHECK(write_whole_file(p, j_pairings, strlen(j_pairings)) == 0);
+
+    /* 3. Cross-module stdlib method names in src/app/ vs calls in bridge/ */
+    const char *j_ua =
+        "package com.example.app;\n"
+        "public class UserAdminService {\n"
+        "    public String strip(String s) { return s.trim(); }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/app/UserAdminService.java", dir);
+    CHECK(write_whole_file(p, j_ua, strlen(j_ua)) == 0);
+
+    const char *j_logo =
+        "package com.example.app;\n"
+        "public class LogoImages {\n"
+        "    public boolean startsWith(String prefix) { return false; }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/app/LogoImages.java", dir);
+    CHECK(write_whole_file(p, j_logo, strlen(j_logo)) == 0);
+
+    const char *j_chunks =
+        "package com.example.app;\n"
+        "public class Chunks {\n"
+        "    public int length() { return 0; }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/app/Chunks.java", dir);
+    CHECK(write_whole_file(p, j_chunks, strlen(j_chunks)) == 0);
+
+    const char *j_bridge =
+        "package com.example.bridge;\n"
+        "public class BridgeClient {\n"
+        "    public void run(String s, Object obj) {\n"
+        "        obj.strip();\n"
+        "        s.startsWith(\"/\");\n"
+        "        s.length();\n"
+        "        startsWith();\n"
+        "    }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/bridge/BridgeClient.java", dir);
+    CHECK(write_whole_file(p, j_bridge, strlen(j_bridge)) == 0);
+
+    /* 4. Same-package deps/rdeps + field/ctor/record/method-param type tracking */
+    const char *j_client =
+        "package com.example.pkg;\n"
+        "public class ClientApi {\n"
+        "    public void createUser(String u) {}\n"
+        "    public void send(String m) {}\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/pkg/ClientApi.java", dir);
+    CHECK(write_whole_file(p, j_client, strlen(j_client)) == 0);
+
+    const char *j_ctrl =
+        "package com.example.pkg;\n"
+        "public class Controller {\n"
+        "    private final ClientApi api;\n"
+        "    public Controller(ClientApi api) { this.api = api; }\n"
+        "    public Pairings.Status invite(String name) {\n"
+        "        api.createUser(name);\n"
+        "        return Pairings.Status.PENDING;\n"
+        "    }\n"
+        "    public void list(ClientApi customApi) {\n"
+        "        customApi.send(\"list\");\n"
+        "    }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/pkg/Controller.java", dir);
+    CHECK(write_whole_file(p, j_ctrl, strlen(j_ctrl)) == 0);
+
+    const char *j_rec =
+        "package com.example.pkg;\n"
+        "public record PairRecord(ClientApi client, String label) {\n"
+        "    public void notifyAllPeers() {\n"
+        "        client.send(label);\n"
+        "        label.strip();\n"
+        "    }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/pkg/PairRecord.java", dir);
+    CHECK(write_whole_file(p, j_rec, strlen(j_rec)) == 0);
+
+    const char *j_unref =
+        "package com.example.pkg;\n"
+        "public class SiblingUnref {\n"
+        "    public void close() {}\n"
+        "    public void onlyInSibling() {}\n"
+        "    public void idle() {}\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/pkg/SiblingUnref.java", dir);
+    CHECK(write_whole_file(p, j_unref, strlen(j_unref)) == 0);
+
+    /* Unqualified close() in Controller must NOT link to SiblingUnref.close() */
+    const char *j_enum_field =
+        "package com.example.pkg;\n"
+        "public class Order {\n"
+        "    enum State { NEW, PAID; public int code() { return 1; } }\n"
+        "    private State state;\n"
+        "    public void close() {}\n"
+        "    public void pay() { state.code(); close(); onlyInSibling(); }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/pkg/Order.java", dir);
+    CHECK(write_whole_file(p, j_enum_field, strlen(j_enum_field)) == 0);
+
+    /* Cross-file C++ method call must still resolve via non-Java Priority 4 */
+    const char *cpp_hdr =
+        "struct Worker {\n"
+        "    void execute();\n"
+        "};\n";
+    snprintf(p, sizeof p, "%s/cpp/worker.h", dir);
+    CHECK(write_whole_file(p, cpp_hdr, strlen(cpp_hdr)) == 0);
+    const char *cpp_impl =
+        "#include \"worker.h\"\n"
+        "void Worker::execute() {}\n";
+    snprintf(p, sizeof p, "%s/cpp/worker.cpp", dir);
+    CHECK(write_whole_file(p, cpp_impl, strlen(cpp_impl)) == 0);
+    const char *cpp_main =
+        "#include \"worker.h\"\n"
+        "void run_worker(Worker *w) { w->execute(); }\n";
+    snprintf(p, sizeof p, "%s/cpp/main.cpp", dir);
+    CHECK(write_whole_file(p, cpp_main, strlen(cpp_main)) == 0);
+
+    /* Java inherited-method calls across same-package files (unqualified & super.) */
+    const char *j_base =
+        "package com.example.pkg;\n"
+        "public class BaseService {\n"
+        "    protected void baseHelper() {}\n"
+        "    protected void superHelper() {}\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/pkg/BaseService.java", dir);
+    CHECK(write_whole_file(p, j_base, strlen(j_base)) == 0);
+    const char *j_child =
+        "package com.example.pkg;\n"
+        "public class ChildService extends BaseService {\n"
+        "    public void runChild() { baseHelper(); super.superHelper(); }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/pkg/ChildService.java", dir);
+    CHECK(write_whole_file(p, j_child, strlen(j_child)) == 0);
+
+    /* Kotlin cross-file method call via variable must NOT be blocked by .java-only gates */
+    const char *kt_repo =
+        "package com.example.kt\n"
+        "class ItemRepo {\n"
+        "    fun persistItem() {}\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/kt/ItemRepo.kt", dir);
+    CHECK(write_whole_file(p, kt_repo, strlen(kt_repo)) == 0);
+    const char *kt_svc =
+        "package com.example.kt\n"
+        "class ItemService(private val repo: ItemRepo) {\n"
+        "    fun save() { repo.persistItem() }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/kt/ItemService.kt", dir);
+    CHECK(write_whole_file(p, kt_svc, strlen(kt_svc)) == 0);
+
+    ci_options opts = { .cache_dir = cdir };
+    codeindex *ci = codeindex_open(dir, &opts);
+    CHECK(ci != NULL);
+
+    /* Check 1: Markdown heading line spans (match span and heading text on the same line) */
+    char *md_o = codeindex_outline(ci, "README.md", 100);
+    CHECK(md_o && strstr(md_o, "L1    -8     # Top") &&
+          strstr(md_o, "L3    -6     ## First") &&
+          strstr(md_o, "L5    -6     ### Sub") &&
+          strstr(md_o, "L7    -8     ## Second") &&
+          strstr(md_o, "L9    -10    # End"));
+    free(md_o);
+
+    /* Check 2: Java text block does not corrupt following enum or method */
+    char *po = codeindex_outline(ci, "src/pkg/Pairings.java", 100);
+    CHECK(po && strstr(po, "Status") && strstr(po, "afterBlock") &&
+          !strstr(po, "FakeClass") && !strstr(po, "FakeEnum"));
+    free(po);
+
+    /* Check 3: No cross-module stdlib false call edges */
+    char *s_strip = codeindex_symbol(ci, "UserAdminService.strip", NULL, false, true);
+    char *s_sw = codeindex_symbol(ci, "LogoImages.startsWith", NULL, false, true);
+    char *s_len = codeindex_symbol(ci, "Chunks.length", NULL, false, true);
+    CHECK(s_strip && !strstr(s_strip, "BridgeClient") && !strstr(s_strip, "PairRecord"));
+    CHECK(s_sw && !strstr(s_sw, "BridgeClient"));
+    CHECK(s_len && !strstr(s_len, "BridgeClient"));
+    free(s_strip); free(s_sw); free(s_len);
+
+    /* Check 4a: Same-package deps/rdeps include referenced siblings, exclude unreferenced sibling */
+    char *dp_ctrl = codeindex_deps(ci, "src/pkg/Controller.java", "deps");
+    CHECK(dp_ctrl && strstr(dp_ctrl, "src/pkg/ClientApi.java") &&
+          strstr(dp_ctrl, "src/pkg/Pairings.java") &&
+          !strstr(dp_ctrl, "src/pkg/SiblingUnref.java"));
+    free(dp_ctrl);
+    char *rdp_api = codeindex_deps(ci, "src/pkg/ClientApi.java", "rdeps");
+    CHECK(rdp_api && strstr(rdp_api, "src/pkg/Controller.java") && strstr(rdp_api, "src/pkg/PairRecord.java"));
+    free(rdp_api);
+
+    /* Check 4b: Field/method-param/record-component type tracking powers trace() */
+    char *tr1 = codeindex_trace(ci, "Controller.invite", "ClientApi.createUser", 4, 20, false);
+    CHECK(tr1 && strstr(tr1, "Found 1 path(s)") && strstr(tr1, "Controller.invite") && strstr(tr1, "ClientApi.createUser"));
+    free(tr1);
+    char *tr2 = codeindex_trace(ci, "Controller.list", "ClientApi.send", 4, 20, false);
+    CHECK(tr2 && strstr(tr2, "Found 1 path(s)") && strstr(tr2, "Controller.list") && strstr(tr2, "ClientApi.send"));
+    free(tr2);
+    char *tr3 = codeindex_trace(ci, "PairRecord.notifyAllPeers", "ClientApi.send", 4, 20, false);
+    CHECK(tr3 && strstr(tr3, "Found 1 path(s)") && strstr(tr3, "PairRecord.notifyAllPeers") && strstr(tr3, "ClientApi.send"));
+    free(tr3);
+
+    /* Check 5: Enum followed by field does not break collect_java_type_bindings or Order ownership */
+    char *oo = codeindex_outline(ci, "src/pkg/Order.java", 100);
+    CHECK(oo && strstr(oo, "Order.public void pay()") && strstr(oo, "Order.public void close()") &&
+          !strstr(oo, "State.public void pay()"));
+    free(oo);
+    char *tr_st = codeindex_trace(ci, "Order.pay", "State.code", 4, 20, false);
+    CHECK(tr_st && strstr(tr_st, "Found 1 path(s)") && strstr(tr_st, "State.code"));
+    free(tr_st);
+    char *dp_ord = codeindex_deps(ci, "src/pkg/Order.java", "deps");
+    CHECK(dp_ord && !strstr(dp_ord, "SiblingUnref.java"));
+    free(dp_ord);
+
+    /* Check 6: Unqualified close() / onlyInSibling() in Order do NOT attach to SiblingUnref */
+    char *sc = codeindex_symbol(ci, "SiblingUnref.close", NULL, false, true);
+    char *so = codeindex_symbol(ci, "SiblingUnref.onlyInSibling", NULL, false, true);
+    CHECK(sc && !strstr(sc, "Order.pay"));
+    CHECK(so && !strstr(so, "Order.pay"));
+    free(sc); free(so);
+
+    /* Check 7: Non-Java cross-file method call (C++ Worker::execute) still resolves */
+    char *tr_cpp = codeindex_trace(ci, "run_worker", "Worker.execute", 4, 20, false);
+    CHECK(tr_cpp && strstr(tr_cpp, "Found 1 path(s)") && strstr(tr_cpp, "Worker.execute"));
+    free(tr_cpp);
+
+    /* Check 8: Java inherited methods (unqualified & super.) across same-package files */
+    char *tr_inh1 = codeindex_trace(ci, "ChildService.runChild", "BaseService.baseHelper", 4, 20, false);
+    char *tr_inh2 = codeindex_trace(ci, "ChildService.runChild", "BaseService.superHelper", 4, 20, false);
+    char *dp_ch = codeindex_deps(ci, "src/pkg/ChildService.java", "deps");
+    CHECK(tr_inh1 && strstr(tr_inh1, "Found 1 path(s)") && strstr(tr_inh1, "BaseService.baseHelper"));
+    CHECK(tr_inh2 && strstr(tr_inh2, "Found 1 path(s)") && strstr(tr_inh2, "BaseService.superHelper"));
+    CHECK(dp_ch && strstr(dp_ch, "src/pkg/BaseService.java"));
+    free(tr_inh1); free(tr_inh2); free(dp_ch);
+
+    /* Check 9: Kotlin cross-file method call via variable still resolves */
+    char *tr_kt = codeindex_trace(ci, "ItemService.save", "ItemRepo.persistItem", 4, 20, false);
+    CHECK(tr_kt && strstr(tr_kt, "Found 1 path(s)") && strstr(tr_kt, "ItemRepo.persistItem"));
+    free(tr_kt);
+
+    codeindex_free(ci);
+    codeindex_clear_cache(dir, cdir);
+    char cmd[600]; snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
+    CHECK(system(cmd) == 0);
+}
+
+static void test_codeindex_dhp_fixes(void) {
+    char tpl[] = "/tmp/cidhp_XXXXXX";
+    char *dir = mkdtemp(tpl);
+    CHECK(dir != NULL);
+    if (!dir) return;
+    char cdir[512], p[768], sub[512];
+    snprintf(cdir, sizeof cdir, "%s/.cache", dir);
+    mkdir_p(cdir);
+    const char *dirs[] = {
+        "web/js",
+        "src/main/java/com/example/api",
+        "src/test/java/com/example/api",
+        "src/c"
+    };
+    for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) {
+        snprintf(sub, sizeof sub, "%s/%s", dir, dirs[i]);
+        mkdir_p(sub);
+    }
+
+    /* 1. Minified JS files by suffix must be skipped */
+    const char *min_names[] = {
+        "web/js/app.min.js", "web/js/mod.min.mjs", "web/js/mod.min.cjs",
+        "web/js/vendor.bundle.js", "web/js/lib.standalone.js"
+    };
+    for (size_t i = 0; i < sizeof min_names / sizeof *min_names; i++) {
+        snprintf(p, sizeof p, "%s/%s", dir, min_names[i]);
+        const char *js = "function minifiedSuffixSentinel() { return 1; }\n";
+        CHECK(write_whole_file(p, js, strlen(js)) == 0);
+    }
+
+    /* 2. Un-suffixed minified JS by content (>4096B, line >2000B and avg >400B/line) must be skipped,
+     *    while normal JS (>4096B, normal lines) IS indexed. */
+    {
+        sbuf b; sb_init(&b);
+        sb_puts(&b, "function unSuffixedLongLineMin() { var x = '");
+        for (int i = 0; i < 4500; i++) sb_putc(&b, 'a');
+        sb_puts(&b, "'; return x; }\n");
+        snprintf(p, sizeof p, "%s/web/js/longline.js", dir);
+        CHECK(write_whole_file(p, b.data, b.len) == 0);
+        sb_free(&b);
+
+        sb_init(&b);
+        for (int ln = 0; ln < 12; ln++) {
+            sb_printf(&b, "function avgMinFn%d() { var s = '", ln);
+            for (int i = 0; i < 420; i++) sb_putc(&b, 'b');
+            sb_puts(&b, "'; return s; }\n");
+        }
+        snprintf(p, sizeof p, "%s/web/js/avgmin.js", dir);
+        CHECK(write_whole_file(p, b.data, b.len) == 0);
+        sb_free(&b);
+
+        sb_init(&b);
+        sb_puts(&b, "function normalLargeJsKeeper() { return 42; }\n");
+        for (int ln = 0; ln < 160; ln++) {
+            sb_printf(&b, "// normal readable line number %d padding text\n", ln);
+        }
+        snprintf(p, sizeof p, "%s/web/js/normal.js", dir);
+        CHECK(write_whole_file(p, b.data, b.len) == 0);
+        sb_free(&b);
+
+        /* Normal .ts file with one 2500-byte SVG line in first 8 KB must still be indexed */
+        sb_init(&b);
+        sb_puts(&b, "export function svgIconKeeper() { return \"");
+        for (int i = 0; i < 2500; i++) sb_putc(&b, 'M');
+        sb_puts(&b, "\"; }\n");
+        for (int ln = 0; ln < 150; ln++) {
+            sb_printf(&b, "// readable ts line %d padding text for icon helper\n", ln);
+        }
+        snprintf(p, sizeof p, "%s/web/js/icon.ts", dir);
+        CHECK(write_whole_file(p, b.data, b.len) == 0);
+        sb_free(&b);
+    }
+
+    /* 3. Single-line huge symbol in non-JS file must be capped in search inline_body (<= 1200B) */
+    {
+        sbuf b; sb_init(&b);
+        sb_puts(&b, "int hugeSingleLineNeedle(void) { const char *p = \"");
+        for (int i = 0; i < 6000; i++) sb_putc(&b, 'z');
+        sb_puts(&b, "\"; return p[0]; }\n");
+        snprintf(p, sizeof p, "%s/src/c/huge.c", dir);
+        CHECK(write_whole_file(p, b.data, b.len) == 0);
+        sb_free(&b);
+    }
+
+    /* 4. Prod -> test deps & import-tier non-leakage (wildcard import + same-dir test file) */
+    const char *j_prod =
+        "package com.example.api;\n"
+        "import com.example.api.*;\n"
+        "public class ProdService {\n"
+        "    public String runProd() { return \"ok\"; }\n"
+        "    public void callSiblingTest() { helperInTest(); }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/main/java/com/example/api/ProdService.java", dir);
+    CHECK(write_whole_file(p, j_prod, strlen(j_prod)) == 0);
+
+    const char *j_test_dir =
+        "package com.example.api;\n"
+        "public class TestOnlyHelper {\n"
+        "    public static void helperInTest() {}\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/test/java/com/example/api/TestOnlyHelper.java", dir);
+    CHECK(write_whole_file(p, j_test_dir, strlen(j_test_dir)) == 0);
+
+    const char *j_same_pkg_test =
+        "package com.example.api;\n"
+        "import com.example.api.*;\n"
+        "public class ProdServiceTest {\n"
+        "    private final ProdService svc = new ProdService();\n"
+        "    public void verify() { svc.runProd(); TestOnlyHelper.helperInTest(); }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/main/java/com/example/api/ProdServiceTest.java", dir);
+    CHECK(write_whole_file(p, j_same_pkg_test, strlen(j_same_pkg_test)) == 0);
+
+    /* 5. Java OpenAPI annotation stripping in sig + Spring & Micronaut HTTP routes + divider comments */
+    const char *j_spring =
+        "package com.example.api;\n"
+        "@RestController\n"
+        "@RequestMapping(\"/api/v1/events\")\n"
+        "public class EventController {\n"
+        "    // ---- Read ----\n"
+        "    @GetMapping(\"/{id}\")\n"
+        "    public String getEvent(@PathVariable(\"id\") String id) { return id; }\n"
+        "    /* ===== */\n"
+        "    @PostMapping\n"
+        "    public String createEvent(\n"
+        "        @io.swagger.v3.oas.annotations.parameters.RequestBody(description = \"Very long OpenAPI description that previously truncated the signature before parameter types\", required = true)\n"
+        "        @org.springframework.web.bind.annotation.RequestBody @Valid EventRequest req,\n"
+        "        @RequestParam(defaultValue = \"false\") boolean dryRun\n"
+        "    ) { return \"created\"; }\n"
+        "    // Exports events as JSON.\n"
+        "    @RequestMapping(produces = \"application/json\", path = \"/export\")\n"
+        "    public String exportEvents() { return \"[]\"; }\n"
+        "    /**\n"
+        "     * Real javadoc summary line.\n"
+        "     * --------------------------\n"
+        "     */\n"
+        "    public boolean hasReadPermissionToDataSet() { return true; }\n"
+        "    // \xe8\xae\xa1\xe7\xae\x97\xe5\x93\x88\xe5\xb8\x8c\xe5\x80\xbc\n"
+        "    public int hashItem() { return 7; }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/main/java/com/example/api/EventController.java", dir);
+    CHECK(write_whole_file(p, j_spring, strlen(j_spring)) == 0);
+
+    const char *j_micro =
+        "package com.example.api;\n"
+        "@Controller(\"/admin/users\")\n"
+        "public class AdminUserController {\n"
+        "    @Get(\"/{userId}\")\n"
+        "    public String fetchUser(String userId) { return userId; }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/main/java/com/example/api/AdminUserController.java", dir);
+    CHECK(write_whole_file(p, j_micro, strlen(j_micro)) == 0);
+
+    const char *j_multi =
+        "package com.example.api;\n"
+        "@RequestMapping({\"/a\", \"/b\"})\n"
+        "public class MultiRouteController {\n"
+        "    @GetMapping(\"/x\")\n"
+        "    public String getX() { return \"x\"; }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/src/main/java/com/example/api/MultiRouteController.java", dir);
+    CHECK(write_whole_file(p, j_multi, strlen(j_multi)) == 0);
+
+    /* 6. scan_js word boundary & invalid specifier hygiene */
+    const char *js_hygiene =
+        "import { a } from \"./real_mod\";\n"
+        "const b = require(\"./real_cjs\");\n"
+        "import \"./side_effect\";\n"
+        "const c = myrequire(\"fake_prefix\");\n"
+        "const d = obj.require(\"dot_call\");\n"
+        "const e = xfrom \"not_from\";\n"
+        "const e2 = $from \"dollar_from\";\n"
+        "const f = inform \"not_import\";\n"
+        "const g = require(null) ? \"ternary_junk\" : \"other\";\n"
+        "const h = require(\"null\");\n"
+        "export function hygieneFn() { return a || b || c || d || e || e2 || f || g || h; }\n";
+    snprintf(p, sizeof p, "%s/web/js/hygiene.js", dir);
+    CHECK(write_whole_file(p, js_hygiene, strlen(js_hygiene)) == 0);
+
+    /* 7. Gradle tasks.register & settings.gradle double-prefix hygiene */
+    const char *gradle =
+        "tasks.register('cleanAll') {\n"
+        "    doLast { println 'clean' }\n"
+        "}\n"
+        "tasks.register(\"genDocs\") {\n"
+        "    doLast { println 'docs' }\n"
+        "}\n";
+    snprintf(p, sizeof p, "%s/build.gradle", dir);
+    CHECK(write_whole_file(p, gradle, strlen(gradle)) == 0);
+    const char *settings =
+        "rootProject.name = 'demo'\n"
+        "include 'app'\n";
+    snprintf(p, sizeof p, "%s/settings.gradle", dir);
+    CHECK(write_whole_file(p, settings, strlen(settings)) == 0);
+
+    ci_options opts = { .cache_dir = cdir };
+    codeindex *ci = codeindex_open(dir, &opts);
+    CHECK(ci != NULL);
+
+    /* Verify Check 1 & 2: minified JS skipped, normal JS kept */
+    char *s_min = codeindex_search(ci, "minifiedSuffixSentinel", NULL, NULL, 5);
+    char *s_ll  = codeindex_outline(ci, "web/js/longline.js", 50);
+    char *s_avg = codeindex_outline(ci, "web/js/avgmin.js", 50);
+    char *s_ok  = codeindex_search(ci, "normalLargeJsKeeper", NULL, NULL, 5);
+    char *s_svg = codeindex_search(ci, "svgIconKeeper", NULL, NULL, 5);
+    CHECK(s_min && strstr(s_min, "No indexed symbols"));
+    CHECK(s_ll  && strstr(s_ll, "No indexed source files") && !strstr(s_ll, "unSuffixedLongLineMin"));
+    CHECK(s_avg && strstr(s_avg, "No indexed source files") && !strstr(s_avg, "avgMinFn0"));
+    CHECK(s_ok  && strstr(s_ok, "web/js/normal.js"));
+    CHECK(s_svg && strstr(s_svg, "web/js/icon.ts"));
+    free(s_min); free(s_ll); free(s_avg); free(s_ok); free(s_svg);
+
+    /* Verify Check 3: single-line huge symbol capped well under 6000 bytes */
+    char *s_huge = codeindex_search(ci, "hugeSingleLineNeedle", NULL, NULL, 5);
+    CHECK(s_huge && strstr(s_huge, "src/c/huge.c") && strstr(s_huge, "... [truncated]") && strlen(s_huge) < 2000);
+    free(s_huge);
+
+    /* Verify Check 4: prod -> test deps blocked; test -> prod and test -> test preserved */
+    char *dp_prod = codeindex_deps(ci, "src/main/java/com/example/api/ProdService.java", "deps");
+    CHECK(dp_prod && !strstr(dp_prod, "TestOnlyHelper") && !strstr(dp_prod, "ProdServiceTest"));
+    free(dp_prod);
+    char *dp_test = codeindex_deps(ci, "src/main/java/com/example/api/ProdServiceTest.java", "deps");
+    CHECK(dp_test && strstr(dp_test, "ProdService.java") && strstr(dp_test, "TestOnlyHelper.java"));
+    free(dp_test);
+
+    /* Verify Check 5: Java OpenAPI sig compacting + Spring/Micronaut route search + divider comment filter */
+    char *eo = codeindex_outline(ci, "src/main/java/com/example/api/EventController.java", 100);
+    CHECK(eo && strstr(eo, "EventRequest req") && strstr(eo, "boolean dryRun") && !strstr(eo, "io.swagger"));
+    free(eo);
+
+    char *r_ev = codeindex_search(ci, "/api/v1/events", NULL, NULL, 10);
+    CHECK(r_ev && strstr(r_ev, "EventController"));
+    free(r_ev);
+    char *r_ad = codeindex_search(ci, "/admin/users", NULL, NULL, 10);
+    CHECK(r_ad && strstr(r_ad, "AdminUserController"));
+    free(r_ad);
+
+    char *sym_get = codeindex_symbol(ci, "EventController.getEvent", NULL, false, false);
+    CHECK(sym_get && strstr(sym_get, "route: /api/v1/events/{id}") && !strstr(sym_get, "---- Read ----"));
+    free(sym_get);
+
+    char *sym_post = codeindex_symbol(ci, "EventController.createEvent", NULL, false, false);
+    CHECK(sym_post && strstr(sym_post, "route: /api/v1/events") && !strstr(sym_post, "=====") &&
+          strstr(sym_post, "EventRequest req") && strstr(sym_post, "boolean dryRun"));
+    free(sym_post);
+
+    char *sym_exp = codeindex_symbol(ci, "EventController.exportEvents", NULL, false, false);
+    CHECK(sym_exp && strstr(sym_exp, "route: /api/v1/events/export") && !strstr(sym_exp, "application/json") &&
+          strstr(sym_exp, "Exports events as JSON."));
+    free(sym_exp);
+
+    char *sym_multi = codeindex_symbol(ci, "MultiRouteController.getX", NULL, false, false);
+    CHECK(sym_multi && strstr(sym_multi, "route: /a/x, /b/x"));
+    free(sym_multi);
+
+    char *sym_perm = codeindex_symbol(ci, "EventController.hasReadPermissionToDataSet", NULL, false, false);
+    CHECK(sym_perm && strstr(sym_perm, "Real javadoc summary line.") && !strstr(sym_perm, "------"));
+    free(sym_perm);
+
+    char *sym_cjk = codeindex_symbol(ci, "EventController.hashItem", NULL, false, false);
+    CHECK(sym_cjk && strstr(sym_cjk, "\xe8\xae\xa1\xe7\xae\x97\xe5\x93\x88\xe5\xb8\x8c\xe5\x80\xbc"));
+    free(sym_cjk);
+
+    /* Verify Check 6: scan_js import hygiene */
+    char *ho = codeindex_outline(ci, "web/js/hygiene.js", 100);
+    CHECK(ho && strstr(ho, "./real_mod") && strstr(ho, "./real_cjs") && strstr(ho, "./side_effect") &&
+          !strstr(ho, "fake_prefix") && !strstr(ho, "dot_call") && !strstr(ho, "not_from") &&
+          !strstr(ho, "dollar_from") && !strstr(ho, "not_import") && !strstr(ho, "ternary_junk") &&
+          !strstr(ho, "\"null\"") && !strstr(ho, ", null"));
+    free(ho);
+
+    /* Verify Check 7: Gradle double-prefix fix */
+    char *go = codeindex_outline(ci, "build.gradle", 100);
+    CHECK(go && strstr(go, "tasks.register('cleanAll')") && strstr(go, "tasks.register(\"genDocs\")") &&
+          !strstr(go, "tasks.register.tasks.register"));
+    free(go);
+    char *so = codeindex_outline(ci, "settings.gradle", 100);
+    CHECK(so && strstr(so, "rootProject.name = 'demo'") && strstr(so, "include 'app'") &&
+          !strstr(so, "include.include") && !strstr(so, "rootProject.name.rootProject.name"));
+    free(so);
+
+    /* Verify Check 8: CNIX v7 cache (exact v8 payload with version byte flipped to 7) rejected and rebuilt */
+    ci_stats st; codeindex_stats(ci, &st);
+    size_t clen = 0;
+    char *cbuf = read_whole_file(st.cache_path, &clen, 1024 * 1024);
+    CHECK(cbuf && clen > 12 && (unsigned char)cbuf[4] == 8);
+    if (cbuf && clen > 12) {
+        cbuf[4] = 7;
+        CHECK(write_whole_file(st.cache_path, cbuf, clen) == 0);
+    }
+    free(cbuf);
+    codeindex_free(ci);
+    ci = codeindex_open(dir, &opts);
+    CHECK(ci != NULL);
+    ci_stats st2; codeindex_stats(ci, &st2);
+    CHECK(st2.files >= 6 && st2.symbols >= 10);
+    cbuf = read_whole_file(st2.cache_path, &clen, 1024 * 1024);
+    CHECK(cbuf && clen > 12 && (unsigned char)cbuf[4] == 8);
+    free(cbuf);
+
+    codeindex_free(ci);
+    codeindex_clear_cache(dir, cdir);
+    char cmd[600]; snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
+    CHECK(system(cmd) == 0);
+}
+
 static void test_fm_cb(const char *k, const char *v, void *ud) {
     sbuf *b = ud;
     sb_printf(b, "%s=%s\n", k, v);
@@ -5053,6 +6016,512 @@ static void test_core_fixes(void) {
     CHECK(system(cmd) == 0);
 }
 
+static void test_phase_a_tools(void) {
+    char tpl[] = "/tmp/phasea_XXXXXX";
+    char *dir = mkdtemp(tpl);
+    CHECK(dir != NULL);
+    bool prev_idx = g_cfg.index;
+    int prev_mode = g_cfg.mode;
+    bool prev_inter = g_cfg.interactive;
+    g_cfg.index = true;
+    g_cfg.mode = MODE_AUTO;
+    g_cfg.interactive = false;
+    tools_read_cache_clear();
+
+    /* 1. Tool schemas: when index is on, advertise read_file(symbol) and grep(mode=matches|count|files|impact|trace) with no context and zero code_* bloat; when index is off, hide symbol and mode. */
+    cJSON *defs = tools_definitions();
+    char *dtxt = cJSON_PrintUnformatted(defs);
+    CHECK(dtxt != NULL);
+    CHECK(!strstr(dtxt, "\"code_outline\"") && !strstr(dtxt, "\"code_search\"") && !strstr(dtxt, "\"code_symbol\""));
+    CHECK(strstr(dtxt, "\"symbol\"") && strstr(dtxt, "800 lines") && strstr(dtxt, "Outlines are for navigation only"));
+    CHECK(strstr(dtxt, "\"mode\"") && strstr(dtxt, "\"files\"") && strstr(dtxt, "\"count\"") &&
+          strstr(dtxt, "\"impact\"") && strstr(dtxt, "\"trace\"") && !strstr(dtxt, "\"context\""));
+    free(dtxt); cJSON_Delete(defs);
+
+    g_cfg.index = false;
+    defs = tools_definitions();
+    dtxt = cJSON_PrintUnformatted(defs);
+    CHECK(dtxt != NULL);
+    CHECK(!strstr(dtxt, "\"symbol\"") && !strstr(dtxt, "\"mode\"") && !strstr(dtxt, "\"context\"") &&
+          !strstr(dtxt, "\"impact\"") && !strstr(dtxt, "\"trace\"") && !strstr(dtxt, "800 lines"));
+    free(dtxt); cJSON_Delete(defs);
+    g_cfg.index = true;
+
+    /* 2. read_file(path, symbol=...) — single, comma-separated, Parent.name, missing hint, binary, unsupported, no rf_cache aliasing */
+    char py_p[PATH_MAX], txt_p[PATH_MAX], bin_p[PATH_MAX];
+    CHECK(snprintf(py_p, sizeof py_p, "%s/sample.py", dir) < (int)sizeof py_p);
+    CHECK(snprintf(txt_p, sizeof txt_p, "%s/notes.txt", dir) < (int)sizeof txt_p);
+    CHECK(snprintf(bin_p, sizeof bin_p, "%s/blob.c", dir) < (int)sizeof bin_p);
+
+    const char *py_src =
+        "class Worker:\n"
+        "    def run(self, x):\n"
+        "        return x * 2\n"
+        "\n"
+        "def alpha():\n"
+        "    return 10\n"
+        "\n"
+        "def beta():\n"
+        "    return 20\n"
+        "\n"
+        "def alpha_helper():\n"
+        "    return alpha() + 1\n";
+    const char *txt_src = "plain text line one\nplain text line two\n";
+    CHECK(write_whole_file(py_p, py_src, strlen(py_src)) == 0);
+    CHECK(write_whole_file(txt_p, txt_src, strlen(txt_src)) == 0);
+    const char bin_src[] = { 'i', 'n', 't', ' ', 'f', '(', ')', ' ', '{', 0, '}', '\n' };
+    CHECK(write_whole_file(bin_p, bin_src, sizeof bin_src) == 0);
+
+    /* Single symbol */
+    cJSON *a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "path", py_p);
+    cJSON_AddStringToObject(a, "symbol", "alpha");
+    sbuf out; sb_init(&out);
+    CHECK(tools_execute("read_file", a, &out) == TOOL_OK);
+    CHECK(strstr(out.data, "[func alpha") && strstr(out.data, "return 10") && !strstr(out.data, "return 20"));
+    sb_free(&out); cJSON_Delete(a);
+
+    /* Comma-separated symbols */
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "path", py_p);
+    cJSON_AddStringToObject(a, "symbol", "alpha, beta");
+    sb_init(&out);
+    CHECK(tools_execute("read_file", a, &out) == TOOL_OK);
+    CHECK(strstr(out.data, "return 10") && strstr(out.data, "return 20") && !strstr(out.data, "return x * 2"));
+    sb_free(&out); cJSON_Delete(a);
+
+    /* Qualified Parent.name */
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "path", py_p);
+    cJSON_AddStringToObject(a, "symbol", "Worker.run");
+    sb_init(&out);
+    CHECK(tools_execute("read_file", a, &out) == TOOL_OK);
+    CHECK(strstr(out.data, "Worker.run") && strstr(out.data, "return x * 2"));
+    sb_free(&out); cJSON_Delete(a);
+
+    /* Missing symbol gives closest suggestion */
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "path", py_p);
+    cJSON_AddStringToObject(a, "symbol", "alpha_hlpr");
+    sb_init(&out);
+    CHECK(tools_execute("read_file", a, &out) == TOOL_OK);
+    CHECK(strstr(out.data, "not found") && strstr(out.data, "Closest:") && strstr(out.data, "alpha"));
+    sb_free(&out); cJSON_Delete(a);
+
+    /* Unsupported language returns error */
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "path", txt_p);
+    cJSON_AddStringToObject(a, "symbol", "anything");
+    sb_init(&out);
+    CHECK(tools_execute("read_file", a, &out) == TOOL_ERROR);
+    CHECK(strstr(out.data, "no symbols extracted"));
+    sb_free(&out); cJSON_Delete(a);
+
+    /* Binary file check still applies with symbol= */
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "path", bin_p);
+    cJSON_AddStringToObject(a, "symbol", "f");
+    sb_init(&out);
+    CHECK(tools_execute("read_file", a, &out) == TOOL_ERROR && strstr(out.data, "binary"));
+    sb_free(&out); cJSON_Delete(a);
+
+    /* 3. Big file (>800L) outline hint points at symbol= and outline does NOT dedup offset/limit reads */
+    char big_p[PATH_MAX];
+    CHECK(snprintf(big_p, sizeof big_p, "%s/big.c", dir) < (int)sizeof big_p);
+    sbuf bigb; sb_init(&bigb);
+    for (int i = 0; i < 120; i++) {
+        sb_printf(&bigb, "int fn_%03d(int v) {\n    int t = v + %d;\n    t *= 2;\n    t += 1;\n    t -= 3;\n    t ^= 5;\n    return t;\n}\n", i, i);
+    }
+    CHECK(write_whole_file(big_p, bigb.data, bigb.len) == 0);
+    sb_free(&bigb);
+
+    tools_read_cache_clear();
+    a = cJSON_CreateObject(); cJSON_AddStringToObject(a, "path", big_p);
+    sb_init(&out);
+    CHECK(tools_execute("read_file", a, &out) == TOOL_OK);
+    CHECK(strstr(out.data, "[outline of") && strstr(out.data, "symbol=\""));
+    sb_free(&out);
+
+    /* Symbol read after cached outline still returns symbol body (no aliasing) */
+    cJSON_AddStringToObject(a, "symbol", "fn_050");
+    sb_init(&out);
+    CHECK(tools_execute("read_file", a, &out) == TOOL_OK);
+    CHECK(strstr(out.data, "[func fn_050") && strstr(out.data, "v + 50") && !strstr(out.data, "already read earlier"));
+    sb_free(&out); cJSON_Delete(a);
+
+    /* Slice read after cached outline is NOT deduped by the outline */
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "path", big_p);
+    cJSON_AddNumberToObject(a, "offset", 1);
+    cJSON_AddNumberToObject(a, "limit", 60);
+    sb_init(&out);
+    CHECK(tools_execute("read_file", a, &out) == TOOL_OK);
+    CHECK(strstr(out.data, "fn_000") && !strstr(out.data, "already read earlier"));
+    sb_free(&out); cJSON_Delete(a);
+
+    /* Contained sub-range inside cached slice IS deduped */
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "path", big_p);
+    cJSON_AddNumberToObject(a, "offset", 10);
+    cJSON_AddNumberToObject(a, "limit", 20);
+    sb_init(&out);
+    CHECK(tools_execute("read_file", a, &out) == TOOL_OK);
+    CHECK(strstr(out.data, "already read earlier") && strstr(out.data, "inside previously read lines 1-60"));
+    sb_free(&out); cJSON_Delete(a);
+
+    /* Tiny 3-line peek inside cached 1-60 is NOT replaced by a ~200-byte stub */
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "path", big_p);
+    cJSON_AddNumberToObject(a, "offset", 10);
+    cJSON_AddNumberToObject(a, "limit", 3);
+    sb_init(&out);
+    CHECK(tools_execute("read_file", a, &out) == TOOL_OK);
+    CHECK(strstr(out.data, "int t = v + 1;") && !strstr(out.data, "already read earlier"));
+    sb_free(&out); cJSON_Delete(a);
+
+    /* Sub-agent/worker isolation: disabling rf_cache returns full content instead of stub */
+    bool prev_rf = tools_read_cache_enable(false);
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "path", big_p);
+    cJSON_AddNumberToObject(a, "offset", 1);
+    cJSON_AddNumberToObject(a, "limit", 60);
+    sb_init(&out);
+    CHECK(tools_execute("read_file", a, &out) == TOOL_OK);
+    CHECK(strstr(out.data, "fn_000") && !strstr(out.data, "already read earlier"));
+    sb_free(&out); cJSON_Delete(a);
+    CHECK(tools_read_cache_enable(prev_rf) == false);
+
+    /* Trimmed-result recovery: dropping the last cached entry allows contained re-reads */
+    tools_read_cache_clear();
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "path", big_p);
+    cJSON_AddNumberToObject(a, "offset", 1);
+    cJSON_AddNumberToObject(a, "limit", 60);
+    sb_init(&out);
+    CHECK(tools_execute("read_file", a, &out) == TOOL_OK && strstr(out.data, "fn_000"));
+    sb_free(&out); cJSON_Delete(a);
+    tools_read_cache_drop_last();
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "path", big_p);
+    cJSON_AddNumberToObject(a, "offset", 10);
+    cJSON_AddNumberToObject(a, "limit", 20);
+    sb_init(&out);
+    CHECK(tools_execute("read_file", a, &out) == TOOL_OK);
+    CHECK(strstr(out.data, "int t = v + 1;") && !strstr(out.data, "already read earlier"));
+    sb_free(&out); cJSON_Delete(a);
+
+    /* Partially overlapping range extending past cached end is NOT falsely deduped */
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "path", big_p);
+    cJSON_AddNumberToObject(a, "offset", 50);
+    cJSON_AddNumberToObject(a, "limit", 30);
+    sb_init(&out);
+    CHECK(tools_execute("read_file", a, &out) == TOOL_OK);
+    CHECK(strstr(out.data, "fn_007") && !strstr(out.data, "already read earlier"));
+    sb_free(&out); cJSON_Delete(a);
+
+    /* 4. Per-path rf_cache eviction + lowered 1024-byte threshold */
+    char fa[PATH_MAX], fb[PATH_MAX];
+    CHECK(snprintf(fa, sizeof fa, "%s/file_a.c", dir) < (int)sizeof fa);
+    CHECK(snprintf(fb, sizeof fb, "%s/file_b.c", dir) < (int)sizeof fb);
+    sbuf sa, sb; sb_init(&sa); sb_init(&sb);
+    /* ~1400 bytes each: between 1024 and 2048 bytes to verify lowered threshold */
+    for (int i = 0; i < 45; i++) {
+        sb_printf(&sa, "int a_line_%02d = %d; // alpha\n", i, i);
+        sb_printf(&sb, "int b_line_%02d = %d; // bravo\n", i, i);
+    }
+    CHECK(sa.len >= 1024 && sa.len < 2048 && sb.len >= 1024 && sb.len < 2048);
+    CHECK(write_whole_file(fa, sa.data, sa.len) == 0);
+    CHECK(write_whole_file(fb, sb.data, sb.len) == 0);
+    sb_free(&sa); sb_free(&sb);
+
+    tools_read_cache_clear();
+    a = cJSON_CreateObject(); cJSON_AddStringToObject(a, "path", fa);
+    sb_init(&out); CHECK(tools_execute("read_file", a, &out) == TOOL_OK && strstr(out.data, "a_line_00")); sb_free(&out);
+    /* Second read hits lowered 1024B cache */
+    sb_init(&out); CHECK(tools_execute("read_file", a, &out) == TOOL_OK && strstr(out.data, "already read earlier")); sb_free(&out);
+    cJSON_Delete(a);
+
+    /* Contained-range with offset only (no limit) on fully cached small file */
+    a = cJSON_CreateObject(); cJSON_AddStringToObject(a, "path", fa); cJSON_AddNumberToObject(a, "offset", 10);
+    sb_init(&out); CHECK(tools_execute("read_file", a, &out) == TOOL_OK && strstr(out.data, "already read earlier") && strstr(out.data, "inside previously read lines 1-45")); sb_free(&out);
+    cJSON_Delete(a);
+
+    /* Cache file B too */
+    a = cJSON_CreateObject(); cJSON_AddStringToObject(a, "path", fb);
+    sb_init(&out); CHECK(tools_execute("read_file", a, &out) == TOOL_OK && strstr(out.data, "b_line_00")); sb_free(&out);
+    cJSON_Delete(a);
+
+    /* edit_file on A evicts A ONLY; B stays cached! */
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "path", fa);
+    cJSON_AddStringToObject(a, "old_string", "a_line_00 = 0;");
+    cJSON_AddStringToObject(a, "new_string", "a_line_00 = 777;");
+    sb_init(&out); CHECK(tools_execute("edit_file", a, &out) == TOOL_OK); sb_free(&out); cJSON_Delete(a);
+
+    a = cJSON_CreateObject(); cJSON_AddStringToObject(a, "path", fa);
+    sb_init(&out); CHECK(tools_execute("read_file", a, &out) == TOOL_OK && strstr(out.data, "a_line_00 = 777") && !strstr(out.data, "already read earlier")); sb_free(&out);
+    cJSON_Delete(a);
+    a = cJSON_CreateObject(); cJSON_AddStringToObject(a, "path", fb);
+    sb_init(&out); CHECK(tools_execute("read_file", a, &out) == TOOL_OK && strstr(out.data, "already read earlier")); sb_free(&out);
+    cJSON_Delete(a);
+
+    /* write_file on A evicts A ONLY; B stays cached! */
+    sbuf sa2; sb_init(&sa2);
+    for (int i = 0; i < 45; i++) sb_printf(&sa2, "int a_line_%02d = %d; // alpha2\n", i, i + 100);
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "path", fa);
+    cJSON_AddStringToObject(a, "content", sa2.data);
+    sb_init(&out); CHECK(tools_execute("write_file", a, &out) == TOOL_OK); sb_free(&out); cJSON_Delete(a);
+    sb_free(&sa2);
+
+    a = cJSON_CreateObject(); cJSON_AddStringToObject(a, "path", fa);
+    sb_init(&out); CHECK(tools_execute("read_file", a, &out) == TOOL_OK && strstr(out.data, "alpha2") && !strstr(out.data, "already read earlier")); sb_free(&out);
+    cJSON_Delete(a);
+    a = cJSON_CreateObject(); cJSON_AddStringToObject(a, "path", fb);
+    sb_init(&out); CHECK(tools_execute("read_file", a, &out) == TOOL_OK && strstr(out.data, "already read earlier")); sb_free(&out);
+    cJSON_Delete(a);
+
+    /* When index is off, read_file(symbol) and non-default grep(mode) are rejected */
+    g_cfg.index = false;
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "path", py_p);
+    cJSON_AddStringToObject(a, "symbol", "alpha");
+    sb_init(&out);
+    CHECK(tools_execute("read_file", a, &out) == TOOL_ERROR && strstr(out.data, "requires the repository index"));
+    sb_free(&out); cJSON_Delete(a);
+
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "pattern", "alpha");
+    cJSON_AddStringToObject(a, "path", py_p);
+    cJSON_AddStringToObject(a, "mode", "count");
+    sb_init(&out);
+    CHECK(tools_execute("grep", a, &out) == TOOL_ERROR && strstr(out.data, "requires the repository index"));
+    sb_free(&out); cJSON_Delete(a);
+
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "pattern", "alpha");
+    cJSON_AddStringToObject(a, "path", py_p);
+    cJSON_AddStringToObject(a, "mode", "impact");
+    sb_init(&out);
+    CHECK(tools_execute("grep", a, &out) == TOOL_ERROR && strstr(out.data, "requires the repository index"));
+    sb_free(&out); cJSON_Delete(a);
+
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "pattern", "alpha");
+    cJSON_AddStringToObject(a, "path", py_p);
+    cJSON_AddStringToObject(a, "mode", "matches");
+    sb_init(&out);
+    CHECK(tools_execute("grep", a, &out) == TOOL_OK && strstr(out.data, "alpha"));
+    sb_free(&out); cJSON_Delete(a);
+    g_cfg.index = true;
+
+    /* Batched read_file(symbol) with 3+ symbols caps each body at 55 lines / 2.5 KB and total at ~8 KB */
+    char batch_p[PATH_MAX];
+    CHECK(snprintf(batch_p, sizeof batch_p, "%s/batch.c", dir) < (int)sizeof batch_p);
+    sbuf bb; sb_init(&bb);
+    for (int sidx = 0; sidx < 4; sidx++) {
+        sb_printf(&bb, "int big_fn_%d(int x) {\n", sidx);
+        for (int li = 0; li < 80; li++)
+            sb_printf(&bb, "    x += %d; /* body line %02d for padding to verify per-symbol cap */\n", li, li);
+        sb_puts(&bb, "    return x;\n}\n\n");
+    }
+    CHECK(write_whole_file(batch_p, bb.data, bb.len) == 0);
+    sb_free(&bb);
+
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "path", batch_p);
+    cJSON_AddStringToObject(a, "symbol", "big_fn_0, big_fn_1, big_fn_2, big_fn_3");
+    sb_init(&out);
+    CHECK(tools_execute("read_file", a, &out) == TOOL_OK);
+    CHECK(strstr(out.data, "[showing L") && strstr(out.data, "read_file offset="));
+    CHECK(out.len <= 8192 + 128);
+    sb_free(&out); cJSON_Delete(a);
+
+    /* 5. grep mode="files", mode="count", mode="impact", mode="trace", invalid mode */
+    char g1[PATH_MAX], g2[PATH_MAX], g3[PATH_MAX];
+    CHECK(snprintf(g1, sizeof g1, "%s/one.c", dir) < (int)sizeof g1);
+    CHECK(snprintf(g2, sizeof g2, "%s/many.c", dir) < (int)sizeof g2);
+    CHECK(snprintf(g3, sizeof g3, "%s/zero.c", dir) < (int)sizeof g3);
+    const char *g1s = "before\nNEEDLE_TOK 1\nafter\nline4\nline5\nline6\nline7\nline8\nline9\nNEEDLE_TOK 2\nend\n";
+    const char *g2s = "NEEDLE_TOK a\nNEEDLE_TOK b\nNEEDLE_TOK c\nNEEDLE_TOK d\n";
+    const char *g3s = "nothing here\n";
+    CHECK(write_whole_file(g1, g1s, strlen(g1s)) == 0);
+    CHECK(write_whole_file(g2, g2s, strlen(g2s)) == 0);
+    CHECK(write_whole_file(g3, g3s, strlen(g3s)) == 0);
+
+    /* mode="files" */
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "pattern", "NEEDLE_TOK");
+    cJSON_AddStringToObject(a, "path", dir);
+    cJSON_AddStringToObject(a, "mode", "files");
+    sb_init(&out);
+    CHECK(tools_execute("grep", a, &out) == TOOL_OK);
+    CHECK(strstr(out.data, "one.c") && strstr(out.data, "many.c") && !strstr(out.data, "zero.c") && !strstr(out.data, ":1:"));
+    sb_free(&out); cJSON_Delete(a);
+
+    /* mode="files" groups files sharing a directory prefix compactly and keeps single/root files flat */
+    {
+        char d_deep[PATH_MAX], d_solo[PATH_MAX], d_sp[PATH_MAX], gf[PATH_MAX];
+        CHECK(snprintf(d_deep, sizeof d_deep, "%s/a/b/c/d", dir) < (int)sizeof d_deep);
+        CHECK(snprintf(d_solo, sizeof d_solo, "%s/a/b/solo", dir) < (int)sizeof d_solo);
+        CHECK(snprintf(d_sp, sizeof d_sp, "%s/dir with space", dir) < (int)sizeof d_sp);
+        mkdir_p(d_deep); mkdir_p(d_solo); mkdir_p(d_sp);
+        const char *hit = "GROUPED_NEEDLE_TOK\n";
+        CHECK(snprintf(gf, sizeof gf, "%s/Beta.java", d_deep) < (int)sizeof gf && write_whole_file(gf, hit, strlen(hit)) == 0);
+        CHECK(snprintf(gf, sizeof gf, "%s/Alpha.java", d_deep) < (int)sizeof gf && write_whole_file(gf, hit, strlen(hit)) == 0);
+        CHECK(snprintf(gf, sizeof gf, "%s/Gamma.java", d_deep) < (int)sizeof gf && write_whole_file(gf, hit, strlen(hit)) == 0);
+        CHECK(snprintf(gf, sizeof gf, "%s/Only.java", d_solo) < (int)sizeof gf && write_whole_file(gf, hit, strlen(hit)) == 0);
+        CHECK(snprintf(gf, sizeof gf, "%s/top.txt", dir) < (int)sizeof gf && write_whole_file(gf, hit, strlen(hit)) == 0);
+        CHECK(snprintf(gf, sizeof gf, "%s/hit.c", d_sp) < (int)sizeof gf && write_whole_file(gf, hit, strlen(hit)) == 0);
+
+        a = cJSON_CreateObject();
+        cJSON_AddStringToObject(a, "pattern", "GROUPED_NEEDLE_TOK");
+        cJSON_AddStringToObject(a, "path", dir);
+        cJSON_AddStringToObject(a, "mode", "files");
+        sb_init(&out);
+        CHECK(tools_execute("grep", a, &out) == TOOL_OK);
+        CHECK(strstr(out.data, "a/b/c/d/:\n  Alpha.java, Beta.java, Gamma.java\n") != NULL);
+        CHECK(strstr(out.data, "a/b/solo/Only.java\n") != NULL);
+        CHECK(strstr(out.data, "top.txt\n") != NULL);
+        sb_free(&out); cJSON_Delete(a);
+
+        /* Multi-path guard: non-existent path with whitespace returns clear single-path error */
+        char bad_multi[PATH_MAX];
+        CHECK(snprintf(bad_multi, sizeof bad_multi, "%s/a %s/b", dir, dir) < (int)sizeof bad_multi);
+        a = cJSON_CreateObject();
+        cJSON_AddStringToObject(a, "pattern", "GROUPED_NEEDLE_TOK");
+        cJSON_AddStringToObject(a, "path", bad_multi);
+        sb_init(&out);
+        CHECK(tools_execute("grep", a, &out) == TOOL_ERROR);
+        CHECK(strstr(out.data, "single file or directory") != NULL);
+        sb_free(&out); cJSON_Delete(a);
+
+        /* Existing directory containing spaces still searches normally */
+        a = cJSON_CreateObject();
+        cJSON_AddStringToObject(a, "pattern", "GROUPED_NEEDLE_TOK");
+        cJSON_AddStringToObject(a, "path", d_sp);
+        cJSON_AddStringToObject(a, "mode", "files");
+        sb_init(&out);
+        CHECK(tools_execute("grep", a, &out) == TOOL_OK);
+        CHECK(strstr(out.data, "hit.c") != NULL);
+        sb_free(&out); cJSON_Delete(a);
+    }
+
+    /* mode="count" sorted descending, zero excluded */
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "pattern", "NEEDLE_TOK");
+    cJSON_AddStringToObject(a, "path", dir);
+    cJSON_AddStringToObject(a, "mode", "count");
+    sb_init(&out);
+    CHECK(tools_execute("grep", a, &out) == TOOL_OK);
+    const char *p_many = strstr(out.data, "many.c:4");
+    const char *p_one = strstr(out.data, "one.c:2");
+    CHECK(p_many && p_one && p_many < p_one && !strstr(out.data, "zero.c"));
+    sb_free(&out); cJSON_Delete(a);
+
+    /* mode="count" on single file with 0 matches reports No matches */
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "pattern", "NEEDLE_TOK");
+    cJSON_AddStringToObject(a, "path", g3);
+    cJSON_AddStringToObject(a, "mode", "count");
+    sb_init(&out);
+    CHECK(tools_execute("grep", a, &out) == TOOL_OK && strstr(out.data, "No matches"));
+    sb_free(&out); cJSON_Delete(a);
+
+    /* mode="count" on single file with matches reports path:count */
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "pattern", "NEEDLE_TOK");
+    cJSON_AddStringToObject(a, "path", g2);
+    cJSON_AddStringToObject(a, "mode", "count");
+    sb_init(&out);
+    CHECK(tools_execute("grep", a, &out) == TOOL_OK && strstr(out.data, "many.c:4"));
+    sb_free(&out); cJSON_Delete(a);
+
+    /* invalid mode errors cleanly */
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "pattern", "NEEDLE_TOK");
+    cJSON_AddStringToObject(a, "mode", "bogus");
+    sb_init(&out);
+    CHECK(tools_execute("grep", a, &out) == TOOL_ERROR && strstr(out.data, "invalid grep mode"));
+    sb_free(&out); cJSON_Delete(a);
+
+    /* mode="trace" validation errors */
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "pattern", "no_arrow_here");
+    cJSON_AddStringToObject(a, "mode", "trace");
+    sb_init(&out);
+    CHECK(tools_execute("grep", a, &out) == TOOL_ERROR && strstr(out.data, "from->to"));
+    sb_free(&out); cJSON_Delete(a);
+
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "pattern", "entry->   ");
+    cJSON_AddStringToObject(a, "mode", "trace");
+    sb_init(&out);
+    CHECK(tools_execute("grep", a, &out) == TOOL_ERROR && strstr(out.data, "non-empty"));
+    sb_free(&out); cJSON_Delete(a);
+
+    /* Isolated git-repo grep with mode="count", mode="impact", and mode="trace" */
+    char gr_colon[PATH_MAX], gr_graph[PATH_MAX], gcmd[PATH_MAX + 64], old_cwd[PATH_MAX];
+    CHECK(getcwd(old_cwd, sizeof old_cwd) != NULL);
+    CHECK(snprintf(gr_colon, sizeof gr_colon, "%s/foo:12.c", dir) < (int)sizeof gr_colon);
+    CHECK(snprintf(gr_graph, sizeof gr_graph, "%s/graph.c", dir) < (int)sizeof gr_graph);
+    CHECK(write_whole_file(gr_colon, "NEEDLE_TOK x\nNEEDLE_TOK y\nNEEDLE_TOK z\n", 39) == 0);
+    const char *graph_src =
+        "int leaf_fn(int v) { return v + 1; }\n"
+        "int mid_fn(int v) { return leaf_fn(v) * 2; }\n"
+        "int top_fn(int v) { return mid_fn(v) - 3; }\n";
+    CHECK(write_whole_file(gr_graph, graph_src, strlen(graph_src)) == 0);
+    CHECK(snprintf(gcmd, sizeof gcmd, "git -C '%s' init -q", dir) < (int)sizeof gcmd);
+    CHECK(system(gcmd) == 0);
+    CHECK(chdir(dir) == 0);
+    tools_index_set(NULL);
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "pattern", "NEEDLE_TOK");
+    cJSON_AddStringToObject(a, "path", ".");
+    cJSON_AddStringToObject(a, "include", "*.c");
+    cJSON_AddStringToObject(a, "mode", "count");
+    sb_init(&out);
+    CHECK(tools_execute("grep", a, &out) == TOOL_OK);
+    const char *pm2 = strstr(out.data, "many.c:4");
+    const char *pc2 = strstr(out.data, "foo:12.c:3");
+    const char *po2 = strstr(out.data, "one.c:2");
+    CHECK(pm2 && pc2 && po2 && pm2 < pc2 && pc2 < po2);
+    sb_free(&out); cJSON_Delete(a);
+
+    /* mode="impact" traverses callers via lazy codeindex */
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "pattern", "  leaf_fn  ");
+    cJSON_AddStringToObject(a, "mode", "impact");
+    sb_init(&out);
+    CHECK(tools_execute("grep", a, &out) == TOOL_OK);
+    CHECK(strstr(out.data, "Impact of leaf_fn") && strstr(out.data, "mid_fn") && strstr(out.data, "top_fn"));
+    sb_free(&out); cJSON_Delete(a);
+
+    /* mode="trace" finds multi-hop path top_fn -> mid_fn -> leaf_fn */
+    a = cJSON_CreateObject();
+    cJSON_AddStringToObject(a, "pattern", "  top_fn -> leaf_fn  ");
+    cJSON_AddStringToObject(a, "mode", "trace");
+    sb_init(&out);
+    CHECK(tools_execute("grep", a, &out) == TOOL_OK);
+    CHECK(strstr(out.data, "top_fn") && strstr(out.data, "mid_fn") && strstr(out.data, "leaf_fn"));
+    sb_free(&out); cJSON_Delete(a);
+
+    tools_index_set(NULL);
+    repo_index_clear_cache(".");
+    CHECK(chdir(old_cwd) == 0);
+
+    tools_read_cache_clear();
+    g_cfg.index = prev_idx;
+    g_cfg.mode = prev_mode;
+    g_cfg.interactive = prev_inter;
+    unlink(py_p); unlink(txt_p); unlink(bin_p); unlink(big_p); unlink(batch_p);
+    unlink(fa); unlink(fb); unlink(g1); unlink(g2); unlink(g3); unlink(gr_colon); unlink(gr_graph);
+    CHECK(snprintf(gcmd, sizeof gcmd, "rm -rf '%s/.git'", dir) < (int)sizeof gcmd);
+    CHECK(system(gcmd) == 0);
+    rmdir(dir);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     memset(&g_cfg, 0, sizeof g_cfg);
@@ -5062,7 +6531,7 @@ int main(void) {
         { "text_tool_calls", test_text_tool_calls }, { "tools", test_tools }, { "write preview", test_write_preview }, { "fold head", test_fold_head }, { "scrollback spill", test_sb_spill }, { "modes", test_modes },
         { "close button", test_close_x }, { "queue", test_queue }, { "skills", test_skills }, { "files", test_files }, { "http", test_http },
         { "web", test_web }, { "model_info", test_model_info }, { "transcript", test_transcript },
-        { "config merge", test_config_merge }, { "effort", test_effort }, { "suggest", test_suggest }, { "advisor", test_advisor }, { "provider", test_provider }, { "cc stream", test_cc_stream }, { "hosts", test_hosts }, { "base64", test_base64 }, { "gzip round trip", test_gzip_round_trip }, { "gzip verdicts", test_gzip_judge }, { "gzip setting", test_gzip_setting }, { "service tier", test_service_tier }, { "orchestrate", test_orchestrate }, { "workflow", test_workflow }, { "goal", test_goal }, { "agent log", test_agent_log }, { "strip", test_strip }, { "paste", test_paste }, { "paste more", test_paste_more }, { "wellformed", test_wellformed }, { "copy key", test_copy_key }, { "notcurses pure", test_nc_pure }, { "ui security", test_ui_security_fixes }, { "word wrap", test_wrap }, { "menu rows", test_menu_rows }, { "themes", test_theme }, { "title", test_title }, { "worktree", test_worktree }, { "repo index", test_repo_index }, { "codeindex lib", test_codeindex_lib }, { "tools hardening", test_tools_hardening }, { "net util fixes", test_net_util_fixes }, { "core fixes", test_core_fixes },
+        { "config merge", test_config_merge }, { "effort", test_effort }, { "suggest", test_suggest }, { "advisor", test_advisor }, { "provider", test_provider }, { "cc stream", test_cc_stream }, { "hosts", test_hosts }, { "base64", test_base64 }, { "gzip round trip", test_gzip_round_trip }, { "gzip verdicts", test_gzip_judge }, { "gzip setting", test_gzip_setting }, { "service tier", test_service_tier }, { "orchestrate", test_orchestrate }, { "workflow", test_workflow }, { "goal", test_goal }, { "agent log", test_agent_log }, { "strip", test_strip }, { "paste", test_paste }, { "paste more", test_paste_more }, { "wellformed", test_wellformed }, { "copy key", test_copy_key }, { "notcurses pure", test_nc_pure }, { "ui security", test_ui_security_fixes }, { "word wrap", test_wrap }, { "menu rows", test_menu_rows }, { "themes", test_theme }, { "title", test_title }, { "worktree", test_worktree }, { "repo index", test_repo_index }, { "codeindex lib", test_codeindex_lib }, { "codeindex paths", test_codeindex_paths }, { "codeindex iso fixes", test_codeindex_iso_fixes }, { "codeindex dhp fixes", test_codeindex_dhp_fixes }, { "phase a tools", test_phase_a_tools }, { "tools hardening", test_tools_hardening }, { "net util fixes", test_net_util_fixes }, { "core fixes", test_core_fixes },
     };
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
         int before = g_fail;
